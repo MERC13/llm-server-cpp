@@ -1,0 +1,15 @@
+{
+  "model": "opus",
+  "outputStyle": "Explanatory",
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Bash(cmake *)",
+      "Bash(ctest *)",
+      "Bash(git status)",
+      "Bash(git diff *)",
+      "Bash(git log *)"
+    ],
+    "deny": ["Edit(/src/**)"]
+  }
+}

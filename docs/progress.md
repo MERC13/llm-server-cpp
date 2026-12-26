@@ -1,0 +1,65 @@
+# Progress
+
+## Now
+
+- Milestone: 1 (one request on the CPU)
+- Current task: `MappedFile` in `src/model/mapped_file.h` and `.cpp`. Its test is `tests/mapped_file_test.cpp`, which fails because the class doesn't exist yet.
+- After that: tests for what this one doesn't cover (move assignment, missing file, empty file), then parsing the safetensors header
+
+## Done
+
+- 2026-12-26: rules saved to `CLAUDE.md`; model options and machine checked
+- 2026-12-26: repo copied from `/mnt/c/Users/jonah/Code/llm-server-cpp` to `~/code/llm-server-cpp`.
+- 2026-12-26: CMake, GoogleTest 1.18.0 and the first failing test added
+- 2026-12-26: `tsan` preset added and tried on a deliberate race, which it caught, and on a clean test, which passed
+
+## Decisions made
+
+| Date | Decision | Why |
+|---|---|---|
+| 2026-12-26 | Repo lives on the Linux filesystem | Reads were about 15 times faster in a quick test |
+| 2026-12-26 | Model: Qwen2.5-0.5B-Instruct | Apache-2.0, fits in RAM, official GGUF files, and no warning against greedy decoding |
+| 2026-12-26 | A. mmap the safetensors file, widen BF16 to F32 at load | Simple kernels; costs 1.98 GB of RAM |
+| 2026-12-26 | B. Tensors are non-owning views with one owner | No hidden copies; a view must not outlive its owner |
+| 2026-12-26 | C. Read-only model, cache passed in, one sequence for now | Threads can share the model; batching mostly changes attention |
+| 2026-12-26 | The project goes on my resume after milestone 1, then the entry is updated after milestone 2 | I'm sending applications every day until about the end of February 2027 |
+
+The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
+
+## Open
+
+- Folder layout, proposed by Claude: `src/model/` (weights, forward pass, cache), `src/kernels/` (dot product and other math), `src/server/` (HTTP, scheduler) and `src/main.cpp`. Kernels get their own folder so the SIMD files can have their own compiler flags.
+
+## Plan edits
+
+Made by Claude on 2026-12-26 after I said it could use its judgment. I can undo any of them.
+
+- Milestone 1 gains one float SIMD kernel and saved tokens/s. Why: load-testing a scalar server would be slow, and learning SIMD and quantization together in milestone 3 is harder to debug.
+- Milestone 1 works on token IDs, and the tokenizer waits for 2a. Why: it keeps the first milestone about the model, and Hugging Face's tokenizer library is in Rust, which isn't installed here.
+- Milestone 1 must also pass ThreadSanitizer. Why: that's where threads first appear.
+- Milestone 2 is built in two parts, 2a (streaming) and 2b (batching). Why: a working demo sooner, and HTTP bugs stay separate from batching bugs.
+- Milestone 4 also reports bits per weight, perplexity, and llama.cpp's commit and build flags. Why: "same precision" isn't a fair comparison without them.
+
+## Facts checked
+
+Model, from the `model.safetensors` header and `config.json` of `Qwen/Qwen2.5-0.5B-Instruct` (2026-12-26):
+
+- Apache-2.0, 494,032,768 parameters, 290 tensors, all BF16, one 988 MB file
+- 24 layers, hidden size 896, 14 query heads, 2 KV heads, head size 64, MLP size 4864, vocabulary 151,936
+- No `lm_head` tensor: the output layer reuses `model.embed_tokens.weight`
+- `q_proj`, `k_proj` and `v_proj` have biases and `o_proj` doesn't. `config.json` doesn't mention this.
+- Tensor data starts 32,288 bytes into the file, which is 32 bytes off a 64-byte boundary
+- Calculated memory: 1.98 GB of weights at F32, plus 24 KiB of KV cache per token at F32 (768 MiB for 16 users at 2,048 tokens each)
+
+llama.cpp at commit `a08d6ab7`: the `qwen2` architecture is registered in `src/llama-arch.cpp`. Qwen publishes official GGUF files, including Q8_0 and Q4_0.
+
+Filesystem probe, one session, 512 MB file, 3 runs each (a rough check, not a benchmark):
+
+| Location | Read | mmap, touching every page | Write and stat 1,000 small files |
+|---|---|---|---|
+| `/mnt/c` (Windows drive) | 254–257 MB/s | 192–213 MB/s | 3.23 s |
+| Linux filesystem | 3,325–4,633 MB/s | 4,161–4,506 MB/s | 0.05 s |
+
+ThreadSanitizer: a program built with g++ 13.3 and `-fsanitize=thread` crashed at startup in 5 of 5 runs (`unexpected memory mapping` in 4, a segfault in 1). Run through `setarch -R`, which turns off address randomization for that process, it worked in 5 of 5. The `tsan` preset does this for every test. CMake 3.29 and later have `CMAKE_TEST_LAUNCHER` for the same job.
+
+Tools: `perf` and `valgrind` aren't installed. `perf` is needed for milestone 4 and installing it needs sudo.
