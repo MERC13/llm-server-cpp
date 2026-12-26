@@ -3,14 +3,15 @@
 ## Now
 
 - Milestone: 1 (one request on the CPU)
-- Current task: `MappedFile` in `src/model/mapped_file.h` and `.cpp`. Its test is `tests/mapped_file_test.cpp`, which fails because the class doesn't exist yet.
-- After that: tests for what this one doesn't cover (move assignment, missing file, empty file), then parsing the safetensors header
+- Waiting for my review: `MappedFile`, on the branch `mapped-file`
+- After that: CI that runs both presets on every pull request, then parsing the safetensors header
 
 ## Done
 
 - 2026-12-26: rules saved to `CLAUDE.md`; model options and machine checked
 - 2026-12-26: repo copied from `/mnt/c/Users/jonah/Code/llm-server-cpp` to `~/code/llm-server-cpp`.
 - 2026-12-26: CMake, GoogleTest 1.18.0 and the first failing test added
+- 2026-12-26: development cycle written into `CLAUDE.md`, and `MappedFile` built with it (see `docs/ai-log.md`)
 - 2026-12-26: `tsan` preset added and tried on a deliberate race, which it caught, and on a clean test, which passed
 
 ## Decisions made
@@ -23,6 +24,7 @@
 | 2026-12-26 | B. Tensors are non-owning views with one owner | No hidden copies; a view must not outlive its owner |
 | 2026-12-26 | C. Read-only model, cache passed in, one sequence for now | Threads can share the model; batching mostly changes attention |
 | 2026-12-26 | The project goes on my resume after milestone 1, then the entry is updated after milestone 2 | I'm sending applications every day until about the end of February 2027 |
+| 2026-12-26 | Claude writes the code, including `src/`. I choose the design, review and verify. This replaces the plan where I wrote `src/` by hand. | I think showing AI-assisted coding is worth more to me than writing it all myself |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
 
@@ -38,6 +40,8 @@ Made by Claude on 2026-12-26 after I said it could use its judgment. I can undo 
 - Milestone 1 works on token IDs, and the tokenizer waits for 2a. Why: it keeps the first milestone about the model, and Hugging Face's tokenizer library is in Rust, which isn't installed here.
 - Milestone 1 must also pass ThreadSanitizer. Why: that's where threads first appear.
 - Milestone 2 is built in two parts, 2a (streaming) and 2b (batching). Why: a working demo sooner, and HTTP bugs stay separate from batching bugs.
+- Scope grew after Claude took over writing the code: fuzzing the weight-file parser (1), a KV cache in shared blocks (2c) and speculative decoding (5). A CUDA version is optional (6). Why: each one has an exact check, such as identical output with it on and off, and an equivalent in llama.cpp to measure against. More models or a chat page would add code to review without showing much more.
+- Milestone 2 uses OpenAI's chat format. Why: llama.cpp's server supports it too, so one load generator can test both.
 - Milestone 4 also reports bits per weight, perplexity, and llama.cpp's commit and build flags. Why: "same precision" isn't a fair comparison without them.
 
 ## Facts checked
@@ -62,4 +66,6 @@ Filesystem probe, one session, 512 MB file, 3 runs each (a rough check, not a be
 
 ThreadSanitizer: a program built with g++ 13.3 and `-fsanitize=thread` crashed at startup in 5 of 5 runs (`unexpected memory mapping` in 4, a segfault in 1). Run through `setarch -R`, which turns off address randomization for that process, it worked in 5 of 5. The `tsan` preset does this for every test. CMake 3.29 and later have `CMAKE_TEST_LAUNCHER` for the same job.
 
-Tools: `perf` and `valgrind` aren't installed. `perf` is needed for milestone 4 and installing it needs sudo.
+llama.cpp's server docs at commit `a08d6ab7`: it has an OpenAI-compatible `/v1/chat/completions`, prompt caching is on by default (`--no-cache-prompt` turns it off), and `--spec-type ngram-simple` does speculative decoding from earlier text.
+
+Hardware and tools: NVIDIA RTX 4070 Laptop GPU with 8 GB, visible from WSL. clang 18 with libFuzzer is installed. `nvcc` (needed for CUDA), `perf` and `valgrind` aren't. `perf` is needed for milestone 4 and installing it needs sudo.
