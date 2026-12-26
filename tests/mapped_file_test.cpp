@@ -8,6 +8,7 @@
 #include <fstream>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -60,14 +61,21 @@ std::string ToString(std::span<const std::byte> bytes) {
   return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
 }
 
-// Sanitizers don't report a forgotten munmap, so ask the kernel what is still mapped.
-bool IsMapped(const fs::path& path) {
+// The kernel's permissions for this file's mapping, such as "r--p", or "" if it isn't mapped.
+// Sanitizers don't report a forgotten munmap, so the tests ask the kernel instead.
+std::string MappingPermissions(const fs::path& path) {
   std::ifstream maps("/proc/self/maps");
   for (std::string line; std::getline(maps, line);) {
-    if (line.find(path.string()) != std::string::npos) return true;
+    if (line.find(path.string()) == std::string::npos) continue;
+    std::istringstream fields(line);
+    std::string addresses, permissions;
+    fields >> addresses >> permissions;
+    return permissions;
   }
-  return false;
+  return "";
 }
+
+bool IsMapped(const fs::path& path) { return !MappingPermissions(path).empty(); }
 
 bool IsOpen(const fs::path& path) {
   for (const auto& entry : fs::directory_iterator("/proc/self/fd")) {
@@ -77,11 +85,13 @@ bool IsOpen(const fs::path& path) {
   return false;
 }
 
-// Opens a path that must fail and returns the error, or nothing if it didn't throw.
+// Opens a path that must fail and returns the error, or nothing if it didn't throw. Every error
+// must name the path.
 std::optional<std::system_error> OpenError(const fs::path& path) {
   try {
     llm::MappedFile file(path);
   } catch (const std::system_error& error) {
+    EXPECT_NE(std::string(error.what()).find(path.string()), std::string::npos) << error.what();
     return error;
   }
   return std::nullopt;
@@ -95,6 +105,7 @@ TEST(MappedFile, OwnsTheMappingAcrossAMove) {
   {
     std::optional<llm::MappedFile> first(std::in_place, path.get());
     ASSERT_TRUE(IsMapped(path.get())) << "the constructor did not mmap the file";
+    EXPECT_EQ(MappingPermissions(path.get()), "r--p") << "the mapping should be read-only";
     ASSERT_EQ(first->bytes().size(), contents.size());
     EXPECT_TRUE(ToString(first->bytes()) == contents);
 
@@ -133,15 +144,13 @@ TEST(MappedFile, MoveAssignmentReleasesTheOldMapping) {
   EXPECT_FALSE(IsMapped(new_path.get())) << "the destructor did not call munmap";
 }
 
-TEST(MappedFile, MissingFileThrowsAndNamesThePath) {
+TEST(MappedFile, MissingFileThrows) {
   const TempPath path("missing");
 
   const auto error = OpenError(path.get());
 
   ASSERT_TRUE(error.has_value()) << "opening a missing file did not throw";
   EXPECT_EQ(error->code(), std::errc::no_such_file_or_directory);
-  EXPECT_NE(std::string(error->what()).find(path.get().string()), std::string::npos)
-      << error->what();
 }
 
 // open() accepts a directory, so this is a failure after the descriptor exists.
@@ -154,6 +163,32 @@ TEST(MappedFile, DirectoryThrowsAndClosesTheDescriptor) {
   ASSERT_TRUE(error.has_value()) << "opening a directory did not throw";
   EXPECT_EQ(error->code(), std::errc::is_a_directory) << error->what();
   EXPECT_FALSE(IsOpen(path.get())) << "the constructor threw without closing the descriptor";
+}
+
+// A pipe reports a size of zero even when it holds data, so it must not look like an empty file.
+TEST(MappedFile, PipeThrows) {
+  int ends[2];
+  ASSERT_EQ(pipe(ends), 0);
+  ASSERT_EQ(write(ends[1], "data", 4), 4);
+
+  const auto error = OpenError("/proc/self/fd/" + std::to_string(ends[0]));
+  close(ends[0]);
+  close(ends[1]);
+
+  ASSERT_TRUE(error.has_value()) << "a pipe holding data was treated as an empty file";
+  EXPECT_EQ(error->code(), std::errc::no_such_device) << error->what();
+}
+
+// A sysfs file opens and reports a size, but the kernel refuses to map it.
+TEST(MappedFile, FailedMmapThrowsAndClosesTheDescriptor) {
+  const fs::path path = "/sys/devices/system/cpu/online";
+  ASSERT_GT(fs::file_size(path), 0u) << "this test needs a file that opens but can't be mapped";
+
+  const auto error = OpenError(path);
+
+  ASSERT_TRUE(error.has_value()) << "a failed mmap did not throw";
+  EXPECT_EQ(error->code(), std::errc::no_such_device) << error->what();
+  EXPECT_FALSE(IsOpen(path)) << "the constructor threw without closing the descriptor";
 }
 
 // mmap rejects a length of zero, so this needs its own path.
