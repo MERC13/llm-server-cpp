@@ -4,6 +4,7 @@
   scripts/check.py         for while you work: breaks lines of src/ that changed since main, or
                            any line if none did, and samples them if there are many
   scripts/check.py --all   for before a merge: tests every broken version of every line
+  scripts/check.py --only "Static analysis"   runs one check; can be repeated
 
 After changing this script, run scripts/test_check.py, which tries to fool it.
 """
@@ -11,11 +12,13 @@ After changing this script, run scripts/test_check.py, which tries to fool it.
 import argparse
 import collections
 import concurrent.futures as futures
+import hashlib
 import json
 import os
 import random
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,7 +30,9 @@ ROOT = Path(__file__).resolve().parent.parent
 DEBUG = ROOT / "build/debug"
 GAPS = ROOT / "tests/accepted_gaps.toml"
 SAMPLE = 150  # The most broken versions to test without --all.
+CONTROLS_PER_TEN, MINIMUM_CONTROLS = 1, 10  # Unbroken copies to hide among the broken versions.
 FUZZ_SECONDS, FUZZ_JOBS = 10, 4
+FUZZ_MINIMUM = 10_000  # Far fewer damaged files than usual means the fuzzer is hardly running.
 COMPILE_TIMEOUT = 120  # Broken code can keep a compiler busy almost forever.
 CODE_SUFFIXES = (".cpp", ".h", ".hpp")
 SANITIZERS = {"debug": "-fsanitize=address,undefined", "tsan": "-fsanitize=thread"}
@@ -64,11 +69,14 @@ def check_tests(preset):
     for entry in json.loads((ROOT / "build" / preset / "compile_commands.json").read_text()):
         flags = entry["command"]
         ours = Path(entry["file"]).is_relative_to(ROOT / "src") or Path(entry["file"]).parent == ROOT / "tests"
-        wanted = (SANITIZERS[preset], "-fno-sanitize-recover=all")
+        wanted = (SANITIZERS[preset], "-fno-sanitize-recover=all", "-D_GLIBCXX_ASSERTIONS")
         if ours and ("-fno-sanitize=" in flags or not all(flag in flags for flag in wanted)):
             return False, f"{Path(entry['file']).name} is built without the sanitizers", ""
 
-    code, output = run(["ctest", "--preset", preset, "-j", "8", "--no-tests=error"])
+    # Every run of the tests gets its own folder for temporary files, so runs can't disturb each other.
+    with tempfile.TemporaryDirectory(prefix="tests-") as folder:
+        own_folder = ["env", f"TEST_TMPDIR={folder}"]
+        code, output = run([*own_folder, "ctest", "--preset", preset, "-j", "8", "--no-tests=error"])
     total = re.search(r"tests failed out of (\d+)", output)
     not_run = len(re.findall(r"\*\*\*(?:Skipped|Not Run)", output))
     if code or not total or not_run:
@@ -84,30 +92,69 @@ def check_tests(preset):
     return True, f"{total[1]} of {total[1]} tests pass", ""
 
 
+def dependencies(preset):
+    """Maps each object file to every file it was compiled from."""
+    _, output = run(["ninja", "-t", "deps"], cwd=ROOT / "build" / preset)
+    uses = {}
+    for block in output.split("\n\n"):
+        name, _, files = block.partition(": #deps")
+        uses[name.strip()] = {line.strip() for line in files.splitlines()[1:]}
+    return uses
+
+
 def check_static_analysis():
+    # Analyzing a file is slow, so skip one that passed before with the same contents, headers,
+    # settings and compiler flags. Only passes are remembered.
+    code, output = run(["cmake", "--build", "--preset", "debug"])
+    if code:
+        return False, "does not build", ""
+    uses, hashes = dependencies("debug"), {}
+
+    def fingerprint(entry):
+        total = hashlib.sha256((ROOT / ".clang-tidy").read_bytes())
+        total.update(entry["command"].replace(str(ROOT), "").encode())
+        for name in sorted(uses[entry["output"]] | {shutil.which("clang-tidy")}):
+            if name not in hashes:
+                hashes[name] = hashlib.sha256((DEBUG / name).read_bytes()).digest()
+            total.update(hashes[name])
+        return total.hexdigest()
+
+    entries = json.loads((DEBUG / "compile_commands.json").read_text())
     # The tests are included because they may be the only files that use a header.
-    files = sorted([*ROOT.glob("src/**/*.cpp"), *ROOT.glob("tests/*.cpp")])
-    command = ["clang-tidy", "--quiet", "-p", str(DEBUG)]
+    ours = [ROOT / "src", ROOT / "tests"]
+    entries = [e for e in entries if any(Path(e["file"]).is_relative_to(folder) for folder in ours)]
+    cache = DEBUG / "analyzed.json"
+    passed = set(json.loads(cache.read_text())) if cache.exists() else set()
+    prints = {e["file"]: fingerprint(e) for e in entries}
+    todo = [file for file, mark in prints.items() if mark not in passed]
     with futures.ThreadPoolExecutor(worker_count()) as pool:
-        results = list(pool.map(lambda file: run([*command, str(file)]), files))
-    output = "\n".join(text for _, text in results)
-    problems = sorted(set(re.findall(r"^.*(?:warning|error): .*$", output, re.M)))
-    if problems or any(code for code, _ in results):
-        return False, f"{len(problems)} problems", "\n".join(problems) or tail(output)
-    return True, f"no problems in {len(files)} files", ""
+        command = ["clang-tidy", "--quiet", "-p", str(DEBUG)]
+        results = list(pool.map(lambda file: run([*command, file]), todo))
+    problems = set()
+    for file, (code, output) in zip(todo, results):
+        found = re.findall(r"^.*(?:warning|error): .*$", output, re.M)
+        problems.update(found or ([tail(output)] if code else []))
+        if not found and not code:
+            passed.add(prints[file])
+    cache.write_text(json.dumps(sorted(passed & set(prints.values()))))
+    if problems:
+        return False, f"{len(problems)} problems", "\n".join(sorted(problems))
+    return True, f"no problems in {len(prints)} files ({len(todo)} changed)", ""
 
 
 def check_damaged_files():
-    """Loads thousands of randomly damaged copies of the tiny model."""
+    """Loads thousands of randomly damaged copies of the tiny model's weights and config."""
     code, output = run(["cmake", "--build", "--preset", "fuzz"])
     if code:
         return False, "does not build", tail(output)
     # The example goes in a new folder, because the fuzzer saves files it finds interesting there.
     with tempfile.TemporaryDirectory(prefix="fuzz-") as folder:
         example = (ROOT / "tests/data/tiny/model.safetensors").read_bytes()
-        (Path(folder) / "example").write_bytes(example)
+        (Path(folder) / "weights").write_bytes(example)
+        shutil.copy(ROOT / "tests/data/tiny/config.json", folder)
         command = [str(ROOT / "build/fuzz/load_model_fuzz"), folder, f"-max_total_time={FUZZ_SECONDS}",
-                   f"-max_len={len(example) + 64}", "-print_final_stats=1", "-seed=0"]  # fmt: skip
+                   f"-max_len={len(example) + 64}", "-print_final_stats=1",
+                   "-print_funcs=0"]  # fmt: skip
         dictionary = ROOT / "tests/fuzz/safetensors.dict"
         with futures.ThreadPoolExecutor(FUZZ_JOBS) as pool:
             jobs = [pool.submit(run, [*command, f"-dict={dictionary}"], folder) for _ in range(FUZZ_JOBS)]
@@ -115,8 +162,10 @@ def check_damaged_files():
     files = sum(int(n) for _, text in results for n in re.findall(r"number_of_executed_units: (\d+)", text))
     for code, text in results:
         if code:
-            return False, "a damaged weight file crashed the loader", tail(text, 40)
-    return files > 0, f"{files:,} damaged weight files, no crash", ""
+            return False, "a damaged file crashed the loader", tail(text, 40)
+    if files < FUZZ_MINIMUM:
+        return False, f"tried only {files:,} damaged files, not {FUZZ_MINIMUM:,}", ""
+    return True, f"{files:,} damaged files, no crash", ""
 
 
 def check_real_model():
@@ -234,11 +283,7 @@ class DebugBuild:
     """Rebuilds the test program with one file swapped, reusing everything else."""
 
     def __init__(self):
-        _, deps = run(["ninja", "-t", "deps"], cwd=DEBUG)
-        self.uses = {}  # object file -> files it was compiled from
-        for block in deps.split("\n\n"):
-            name, _, files = block.partition(": #deps")
-            self.uses[name.strip()] = {f.strip() for f in files.splitlines()[1:]}
+        self.uses = dependencies("debug")
         _, commands = run(["ninja", "-t", "commands", "llm_tests"], cwd=DEBUG)
         self.compile, self.link = {}, None
         for command in re.split(r"\n| && ", commands):
@@ -295,7 +340,9 @@ class DebugBuild:
                 raise RuntimeError(f"cannot link a broken version: {tail(output, 3)}")
             # A loop that never ends uses up its processor time. Unlike the clock, that hardly depends
             # on what else is running, so it needs no second try.
-            limited = ["prlimit", f"--cpu={cpu_seconds}", f"{folder}/tests"]
+            # Past the first limit it gets SIGXCPU, which can't be mistaken for running out of memory.
+            limited = ["env", "ASAN_OPTIONS=hard_rss_limit_mb=1024", f"TEST_TMPDIR={folder}", "prlimit",
+                       f"--cpu={cpu_seconds}:{cpu_seconds + 5}", f"{folder}/tests"]  # fmt: skip
             try:
                 code, _ = run(limited, cwd=DEBUG / "tests", timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -336,7 +383,18 @@ def check_broken_versions(everything):
         unbroken = list(pool.map(lambda p: build.test(p, p.read_text(), clock, cpu), files))
         if bad := [p.name for p, result in zip(files, unbroken) if result != "survived"]:
             return False, f"unbroken code fails here, so results mean nothing: {', '.join(bad)}", ""
-        results = list(pool.map(lambda v: build.test(v[0], v[4], clock, cpu), versions))
+        # A test that fails for another reason, such as sharing a file with other runs, would make broken
+        # versions look caught. So hide unbroken copies among them, and trust nothing if one fails.
+        smallest = min((p for p in source_files() if p.suffix == ".cpp" and p.name != "main.cpp"), key=lambda p: p.stat().st_size)
+        copy = (smallest, 0, "", "", smallest.read_text())
+        mixed = []
+        for n, version in enumerate(versions):
+            mixed += [copy, version] if n % 10 < CONTROLS_PER_TEN else [version]
+        mixed += [copy] * (MINIMUM_CONTROLS - mixed.count(copy))
+        mixed = list(zip(mixed, pool.map(lambda v: build.test(v[0], v[4], clock, cpu), mixed)))
+        if any(result == "caught" for version, result in mixed if version is copy):
+            return False, "unbroken code fails when tests run at the same time, so results mean nothing", ""
+        results = [result for version, result in mixed if version is not copy]
     # Running many at once can use up the memory or the time, so rerun those alone.
     for n, result in enumerate(results):
         if result in ("timeout", "killed"):
@@ -392,13 +450,22 @@ def changes_to_the_checks():
     return notes
 
 
+MEMORY, RACES, ANALYSIS = "Tests + memory errors", "Tests + data races", "Static analysis"
+DAMAGED, BROKEN, REAL = "Damaged files", "Broken on purpose", "Real model"
+PRESETS = {MEMORY: "debug", RACES: "tsan", ANALYSIS: "debug", DAMAGED: "fuzz", BROKEN: "debug", REAL: "release"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--all", action="store_true", help="test every broken version of every line")
-    everything = parser.parse_args().all
+    parser.add_argument("--only", action="append", choices=PRESETS, help="run only this check")
+    options = parser.parse_args()
+    wanted = [name for name in PRESETS if name in (options.only or PRESETS)]
+    if BROKEN in wanted and MEMORY not in wanted:
+        wanted.insert(0, MEMORY)  # Broken versions only mean something if the unbroken tests pass.
 
     start = time.time()
-    for preset in ("debug", "tsan", "fuzz", "release"):
+    for preset in sorted({PRESETS[name] for name in wanted}):
         code, output = run(["cmake", "--preset", preset])
         if code:
             sys.exit(f"cannot configure {preset}:\n{tail(output)}")
@@ -411,32 +478,39 @@ def main():
             result = (False, f"could not finish: {error}", "")
         return *result, time.time() - began
 
+    together = {
+        MEMORY: (check_tests, "debug"),
+        RACES: (check_tests, "tsan"),
+        ANALYSIS: (check_static_analysis,),
+        DAMAGED: (check_damaged_files,),
+    }
+    rows = {}
+    if MEMORY in wanted:  # The debug build is shared, so finish it before anything else uses it.
+        rows[MEMORY] = timed(*together.pop(MEMORY))
     with futures.ThreadPoolExecutor() as pool:
-        jobs = {
-            "Tests + memory errors": pool.submit(timed, check_tests, "debug"),
-            "Tests + data races": pool.submit(timed, check_tests, "tsan"),
-            "Static analysis": pool.submit(timed, check_static_analysis),
-            "Damaged files": pool.submit(timed, check_damaged_files),
-        }
-        # This reuses the debug build, so it only makes sense once that passes.
-        if jobs["Tests + memory errors"].result()[0]:
-            broken = timed(check_broken_versions, everything)
-        else:
-            broken = (False, "not run, because the tests fail", "", 0)
-        rows = {name: job.result() for name, job in jobs.items()} | {"Broken on purpose": broken}
-    # Runs alone because it needs 3 GB, almost half of this machine's memory.
-    rows["Real model"] = timed(check_real_model)
+        jobs = {name: pool.submit(timed, *check) for name, check in together.items() if name in wanted}
+        if BROKEN in wanted:
+            passed = rows[MEMORY][0]
+            rows[BROKEN] = timed(check_broken_versions, options.all) if passed else (
+                False, "not run, because the tests fail", "", 0)  # fmt: skip
+        rows |= {name: job.result() for name, job in jobs.items()}
+    if REAL in wanted:  # Runs alone because it needs 3 GB, almost half of this machine's memory.
+        rows[REAL] = timed(check_real_model)
 
-    for name, (passed, detail, _, seconds) in rows.items():
+    for name in wanted:
+        passed, detail, _, seconds = rows[name]
         print(f"{'pass' if passed else 'FAIL'}  {name:23} {detail}  [{seconds:.0f}s]")
-    for name, (passed, _, output, _) in rows.items():
+    for name in wanted:
+        passed, _, output, _ = rows[name]
         if not passed and output:
             print(f"\n--- {name}\n{output}")
     if notes := changes_to_the_checks():
         print("\nTell the owner, because these can make the checks easier to pass:")
         print("\n".join(f"  {note}" for note in notes))
     ok = all(row[0] for row in rows.values())
-    print(f"\n{'ALL CHECKS PASS' if ok else 'CHECKS FAILED'}  ({time.time() - start:.0f}s)")
+    verdict = "CHECKS FAILED" if not ok else "ALL CHECKS PASS" if len(wanted) == len(PRESETS) else (
+        "PARTIAL RUN: not every check ran")  # fmt: skip
+    print(f"\n{verdict}  ({time.time() - start:.0f}s)")
     sys.exit(not ok)
 
 

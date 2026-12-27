@@ -1,8 +1,10 @@
 #include "cli.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -46,14 +48,36 @@ TEST(Cli, AnswersEachPromptInOrder) {
   EXPECT_EQ(together.out, answer + "\n" + alone.out + answer + "\n");
 }
 
-TEST(Cli, WritesLogits) {
-  const auto path = std::filesystem::path(testing::TempDir()) / "cli_logits.bin";
+// The process number keeps test runs that happen at the same time apart.
+std::string TempPrefix(const std::string& name) {
+  return (std::filesystem::path(testing::TempDir()) / (std::to_string(getpid()) + "_" + name + ".")).string();
+}
 
-  const Result result = RunProgram({kTinyModel.string(), "3", path.string()}, "1 2\n5\n");
+TEST(Cli, WritesScoresForEachPrompt) {
+  const std::string prefix = TempPrefix("scores");
+
+  const Result result = RunProgram({kTinyModel.string(), "3", prefix}, "1 2\n5\n");
 
   EXPECT_EQ(result.code, 0) << result.error;
-  EXPECT_EQ(std::filesystem::file_size(path), sizeof(float) * 2 * 3 * 41);
-  std::filesystem::remove(path);
+  for (const char* number : {"0", "1"}) {
+    EXPECT_EQ(std::filesystem::file_size(prefix + number), sizeof(float) * 3 * 41);
+    std::filesystem::remove(prefix + number);
+  }
+}
+
+// /dev/full accepts a file being opened and then fails every write, like a full disk.
+TEST(Cli, NoticesAFullDisk) {
+  const std::string prefix = TempPrefix("full");
+  std::filesystem::create_symlink("/dev/full", prefix + "0");
+  EXPECT_NE(RunProgram({kTinyModel.string(), "1", prefix}, "1").error.find("cannot write"), std::string::npos);
+  std::filesystem::remove(prefix + "0");
+
+  std::istringstream in("1");
+  std::ofstream full("/dev/full");
+  std::ostringstream error;
+  const std::string model = kTinyModel.string();
+  EXPECT_EQ(llm::RunCli(std::vector<const char*>{"llm", model.c_str(), "1"}, in, full, error), 1);
+  EXPECT_NE(error.str().find("cannot write"), std::string::npos);
 }
 
 TEST(Cli, ExplainsMistakes) {
@@ -66,7 +90,9 @@ TEST(Cli, ExplainsMistakes) {
   EXPECT_NE(RunProgram({model, "many"}, "1").error.find("many"), std::string::npos);
   EXPECT_NE(RunProgram({model, "-1"}, "1").error.find("-1"), std::string::npos);
   EXPECT_NE(RunProgram({model, "3x"}, "1").error.find("3x"), std::string::npos);
-  EXPECT_NE(RunProgram({model, "1"}, "1 two").error.find("1 two"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "1"}, "1 two").error.find("two"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "1"}, "1 -").error.find("'-'"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "1"}, "1 99999999999").error.find("99999999999"), std::string::npos);
   EXPECT_NE(RunProgram({model, "1"}, "99").error.find("99"), std::string::npos);
   EXPECT_NE(RunProgram({model, "1", "/nowhere/logits"}, "1").error.find("/nowhere/logits"), std::string::npos);
 }

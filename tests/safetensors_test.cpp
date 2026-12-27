@@ -31,30 +31,37 @@ std::string Entry(const std::string& shape, const std::string& offsets) {
 }
 
 TEST(Safetensors, FindsEachTensor) {
-  // Listed out of order, with metadata and the space padding the format allows.
-  const std::string file = WeightFile(R"({"__metadata__":{"format":"pt"},"b":)" + Entry("[3]", "[8,14]") +
-                                          R"(,"a":)" + Entry("[2,2]", "[0,8]") + R"(,"empty":)" +
+  // The names sort in a different order from the data, and the header has metadata and the space
+  // padding the format allows.
+  const std::string file = WeightFile(R"({"__metadata__":{"format":"pt"},"a":)" + Entry("[3]", "[8,14]") +
+                                          R"(,"b":)" + Entry("[2,2]", "[0,8]") + R"(,"empty":)" +
                                           Entry("[0,5]", "[14,14]") + "}   ",
                                       14);
 
   const auto tensors = llm::ParseSafetensors(Bytes(file));
 
   ASSERT_EQ(tensors.size(), 3u);
-  EXPECT_EQ(tensors.at("a").shape, (std::vector<std::size_t>{2, 2}));
-  EXPECT_EQ(tensors.at("a").bytes.size(), 8u);
-  EXPECT_EQ(tensors.at("a").bytes.data(), Bytes(file).data() + file.size() - 14);
-  EXPECT_EQ(tensors.at("b").bytes.size(), 6u);
-  EXPECT_EQ(tensors.at("b").bytes.data(), Bytes(file).data() + file.size() - 6);
+  EXPECT_EQ(tensors.at("b").shape, (std::vector<std::size_t>{2, 2}));
+  EXPECT_EQ(tensors.at("b").bytes.size(), 8u);
+  EXPECT_EQ(tensors.at("b").bytes.data(), Bytes(file).data() + file.size() - 14);
+  EXPECT_EQ(tensors.at("a").bytes.size(), 6u);
+  EXPECT_EQ(tensors.at("a").bytes.data(), Bytes(file).data() + file.size() - 6);
   EXPECT_TRUE(tensors.at("empty").bytes.empty());
 }
 
 TEST(Safetensors, RejectsABadHeaderLength) {
   EXPECT_NE(ParseError("").find("too short"), std::string::npos);
   EXPECT_NE(ParseError(std::string(7, '\0')).find("too short"), std::string::npos);
+  EXPECT_NE(ParseError(std::string(8, '\0')).find("not valid JSON"), std::string::npos);
   const std::string good = WeightFile("{}", 0);
   EXPECT_EQ(ParseError(good), "");
   EXPECT_NE(ParseError(good.substr(0, good.size() - 1)).find("longer than the file"), std::string::npos);
   EXPECT_NE(ParseError(std::string(16, '\xff')).find("longer than the file"), std::string::npos);
+}
+
+TEST(Safetensors, LimitsTheHeaderSize) {
+  EXPECT_EQ(ParseError(WeightFile("{}" + std::string(999'998, ' '), 0)), "");
+  EXPECT_NE(ParseError(WeightFile("{}" + std::string(999'999, ' '), 0)).find("over 1 MB"), std::string::npos);
 }
 
 struct BadHeader {

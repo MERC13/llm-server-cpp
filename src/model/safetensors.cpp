@@ -13,6 +13,9 @@ namespace {
 
 using nlohmann::json;
 
+// The real model's header is 32 KB. Parsing damaged JSON can take 77 times its size in memory.
+constexpr std::size_t kMaxHeaderSize = 1'000'000;
+
 [[noreturn]] void Fail(const std::string& problem) {
   throw std::runtime_error("bad weight file: " + problem);
 }
@@ -63,6 +66,7 @@ std::map<std::string, FileTensor> ParseSafetensors(std::span<const std::byte> fi
   std::memcpy(&header_size, file.data(), sizeof(header_size));
   file = file.subspan(sizeof(header_size));
   if (header_size > file.size()) Fail("its header is longer than the file");
+  if (header_size > kMaxHeaderSize) Fail("its header is over 1 MB");
 
   const std::string_view text(reinterpret_cast<const char*>(file.data()), header_size);
   const std::span<const std::byte> data = file.subspan(header_size);

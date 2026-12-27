@@ -11,6 +11,8 @@ option(LLM_FUZZ "Build the fuzz target instead of the tests. Needs clang." OFF)
 if(LLM_SANITIZE)
   add_compile_options(-fsanitize=${LLM_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
   add_link_options(-fsanitize=${LLM_SANITIZE})
+  # Makes the standard library check indexes and sizes, such as a span that runs past its end.
+  add_compile_definitions(_GLIBCXX_ASSERTIONS)
 endif()
 
 include(FetchContent)

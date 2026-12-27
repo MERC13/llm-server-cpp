@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,6 +19,17 @@ void Add(std::span<const float> x, std::span<float> total) {
   for (std::size_t i = 0; i < x.size(); ++i) total[i] += x[i];
 }
 
+// Catches damage that leaves the file's structure intact, such as a download that was never finished
+// and is zeros from some point on. It can't catch changes that leave plausible numbers.
+void CheckValues(const std::string& name, std::span<const float> weights) {
+  if (!std::ranges::all_of(weights, [](float x) { return std::isfinite(x); })) {
+    throw std::runtime_error(name + " has values that are not finite numbers");
+  }
+  if (std::ranges::all_of(weights, [](float x) { return x == 0.0f; })) {
+    throw std::runtime_error(name + " is all zeros");
+  }
+}
+
 }  // namespace
 
 Model Model::Load(const std::filesystem::path& folder) {
@@ -29,19 +41,14 @@ Model Model::Load(const std::filesystem::path& folder) {
 
 Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file) : config_(config) {
   const std::map<std::string, FileTensor> tensors = ParseSafetensors(weight_file);
-  weights_ = std::make_unique_for_overwrite<float[]>(weight_file.size() / 2);  // Two bytes per weight.
-
-  float* next = weights_.get();
-  std::size_t used = 0;
   const auto take = [&](const std::string& name, const std::vector<std::size_t>& shape) {
     const auto found = tensors.find(name);
     if (found == tensors.end()) throw std::runtime_error("the weight file has no " + name);
     const FileTensor& tensor = found->second;
     if (tensor.shape != shape) throw std::runtime_error(name + " does not have the shape config.json needs");
-    const std::span<float> weights(next, tensor.bytes.size() / 2);
+    std::vector<float>& weights = weights_.emplace_back(tensor.bytes.size() / 2);
     WidenBf16(tensor.bytes, weights);
-    next += weights.size();
-    ++used;
+    CheckValues(name, weights);
     return std::span<const float>(weights);
   };
 
@@ -65,7 +72,7 @@ Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file) 
         .mlp_out = take(layer + "mlp.down_proj.weight", {hidden, mlp}),
     });
   }
-  if (used != tensors.size()) throw std::runtime_error("the weight file has tensors this model does not use");
+  if (weights_.size() != tensors.size()) throw std::runtime_error("the weight file has tensors this model does not use");
 }
 
 std::vector<float> Model::Forward(int token, KvCache& cache) const {
@@ -160,20 +167,29 @@ void Model::Mlp(const Layer& layer, std::span<const float> x, std::span<float> o
   MatVec(layer.mlp_out, up, out);
 }
 
-Generation Generate(const Model& model, std::span<const int> prompt, std::size_t count) {
+std::vector<int> Generate(const Model& model, std::span<const int> prompt, std::size_t count,
+                          std::ostream* scores) {
+  const std::size_t limit = model.config().max_tokens;
   if (prompt.empty()) throw std::invalid_argument("the prompt is empty");
-  KvCache cache(model.config(), prompt.size() + count);
+  if (prompt.size() > limit || count > limit - prompt.size()) {
+    throw std::invalid_argument("the prompt and answer together can have at most " + std::to_string(limit) + " tokens");
+  }
+  KvCache cache(model.config());
   std::vector<float> logits;
   for (const int token : prompt) logits = model.Forward(token, cache);
 
-  Generation result;
-  while (result.tokens.size() < count) {
-    if (!result.tokens.empty()) logits = model.Forward(result.tokens.back(), cache);
+  std::vector<int> tokens;
+  while (tokens.size() < count) {
+    if (!tokens.empty()) logits = model.Forward(tokens.back(), cache);
     const auto best = std::max_element(logits.begin(), logits.end());
-    result.tokens.push_back(static_cast<int>(best - logits.begin()));
-    result.logits.insert(result.logits.end(), logits.begin(), logits.end());
+    if (!std::isfinite(*best)) throw std::runtime_error("the model's scores are not finite numbers");
+    tokens.push_back(static_cast<int>(best - logits.begin()));
+    if (scores != nullptr) {
+      const auto bytes = std::as_bytes(std::span(logits));
+      scores->write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
   }
-  return result;
+  return tokens;
 }
 
 }  // namespace llm

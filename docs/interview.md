@@ -1,5 +1,17 @@
 # Interview notes
 
+## "What is unique about how you use AI?"
+
+**The short version:** many people have AI write code and tests. I also have AI attack the checks, because "all tests pass" is itself a claim the AI makes.
+
+**Draft:**
+
+> When AI writes both the code and the tests, a green check mark mostly means the AI agrees with itself. So I ask for proof that the checks work. The right answers come from outside, for example a 64-bit Hugging Face run. One command breaks the code on purpose and fails if the tests don't notice. Then a second AI that hasn't seen the reasoning tries to prove the work wrong, and whatever gets past the checks becomes a permanent test of the checks. When my model first ran, all the tests passed and it matched Hugging Face on every prompt. The second AI still found six problems, including a crash from a huge token count. And testing the checker showed that my damaged-file check was passing after trying 28 files instead of thousands.
+
+**Be exact about what is mine.** Breaking code on purpose is a known technique called mutation testing, and Claude proposed the setup. My part: I turned down reviewing code line by line, asked for proof instead, chose who the server is for, and agreed to targets that have to be met before anything merges.
+
+**If they ask "why not just read the code?"** Reading is one more check, and it gets weaker as the AI writes faster. I put my hour a day into decisions and evidence.
+
 ## "How do you use AI?"
 
 The answer has three parts: a belief, what I built because of it, and one true story from `docs/ai-log.md`.

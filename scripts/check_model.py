@@ -46,10 +46,10 @@ def main():
 
     ok = True
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
-        path = Path(folder) / "logits.bin"
-        answers, seconds, _ = generate(prompts, count, path)
-        logits = np.memmap(path, dtype="<f4", mode="r", shape=exact.shape)
-        for case, answer, ours, truth in zip(cases, answers, logits, exact):
+        # The same run gives the answers and the memory, so neither can be measured on an easier case.
+        answers, seconds, memory = generate(prompts, count, f"{folder}/")
+        for n, (case, answer, truth) in enumerate(zip(cases, answers, exact, strict=True)):
+            ours = np.fromfile(f"{folder}/{n}", dtype="<f4").reshape(truth.shape)
             same = answer == case["greedy"]
             # After a different token the two runs score different text, so an error means nothing.
             error = float(np.abs(ours - truth).max()) if same else float("inf")
@@ -58,9 +58,7 @@ def main():
             ok &= good
             print(f"{'pass' if good else 'FAIL'}  {case['name']:10} {'same' if same else 'DIFFERENT'} "
                   f"{count} tokens, error {error:.1e}, {ratio:.2f}x Hugging Face's")  # fmt: skip
-    # Measured without saving logits, which would add their own memory.
-    answers, _, memory = generate(prompts, 1)
-    good = memory < MAX_MEMORY and [a[0] for a in answers] == [c["greedy"][0] for c in cases]
+    good = memory < MAX_MEMORY
     ok &= good
     print(f"{'pass' if good else 'FAIL'}  peak memory {memory / 1e9:.2f} GB")
     print(f"{len(cases)} prompts at once in {seconds:.0f}s")
