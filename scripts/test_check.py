@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+TIMEOUT = 300  # Seconds for one case. None should need half of this.
 
 FILE, TEST = "src/model/mapped_file.cpp", "tests/mapped_file_test.cpp"
 PIPE_TEST = "TEST(MappedFile, PipeThrows) {"
@@ -73,6 +74,14 @@ def fails(name):
     return f"FAIL  {name}"
 
 
+# Without its middle line, this waits for a value that never comes. That once took check.py over an hour.
+WAITS = """#include <future>
+int F(int a, int b) {
+  std::promise<int> sum;
+  sum.set_value(a + b);
+  return sum.get_future().get();
+}
+"""
 # Fails if another run of the tests is inside it at the same time.
 CLASH = "#include <filesystem>\n#include <thread>\n"
 CLASH_BODY = """
@@ -105,6 +114,8 @@ GROUPS = [
          source("wrap", WRAPPED) | test("wrap", "EXPECT_EQ(F(1, 2), 1);"), False, "was: if (a > 1000 ||"),
         ("weak test, slow", [BROKEN], [], source("slow", RANGE) | test("slow", BUSY_BODY, BUSY), False,
          fails(BROKEN)),
+        ("broken version that waits forever", [BROKEN], [],
+         source("wait", WAITS) | test("wait", "EXPECT_EQ(F(1, 2), 3);"), True, "PARTIAL RUN"),
         ("tests that break each other", [BROKEN], [],
          source("clash", RANGE) | test("clash", CLASH_BODY, CLASH), False, "unbroken code fails"),
         ("one accepted gap for two lines", [BROKEN], [],
@@ -151,7 +162,8 @@ def in_copy(command, folder):
     show = '''mount --bind "$1" "$2" && cd "$2" && test -e build/this-is-a-copy && exec setpriv \\
             --ambient-caps=-all --inh-caps=-all sh -c "$3"'''
     return subprocess.run(["unshare", "--map-current-user", "--keep-caps", "--mount", "sh", "-c", show, "_",
-                           str(folder), str(ROOT), command], cwd="/", capture_output=True, text=True)  # fmt: skip
+                           str(folder), str(ROOT), command], cwd="/", capture_output=True, text=True,
+                          timeout=TIMEOUT)  # fmt: skip
 
 
 def make_copy(folder):

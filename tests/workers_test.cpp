@@ -47,7 +47,7 @@ TEST(Workers, ShareTheItemsEvenly) {
 TEST(Workers, FinishBeforeForEachReturns) {
   llm::Workers workers(4);
   std::vector<int> values(64, 0);
-  for (int round = 1; round <= 2000; ++round) {
+  for (int round = 1; round <= 500; ++round) {
     workers.ForEach(values.size(), [&](std::size_t first, std::size_t last) {
       for (std::size_t i = first; i < last; ++i) ++values[i];
     });

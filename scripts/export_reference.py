@@ -132,6 +132,8 @@ PROMPTS = {
     "agent 1": [{"role": "system", "content": AGENT}, {"role": "user", "content": "Find where the port is set."}],
     "agent 2": [{"role": "system", "content": AGENT}, {"role": "user", "content": "Why does the build fail?"}],
 }
+# Long enough to go through the model in many blocks. Every other prompt fits in one.
+LONG_TEXT, LONG = Path("/usr/share/common-licenses/Apache-2.0"), 1030
 
 
 def export_real():
@@ -141,6 +143,10 @@ def export_real():
         text = prompt if isinstance(prompt, str) else tokenizer.apply_chat_template(
             prompt, tokenize=False, add_generation_prompt=True)  # fmt: skip
         cases.append({"name": name, "prompt": tokenizer.encode(text, add_special_tokens=False)})
+
+    long = tokenizer.encode(LONG_TEXT.read_text(), add_special_tokens=False)[:LONG]
+    assert len(long) == LONG
+    cases.append({"name": "long", "prompt": long})
 
     REFERENCE.mkdir(parents=True, exist_ok=True)
     model = load(MODEL, 32)

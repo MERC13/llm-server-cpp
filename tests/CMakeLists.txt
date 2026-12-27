@@ -14,3 +14,6 @@ add_executable(llm_tests ${LLM_TESTS})
 target_link_libraries(llm_tests PRIVATE llm nlohmann_json::nlohmann_json GTest::gtest_main)
 target_compile_definitions(llm_tests PRIVATE LLM_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
 gtest_discover_tests(llm_tests)
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME GetModel COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/get_model_test.py")

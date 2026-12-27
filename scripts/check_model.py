@@ -22,7 +22,7 @@ MAX_MEMORY = 3e9
 
 
 def generate(prompts, count, *extra):
-    """Runs the program on all prompts at once. Returns its answers, seconds and peak memory."""
+    """Runs the program on all prompts in turn. Returns its answers, seconds and peak memory."""
     text = "".join(" ".join(map(str, prompt)) + "\n" for prompt in prompts)
     with tempfile.TemporaryFile("w+") as stdin, tempfile.TemporaryFile("w+") as stdout:
         stdin.write(text)
@@ -44,10 +44,12 @@ def main():
     exact = np.load(REFERENCE / "logits.npy", mmap_mode="r")
     prompts, count = [case["prompt"] for case in cases], len(cases[0]["greedy"])
 
-    ok = True
+    ok = max(map(len, prompts)) > 1000
+    if not ok:
+        print("FAIL  no prompt is long enough to need many blocks: run export_reference.py real again")
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
         # The same run gives the answers and the memory, so neither can be measured on an easier case.
-        answers, seconds, memory = generate(prompts, count, f"{folder}/")
+        answers, seconds, memory = generate(prompts, count, "--scores", f"{folder}/")
         for n, (case, answer, truth) in enumerate(zip(cases, answers, exact, strict=True)):
             ours = np.fromfile(f"{folder}/{n}", dtype="<f4").reshape(truth.shape)
             same = answer == case["greedy"]
@@ -61,7 +63,7 @@ def main():
     good = memory < MAX_MEMORY
     ok &= good
     print(f"{'pass' if good else 'FAIL'}  peak memory {memory / 1e9:.2f} GB")
-    print(f"{len(cases)} prompts at once in {seconds:.0f}s")
+    print(f"{len(cases)} prompts in {seconds:.0f}s")
     sys.exit(not ok)
 
 

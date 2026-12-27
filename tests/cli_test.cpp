@@ -20,7 +20,9 @@ struct Result {
   std::string error;
 };
 
-Result RunProgram(const std::vector<std::string>& arguments, const std::string& input) {
+// Adds "--threads 2" to a full command, because more would only slow this tiny model down.
+Result RunProgram(std::vector<std::string> arguments, const std::string& input) {
+  if (arguments.size() >= 2) arguments.insert(arguments.begin() + 2, {"--threads", "2"});
   std::istringstream in(input);
   std::ostringstream out, error;
   std::vector<const char*> argv = {"llm"};
@@ -53,13 +55,23 @@ TEST(Cli, OptionsDoNotChangeTheAnswer) {
   const std::string model = kTinyModel.string(), prompt = Join(expected["prompt"]);
   const std::string answer = Join(expected["greedy"]) + "\n";
   for (const std::vector<std::string>& options : std::vector<std::vector<std::string>>{
-           {"--threads", "1"}, {"--threads", "256"}, {"--kernel", "scalar"}, {"--block", "1"},
-           {"--block", "3", "--threads", "2"}}) {
+           {"--threads", "1"}, {"--threads", "3"}, {"--kernel", "scalar"}, {"--block", "1"}, {"--block", "3"}}) {
     std::vector<std::string> arguments = {model, "32"};
     arguments.insert(arguments.end(), options.begin(), options.end());
     const Result result = RunProgram(arguments, prompt);
     EXPECT_EQ(result.out, answer) << options[0] << " " << options[1] << ": " << result.error;
   }
+}
+
+TEST(Cli, AcceptsTheMostThreadsAndTheDefault) {
+  const Result result = RunProgram({kTinyModel.string(), "1", "--threads", "256"}, "1");
+  EXPECT_EQ(result.code, 0) << result.error;
+
+  std::istringstream in("1");
+  std::ostringstream out, error;
+  const std::string model = kTinyModel.string();
+  EXPECT_EQ(llm::RunCli(std::vector<const char*>{"llm", model.c_str(), "1"}, in, out, error), 0) << error.str();
+  EXPECT_EQ(out.str(), result.out);
 }
 
 TEST(Cli, ReportsTimesWhenAsked) {

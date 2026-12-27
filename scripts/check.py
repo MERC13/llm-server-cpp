@@ -33,6 +33,7 @@ SAMPLE = 150  # The most broken versions to test without --all.
 CONTROLS_PER_TEN, MINIMUM_CONTROLS = 1, 10  # Unbroken copies to hide among the broken versions.
 FUZZ_SECONDS, FUZZ_JOBS = 10, 4
 FUZZ_MINIMUM = 10_000  # Far fewer damaged files than usual means the fuzzer is hardly running.
+STUCK_SECONDS = 10  # No test waits this long without using the processor.
 COMPILE_TIMEOUT = 120  # Broken code can keep a compiler busy almost forever.
 CODE_SUFFIXES = (".cpp", ".h", ".hpp")
 SANITIZERS = {"debug": "-fsanitize=address,undefined", "tsan": "-fsanitize=thread"}
@@ -343,13 +344,40 @@ class DebugBuild:
             # Past the first limit it gets SIGXCPU, which can't be mistaken for running out of memory.
             limited = ["env", "ASAN_OPTIONS=hard_rss_limit_mb=1024", f"TEST_TMPDIR={folder}", "prlimit",
                        f"--cpu={cpu_seconds}:{cpu_seconds + 5}", f"{folder}/tests"]  # fmt: skip
-            try:
-                code, _ = run(limited, cwd=DEBUG / "tests", timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return "timeout"
+            code = run_unless_stuck(limited, DEBUG / "tests", timeout)
+            if code in ("stuck", "timeout"):
+                return {"stuck": "caught"}.get(code, code)
             if code == -9:
                 return "killed"
             return "caught" if code else "survived"
+
+
+def run_unless_stuck(command, cwd, timeout):
+    """Returns the exit code, "timeout", or "stuck" if the program waits for something that never comes.
+
+    A busy computer can slow a program down, but one that still has work to do gets some processor
+    time. One that gets none at all for STUCK_SECONDS is waiting, and its tests would never finish.
+    """
+    process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    start = last_change = time.time()
+    used = None
+    try:
+        while True:
+            try:
+                return process.wait(0.2)
+            except subprocess.TimeoutExpired:
+                pass
+            fields = Path(f"/proc/{process.pid}/stat").read_text().rpartition(")")[2].split()
+            now, was, used = time.time(), used, fields[11:13]  # Its user and system time.
+            if used != was:
+                last_change = now
+            if now - last_change > STUCK_SECONDS:
+                return "stuck"
+            if now - start > timeout:
+                return "timeout"
+    finally:
+        process.kill()
+        process.wait()
 
 
 def worker_count():
