@@ -6,6 +6,8 @@ I'm an EECS student applying for Summer 2027 software and ML internships, and th
 
 I spend about an hour a day on this, so keep what I have to read and decide short.
 
+The server is for many AI agents that start with the same long prompt, so a fast first token and little memory for each extra agent matter most.
+
 At the start of a session, read `docs/progress.md` for the current state, the next task and past decisions.
 
 ## The cycle
@@ -68,6 +70,7 @@ To run one part: `cmake --preset debug` once, then `cmake --build --preset debug
 ## Working together
 
 - Keep replies short.
-- Ask before using sudo, spending money, pushing or publishing.
+- When a slice passes every check, merge it into `main` and push it to the private GitHub repo without asking. Put the results in the merge message.
+- Ask before using sudo, spending money, making the repo public or publishing anything else.
 - Keep `docs/progress.md` up to date with what's done, what's next, and the decisions I made and why.
 - After each milestone, ask me 5 questions an interviewer would ask about its design and results, one at a time, and record my weak spots in `docs/interview.md`.
