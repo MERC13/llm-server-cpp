@@ -24,14 +24,6 @@ float Dot(const float* a, const float* b, std::size_t size) {
   return total;
 }
 
-void MatVec(std::span<const float> matrix, std::span<const float> x, std::span<float> y) {
-  const float* row = matrix.data();
-  for (float& value : y) {
-    value = Dot(row, x.data(), x.size());
-    row += x.size();
-  }
-}
-
 void Softmax(std::span<float> x) {
   // exp() of a large score overflows, so shift every score to make the largest one 0.
   const float largest = *std::max_element(x.begin(), x.end());

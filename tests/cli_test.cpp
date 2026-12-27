@@ -5,10 +5,13 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "kernels/kernels.h"
 #include "tiny_model.h"
 
 namespace {
@@ -19,7 +22,9 @@ struct Result {
   std::string error;
 };
 
-Result RunProgram(const std::vector<std::string>& arguments, const std::string& input) {
+// Adds "--threads 2" to a full command, because more would only slow this tiny model down.
+Result RunProgram(std::vector<std::string> arguments, const std::string& input) {
+  if (arguments.size() >= 2) arguments.insert(arguments.begin() + 2, {"--threads", "2"});
   std::istringstream in(input);
   std::ostringstream out, error;
   std::vector<const char*> argv = {"llm"};
@@ -34,7 +39,6 @@ std::string Join(const std::vector<int>& tokens) {
   return text;
 }
 
-// Each prompt runs on its own thread with one shared model, so this also looks for data races.
 TEST(Cli, AnswersEachPromptInOrder) {
   const auto expected = ExpectedAnswers();
   const std::string prompt = Join(expected["prompt"]), answer = Join(expected["greedy"]);
@@ -48,6 +52,62 @@ TEST(Cli, AnswersEachPromptInOrder) {
   EXPECT_EQ(together.out, answer + "\n" + alone.out + answer + "\n");
 }
 
+TEST(Cli, OptionsDoNotChangeTheAnswer) {
+  const auto expected = ExpectedAnswers();
+  const std::string model = kTinyModel.string(), prompt = Join(expected["prompt"]);
+  const std::string answer = Join(expected["greedy"]) + "\n";
+  for (const std::vector<std::string>& options : std::vector<std::vector<std::string>>{
+           {"--threads", "1"}, {"--threads", "3"}, {"--block", "1"}, {"--block", "3"}}) {
+    std::vector<std::string> arguments = {model, "32"};
+    arguments.insert(arguments.end(), options.begin(), options.end());
+    const Result result = RunProgram(arguments, prompt);
+    EXPECT_EQ(result.out, answer) << options[0] << " " << options[1] << ": " << result.error;
+  }
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+    EXPECT_EQ(RunProgram({model, "32", "--kernel", name}, prompt).out, answer) << name;
+  }
+}
+
+TEST(Cli, AcceptsTheMostThreadsAndTheDefault) {
+  const Result result = RunProgram({kTinyModel.string(), "1", "--threads", "256"}, "1");
+  EXPECT_EQ(result.code, 0) << result.error;
+
+  std::istringstream in("1");
+  std::ostringstream out, error;
+  const std::string model = kTinyModel.string();
+  EXPECT_EQ(llm::RunCli(std::vector<const char*>{"llm", model.c_str(), "1"}, in, out, error), 0) << error.str();
+  EXPECT_EQ(out.str(), result.out);
+}
+
+TEST(Cli, ReportsTimesWhenAsked) {
+  const Result result = RunProgram({kTinyModel.string(), "3", "--stats"}, "1 2 3 4\n5\n");
+
+  EXPECT_EQ(result.code, 0);
+  const std::string time = "([0-9.e-]+)";
+  const std::regex expected("threads=2 block=48 load_seconds=" + time + "\n" +
+                            "prompt_tokens=4 first_token_seconds=" + time + " tokens=3 last_token_seconds=" + time +
+                            "\nprompt_tokens=1 first_token_seconds=" + time + " tokens=3 last_token_seconds=" + time +
+                            "\n");
+  std::smatch times;
+  ASSERT_TRUE(std::regex_match(result.error, times, expected)) << result.error;
+  EXPECT_LT(std::stod(times[2]), std::stod(times[3]));
+  EXPECT_LT(std::stod(times[4]), std::stod(times[5]));
+}
+
+// Two threads on one core would compete for its vector units. Linux knows how many cores there are.
+TEST(Cli, UsesOneThreadPerCoreByDefault) {
+  std::ifstream file("/proc/cpuinfo");
+  const std::string info{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  std::smatch cores;
+  ASSERT_TRUE(std::regex_search(info, cores, std::regex("cpu cores\\s*: ([0-9]+)")));
+
+  std::istringstream in("1");
+  std::ostringstream out, error;
+  const std::string model = kTinyModel.string();
+  EXPECT_EQ(llm::RunCli(std::vector<const char*>{"llm", model.c_str(), "1", "--stats"}, in, out, error), 0);
+  EXPECT_EQ(error.str().find("threads=" + cores[1].str() + " "), 0u) << error.str();
+}
+
 // The process number keeps test runs that happen at the same time apart.
 std::string TempPrefix(const std::string& name) {
   return (std::filesystem::path(testing::TempDir()) / (std::to_string(getpid()) + "_" + name + ".")).string();
@@ -56,7 +116,7 @@ std::string TempPrefix(const std::string& name) {
 TEST(Cli, WritesScoresForEachPrompt) {
   const std::string prefix = TempPrefix("scores");
 
-  const Result result = RunProgram({kTinyModel.string(), "3", prefix}, "1 2\n5\n");
+  const Result result = RunProgram({kTinyModel.string(), "3", "--scores", prefix}, "1 2\n5\n");
 
   EXPECT_EQ(result.code, 0) << result.error;
   for (const char* number : {"0", "1"}) {
@@ -69,7 +129,7 @@ TEST(Cli, WritesScoresForEachPrompt) {
 TEST(Cli, NoticesAFullDisk) {
   const std::string prefix = TempPrefix("full");
   std::filesystem::create_symlink("/dev/full", prefix + "0");
-  EXPECT_NE(RunProgram({kTinyModel.string(), "1", prefix}, "1").error.find("cannot write"), std::string::npos);
+  EXPECT_NE(RunProgram({kTinyModel.string(), "1", "--scores", prefix}, "1").error.find("cannot write"), std::string::npos);
   std::filesystem::remove(prefix + "0");
 
   std::istringstream in("1");
@@ -84,7 +144,20 @@ TEST(Cli, ExplainsMistakes) {
   const std::string model = kTinyModel.string();
   EXPECT_NE(RunProgram({}, "").error.find("usage"), std::string::npos);
   EXPECT_EQ(RunProgram({}, "").code, 2);
-  EXPECT_EQ(RunProgram({model, "1", "a", "b"}, "1").code, 2);
+  EXPECT_EQ(RunProgram({model}, "1").code, 2);
+  for (const std::vector<std::string>& options : std::vector<std::vector<std::string>>{
+           {"extra"}, {"--unknown"}, {"--threads"}, {"--threads", "0"}, {"--threads", "257"}, {"--threads", "x"},
+           {"--block", "0"}, {"--kernel", "gpu"}, {"--stats", "extra"}}) {
+    std::vector<std::string> arguments = {model, "1"};
+    arguments.insert(arguments.end(), options.begin(), options.end());
+    const Result result = RunProgram(arguments, "1");
+    EXPECT_NE(result.code, 0) << options[0];
+    EXPECT_NE(result.error.find(options.back()), std::string::npos) << result.error;
+    EXPECT_EQ(result.out, "");
+  }
+  EXPECT_NE(RunProgram({model, "1", "--scores", ""}, "1").error.find("--scores needs a value"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "1"}, "").error.find("no prompts"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "0"}, "1").error.find("0 tokens"), std::string::npos);
   EXPECT_NE(RunProgram({"/nowhere", "1"}, "1").error.find("/nowhere"), std::string::npos);
   EXPECT_EQ(RunProgram({"/nowhere", "1"}, "1").code, 1);
   EXPECT_NE(RunProgram({model, "many"}, "1").error.find("many"), std::string::npos);
@@ -94,7 +167,7 @@ TEST(Cli, ExplainsMistakes) {
   EXPECT_NE(RunProgram({model, "1"}, "1 -").error.find("'-'"), std::string::npos);
   EXPECT_NE(RunProgram({model, "1"}, "1 99999999999").error.find("99999999999"), std::string::npos);
   EXPECT_NE(RunProgram({model, "1"}, "99").error.find("99"), std::string::npos);
-  EXPECT_NE(RunProgram({model, "1", "/nowhere/logits"}, "1").error.find("/nowhere/logits"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "1", "--scores", "/nowhere/logits"}, "1").error.find("/nowhere/logits"), std::string::npos);
 }
 
 }  // namespace

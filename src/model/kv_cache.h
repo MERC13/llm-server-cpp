@@ -9,31 +9,38 @@
 
 namespace llm {
 
-// The keys and values of every token one request has seen, so each new token costs one pass.
+// The keys and values of every token one request has seen, so no token is processed twice.
 class KvCache {
  public:
-  explicit KvCache(const ModelConfig& config)
-      : size_(config.kv_size()), max_tokens_(config.max_tokens), keys_(config.layers), values_(config.layers) {}
+  // Sets aside room for `capacity` tokens. Growing step by step would need up to twice the memory.
+  KvCache(const ModelConfig& config, std::size_t capacity)
+      : size_(config.kv_size()), capacity_(capacity), keys_(config.layers), values_(config.layers) {
+    if (capacity > config.max_tokens) throw std::length_error("the sequence is longer than the model allows");
+    for (std::vector<float>& layer : keys_) layer.reserve(capacity * size_);
+    for (std::vector<float>& layer : values_) layer.reserve(capacity * size_);
+  }
 
-  // Makes room for one more token and returns its position. Earlier spans become invalid.
-  std::size_t Append() {
-    if (length_ == max_tokens_) throw std::length_error("the sequence is longer than the model allows");
-    ++length_;
+  // Adds room for more tokens and returns the position of the first.
+  std::size_t Append(std::size_t count) {
+    if (count > capacity_ - length_) throw std::length_error("the sequence is longer than its cache");
+    const std::size_t first = length_;
+    length_ += count;
     for (std::vector<float>& layer : keys_) layer.resize(length_ * size_);
     for (std::vector<float>& layer : values_) layer.resize(length_ * size_);
-    return length_ - 1;
+    return first;
   }
 
-  std::span<float> Key(std::size_t layer, std::size_t position) {
-    return std::span(keys_[layer]).subspan(position * size_, size_);
+  // The keys or values of `count` tokens in a row, one token after another.
+  std::span<float> Keys(std::size_t layer, std::size_t position, std::size_t count) {
+    return std::span(keys_[layer]).subspan(position * size_, count * size_);
   }
-  std::span<float> Value(std::size_t layer, std::size_t position) {
-    return std::span(values_[layer]).subspan(position * size_, size_);
+  std::span<float> Values(std::size_t layer, std::size_t position, std::size_t count) {
+    return std::span(values_[layer]).subspan(position * size_, count * size_);
   }
 
  private:
   std::size_t size_;
-  std::size_t max_tokens_;
+  std::size_t capacity_;
   std::size_t length_ = 0;
   std::vector<std::vector<float>> keys_, values_;  // One list per layer.
 };

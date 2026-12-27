@@ -33,6 +33,7 @@ SAMPLE = 150  # The most broken versions to test without --all.
 CONTROLS_PER_TEN, MINIMUM_CONTROLS = 1, 10  # Unbroken copies to hide among the broken versions.
 FUZZ_SECONDS, FUZZ_JOBS = 10, 4
 FUZZ_MINIMUM = 10_000  # Far fewer damaged files than usual means the fuzzer is hardly running.
+STUCK_SECONDS = 10  # No test waits this long without using the processor.
 COMPILE_TIMEOUT = 120  # Broken code can keep a compiler busy almost forever.
 CODE_SUFFIXES = (".cpp", ".h", ".hpp")
 SANITIZERS = {"debug": "-fsanitize=address,undefined", "tsan": "-fsanitize=thread"}
@@ -303,9 +304,10 @@ class DebugBuild:
         Returns "caught", "survived", "skipped" (it doesn't compile), "timeout" or "killed".
         """
         with tempfile.TemporaryDirectory(prefix="broken-") as folder:
-            broken = Path(folder) / "src" / path.relative_to(ROOT / "src")
-            broken.parent.mkdir(parents=True)
-            broken.write_text(text)
+            # A complete copy, because the compiler looks for a header beside the including file first, so
+            # some files would still find the unbroken one.
+            shutil.copytree(ROOT / "src", f"{folder}/src")
+            (Path(folder) / path.relative_to(ROOT)).write_text(text)
             link, new_sources = list(self.link), []
             for n, (obj, command) in enumerate(self.compile.items()):
                 if str(path) not in self.uses.get(obj, ()):
@@ -315,9 +317,7 @@ class DebugBuild:
                 if "-MF" in command:
                     command[command.index("-MF") + 1] = f"{folder}/{n}.d"
                 # Debug information would only slow this down.
-                command = [str(broken) if word == str(path) else word for word in command if word != "-g"]
-                # Searched first, so a broken header wins. The second finds the file's neighbours.
-                command[1:1] = [f"-iquote{folder}/src", f"-I{folder}/src", f"-iquote{path.parent}"]
+                command = [word.replace(f"{ROOT}/src", f"{folder}/src") for word in command if word != "-g"]
                 try:
                     code, output = run(command, cwd=DEBUG, timeout=COMPILE_TIMEOUT)
                 except subprocess.TimeoutExpired:
@@ -343,13 +343,39 @@ class DebugBuild:
             # Past the first limit it gets SIGXCPU, which can't be mistaken for running out of memory.
             limited = ["env", "ASAN_OPTIONS=hard_rss_limit_mb=1024", f"TEST_TMPDIR={folder}", "prlimit",
                        f"--cpu={cpu_seconds}:{cpu_seconds + 5}", f"{folder}/tests"]  # fmt: skip
-            try:
-                code, _ = run(limited, cwd=DEBUG / "tests", timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return "timeout"
+            code = run_unless_stuck(limited, DEBUG / "tests", timeout)
+            if code in ("stuck", "timeout"):
+                return {"stuck": "caught"}.get(code, code)
             if code == -9:
                 return "killed"
             return "caught" if code else "survived"
+
+
+def run_unless_stuck(command, cwd, timeout):
+    """Returns the exit code, "timeout", or "stuck" if the program waits for something that never comes.
+
+    A busy computer can slow a program down, but one that still has work to do gets some processor
+    time. One that gets none for STUCK_SECONDS is waiting, and its tests would never finish. Time is
+    counted in looks at the program, so a laptop that slept or a paused program isn't called stuck.
+    """
+    process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pause, looks, idle, used = 0.2, 0, 0, None
+    try:
+        while True:
+            try:
+                return process.wait(pause)
+            except subprocess.TimeoutExpired:
+                looks += 1
+            state, *fields = Path(f"/proc/{process.pid}/stat").read_text().rpartition(")")[2].split()
+            was, used = used, fields[10:12]  # Its user and system time.
+            idle = 0 if used != was or state == "T" else idle + 1  # T: paused from outside.
+            if idle * pause >= STUCK_SECONDS:
+                return "stuck"
+            if looks * pause >= timeout:
+                return "timeout"
+    finally:
+        process.kill()
+        process.wait()
 
 
 def worker_count():

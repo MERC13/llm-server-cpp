@@ -9,6 +9,41 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 1. `MappedFile` | 0 | 3 | 4 | - |
 | 2. The checker, and `MappedFile` again | 0 | 2 | 9 | - |
 | 3. The model runs | 1 | 8 | 6 | 3 |
+| 4. A fast first token | 0 | 3 | 6 | 3 |
+
+## 4. A fast first token (2026-12-27)
+
+**Goal:** answer a 1,030-token prompt with the first token in under 5 s.
+
+**I decided:** process the prompt in blocks instead of one token at a time, and verify the model's checksum once, after download. I agreed to the targets.
+**Claude decided:** blocks of 48 tokens, one thread per core, an AVX-512 kernel that works on 4 rows and up to 6 tokens at once, and additions always in the same order, so that any block size and any number of threads give identical bits.
+
+**Result:** 2.95 s, the median of 5 runs from 2.94 to 3.01 s. On a 129-token prompt, the old way (one token at a time, one thread, plain C++) handled 24.5 prompt tokens/s and the new one 354, which is 14 times as fast. Raw results: `results/2026-12-27-1425-cb8bfd8.json`. The 89 s measured before this slice came from the laptop's Silent power mode, so it isn't a fair comparison.
+
+**A gap in the targets:** the longest of the 8 prompts had 45 tokens, so none would have needed a second block. Claude noticed it while reading the tests and added a 1,030-token prompt.
+
+**Found by breaking the code on purpose:** three things the tests never checked: an upper limit, the times that `--stats` reports, and which kernel runs, since both give good answers. Most of the other survivors were code where breaking it changed nothing, so the code was simplified.
+
+**Found by a reviewer that hadn't seen the reasoning:**
+
+1. The benchmark's battery guard never worked.
+2. The benchmark could save results under a commit that the program wasn't built from.
+3. A second very long prompt pushed memory to 3.19 GB.
+4. Two downloads at once could leave a damaged file under its real name.
+5. The new check for stuck programs could count a paused program as a caught bug.
+6. Some bad input was silently accepted.
+
+It could not break the main claims: 3,600 combinations of threads, blocks and kernels gave identical bits.
+
+**Mistakes in the checks themselves:**
+
+1. A broken version that waits forever would have held up the check for over an hour. It now notices a stuck program in about 10 seconds.
+2. For files in the top source folder, the compiler found the original header instead of the broken one, so some versions were tested half-broken. This had been wrong since slice 3. Each broken version now gets its own copy of the source.
+3. The check for the memory problem was useless twice. The first version also passed on the old program, which has the problem. The second worked alone, but inside the full check it reported 0.00 times the memory needed and still passed, because Linux counted the memory of the script that started the program. Claude noticed the impossible number just before merging. The check now fails on results that are too low as well as too high, and was tried on the old program exactly as the full check runs it.
+
+**Guesses that were wrong:** Claude suspected the kernel was slow because of unrolling, memory pages or prefetching. Measured side by side, none of them mattered. The laptop had slowed down.
+
+**Still weak:** tokens after the first come at about 13 per second, a little slower than the plain version's 16, because this slice only worked on the prompt.
 
 ## 3. The model runs (2026-12-27)
 
