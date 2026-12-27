@@ -1,0 +1,7 @@
+# For export_reference.py and check_model.py. Install with:
+#   uv venv .venv && uv pip install --python .venv/bin/python --index-strategy unsafe-best-match \
+#     --extra-index-url https://download.pytorch.org/whl/cpu -r scripts/requirements.txt
+torch==2.16.0+cpu
+transformers==5.27.1
+safetensors==0.8.0
+numpy==2.5.5
