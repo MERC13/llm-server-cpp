@@ -22,11 +22,35 @@
         "LLM_SANITIZE": "thread",
         "CMAKE_CROSSCOMPILING_EMULATOR": "setarch;-R"
       }
+    },
+    {
+      "name": "release",
+      "displayName": "Optimized for this machine, for real use and benchmarks",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_FLAGS": "-march=native"
+      }
+    },
+    {
+      "name": "fuzz",
+      "displayName": "Feeds damaged weight files to the loader",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/fuzz",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "LLM_FUZZ": "ON",
+        "LLM_SANITIZE": "fuzzer-no-link,address,undefined"
+      }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
-    { "name": "tsan", "configurePreset": "tsan" }
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "fuzz", "configurePreset": "fuzz" }
   ],
   "testPresets": [
     {

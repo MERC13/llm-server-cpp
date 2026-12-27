@@ -3,12 +3,7 @@
 ## Now
 
 - Milestone: 1 (one request on the CPU)
-- Next slice: the model runs. Given token IDs, it loads the real weights and its output matches Hugging Face.
-- Targets for it:
-  - Accuracy: at most twice Hugging Face's own 32-bit rounding error, both measured against a 64-bit run
-  - Output: the same 32 tokens as Hugging Face on 8 prompts
-  - Memory: under 3 GB
-  - Bad files: a damaged weight file gives an error, never a crash
+- Next slice: a fast first token. The brief is waiting for my decisions (see Open).
 
 ## Done
 
@@ -17,6 +12,11 @@
 - 2026-12-26: CMake, GoogleTest 1.18.0 and the first failing test added
 - 2026-12-26: development cycle written into `CLAUDE.md`, and `MappedFile` built with it (see `docs/ai-log.md`)
 - 2026-12-27: `scripts/check.py` added and used to redo `MappedFile`; `scripts/test_check.py` tries to fool it in 17 ways
+- 2026-12-27: the model runs. It loads the real weights and matches Hugging Face. `scripts/check_model.py` measures it against these targets:
+  - Accuracy: at most twice Hugging Face's own 32-bit rounding error, both measured against a 64-bit run
+  - Output: the same 32 tokens as Hugging Face on 8 prompts
+  - Memory: under 3 GB
+  - Bad files: a damaged weight file gives an error, never a crash. Not fully met: damage that leaves plausible numbers gives no error.
 - 2026-12-26: `tsan` preset added and tried on a deliberate race, which it caught, and on a clean test, which passed
 
 ## Decisions made
@@ -38,6 +38,8 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 
 ## Open
 
+- Process the prompt in blocks or one token at a time, and how to split the work between threads.
+- Whether to verify the weight file's checksum, and when.
 - Folder layout, proposed by Claude: `src/model/` (weights, forward pass, cache), `src/kernels/` (dot product and other math), `src/server/` (HTTP, scheduler) and `src/main.cpp`. Kernels get their own folder so the SIMD files can have their own compiler flags.
 
 ## Plan edits
@@ -62,6 +64,8 @@ Model, from the `model.safetensors` header and `config.json` of `Qwen/Qwen2.5-0.
 - `q_proj`, `k_proj` and `v_proj` have biases and `o_proj` doesn't. `config.json` doesn't mention this.
 - Tensor data starts 32,288 bytes into the file, which is 32 bytes off a 64-byte boundary
 - Calculated memory: 1.98 GB of weights at F32, plus 24 KiB of KV cache per token at F32 (768 MiB for 16 users at 2,048 tokens each)
+
+Speed before any optimization, one thread, release build, a rough check and not a benchmark (2026-12-27): loading takes about 1.3 s once the file is in memory. A 129-token prompt took 10.0 to 11.5 s in 3 runs, and a 1,030-token prompt took 89 s, or about 12 tokens/s. Peak memory was 2.97 GB in every run, because it peaks while loading.
 
 llama.cpp at commit `a08d6ab7`: the `qwen2` architecture is registered in `src/llama-arch.cpp`. Qwen publishes official GGUF files, including Q8_0 and Q4_0.
 

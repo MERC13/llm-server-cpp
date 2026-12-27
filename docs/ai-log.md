@@ -4,10 +4,41 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 
 ## Mistakes by what found them
 
-| Slice | Tests and sanitizers | Breaking the code on purpose | Fresh reviewer |
-|---|---|---|---|
-| 1. `MappedFile` | 0 | 3 | 4 |
-| 2. The checker, and `MappedFile` again | 0 | 2 | 9 |
+| Slice | Tests and sanitizers | Breaking the code on purpose | Fresh reviewer | Testing the checker |
+|---|---|---|---|---|
+| 1. `MappedFile` | 0 | 3 | 4 | - |
+| 2. The checker, and `MappedFile` again | 0 | 2 | 9 | - |
+| 3. The model runs | 1 | 8 | 6 | 3 |
+
+## 3. The model runs (2026-12-27)
+
+**Goal:** load the real weights and give the same answers as Hugging Face.
+
+**I decided:** the server is for many agents that share a long prompt. I agreed to the targets: at most twice Hugging Face's own rounding error, the same 32 tokens on 8 prompts, under 3 GB, and an error instead of a crash for damaged files.
+**Claude decided:** the correct answers come from a 64-bit Hugging Face run. Two parts of Hugging Face's code quietly use 32 bits even then, so the export script replaces both. The reviewer wrote its own 64-bit version, and the two agree within 8.3e-13.
+
+**Found by the sanitizers:** a test used a temporary object after it was gone.
+
+**Found by breaking the code on purpose:** eight things the tests never checked. Four were in the first version: a config check that another check was hiding, a token count such as `3x`, a weight file of exactly 8 bytes, and weights listed in a different order from the data. Four more were in the fixes for the reviewer's problems: token 0, a prompt of exactly the maximum length, a `rope_theta` just above its limit, and a check for unusable weights that a later check was hiding. The harmless survivors led to simpler code instead.
+
+**Found by a reviewer that hadn't seen the reasoning,** after every test passed:
+
+1. A huge token count crashed the program.
+2. Some damaged files gave wrong answers with no error, such as a file that is zeros after some point, or a config with nonsense numbers or settings this code ignores.
+3. Memory went over 3 GB on long answers. The check measured only one token, which hid it.
+4. A bad number in a prompt silently cut the prompt short.
+5. A full disk was reported as success.
+6. A damaged header could use about 77 times its size in memory.
+
+All six are fixed, each with a test.
+
+**Found by testing the checker itself:**
+
+1. The damaged-file check passed after trying only 28 files, because the fuzzer spent its time on log messages. It tried 32,021 in the next full run, and the check now fails below 10,000.
+2. Tests that ran at the same time shared temporary files and broke each other, which counted as catching a bug. Each run now has its own folder, and unbroken copies are hidden among the broken ones: if one fails, the result is thrown out.
+3. A planted hole made the loader create a view past the end of the file, and nothing noticed. The sanitizer builds now also switch on the standard library's own checks.
+
+**Still weak:** a damaged weight that is still a plausible number changes the answer with no error (67 of 500 single flipped bits did). Only a checksum can catch that.
 
 ## 2. The checker, and `MappedFile` again (2026-12-27)
 
