@@ -3,14 +3,20 @@
 ## Now
 
 - Milestone: 1 (one request on the CPU)
-- Current task: `MappedFile` in `src/model/mapped_file.h` and `.cpp`. Its test is `tests/mapped_file_test.cpp`, which fails because the class doesn't exist yet.
-- After that: tests for what this one doesn't cover (move assignment, missing file, empty file), then parsing the safetensors header
+- Next slice: the model runs. Given token IDs, it loads the real weights and its output matches Hugging Face.
+- Targets for it:
+  - Accuracy: at most twice Hugging Face's own 32-bit rounding error, both measured against a 64-bit run
+  - Output: the same 32 tokens as Hugging Face on 8 prompts
+  - Memory: under 3 GB
+  - Bad files: a damaged weight file gives an error, never a crash
 
 ## Done
 
 - 2026-12-26: rules saved to `CLAUDE.md`; model options and machine checked
 - 2026-12-26: repo copied from `/mnt/c/Users/jonah/Code/llm-server-cpp` to `~/code/llm-server-cpp`.
 - 2026-12-26: CMake, GoogleTest 1.18.0 and the first failing test added
+- 2026-12-26: development cycle written into `CLAUDE.md`, and `MappedFile` built with it (see `docs/ai-log.md`)
+- 2026-12-27: `scripts/check.py` added and used to redo `MappedFile`; `scripts/test_check.py` tries to fool it in 17 ways
 - 2026-12-26: `tsan` preset added and tried on a deliberate race, which it caught, and on a clean test, which passed
 
 ## Decisions made
@@ -23,6 +29,10 @@
 | 2026-12-26 | B. Tensors are non-owning views with one owner | No hidden copies; a view must not outlive its owner |
 | 2026-12-26 | C. Read-only model, cache passed in, one sequence for now | Threads can share the model; batching mostly changes attention |
 | 2026-12-26 | The project goes on my resume after milestone 1, then the entry is updated after milestone 2 | I'm sending applications every day until about the end of February 2027 |
+| 2026-12-26 | Claude writes the code, including `src/`. I choose the design, review and verify. This replaces the plan where I wrote `src/` by hand. | I think showing AI-assisted coding is worth more to me than writing it all myself |
+| 2026-12-27 | I make the high-level design decisions and don't read code. `scripts/check.py` and a fresh agent take over the review. This replaces the cycle where I reviewed every change. | I want my time to go into design, with a short, clean cycle |
+| 2026-12-27 | The server is for many AI agents that start with the same long prompt. We optimize for a fast first token and little memory for each extra agent. The alternatives were many unrelated users, or one person on a laptop. | Large, easy-to-explain gain: 16 agents sharing a 2,000-token prompt need 47 MiB of KV cache for it instead of 750 MiB (calculated) |
+| 2026-12-27 | Claude merges to `main` and pushes to the private repo when a slice passes every check | Less waiting on me |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
 
@@ -38,6 +48,8 @@ Made by Claude on 2026-12-26 after I said it could use its judgment. I can undo 
 - Milestone 1 works on token IDs, and the tokenizer waits for 2a. Why: it keeps the first milestone about the model, and Hugging Face's tokenizer library is in Rust, which isn't installed here.
 - Milestone 1 must also pass ThreadSanitizer. Why: that's where threads first appear.
 - Milestone 2 is built in two parts, 2a (streaming) and 2b (batching). Why: a working demo sooner, and HTTP bugs stay separate from batching bugs.
+- Scope grew after Claude took over writing the code: fuzzing the weight-file parser (1), a KV cache in shared blocks (2c) and speculative decoding (5). A CUDA version is optional (6). Why: each one has an exact check, such as identical output with it on and off, and an equivalent in llama.cpp to measure against. More models or a chat page would add code to review without showing much more.
+- Milestone 2 uses OpenAI's chat format. Why: llama.cpp's server supports it too, so one load generator can test both.
 - Milestone 4 also reports bits per weight, perplexity, and llama.cpp's commit and build flags. Why: "same precision" isn't a fair comparison without them.
 
 ## Facts checked
@@ -62,4 +74,6 @@ Filesystem probe, one session, 512 MB file, 3 runs each (a rough check, not a be
 
 ThreadSanitizer: a program built with g++ 13.3 and `-fsanitize=thread` crashed at startup in 5 of 5 runs (`unexpected memory mapping` in 4, a segfault in 1). Run through `setarch -R`, which turns off address randomization for that process, it worked in 5 of 5. The `tsan` preset does this for every test. CMake 3.29 and later have `CMAKE_TEST_LAUNCHER` for the same job.
 
-Tools: `perf` and `valgrind` aren't installed. `perf` is needed for milestone 4 and installing it needs sudo.
+llama.cpp's server docs at commit `a08d6ab7`: it has an OpenAI-compatible `/v1/chat/completions`, prompt caching is on by default (`--no-cache-prompt` turns it off), and `--spec-type ngram-simple` does speculative decoding from earlier text.
+
+Hardware and tools: NVIDIA RTX 4070 Laptop GPU with 8 GB, visible from WSL. clang 18 with libFuzzer is installed. `nvcc` (needed for CUDA), `perf` and `valgrind` aren't. `perf` is needed for milestone 4 and installing it needs sudo.
