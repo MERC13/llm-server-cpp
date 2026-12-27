@@ -3,8 +3,8 @@
 ## Now
 
 - Milestone: 1 (one request on the CPU)
-- Waiting for my review: `MappedFile`, on the branch `mapped-file`
-- After that: CI that runs both presets on every pull request, then parsing the safetensors header
+- Next slice: the model runs. Given token IDs, it loads the real weights and its output matches Hugging Face.
+- Waiting for my decision: who the server is for (see Open)
 
 ## Done
 
@@ -12,6 +12,7 @@
 - 2026-12-26: repo copied from `/mnt/c/Users/jonah/Code/llm-server-cpp` to `~/code/llm-server-cpp`.
 - 2026-12-26: CMake, GoogleTest 1.18.0 and the first failing test added
 - 2026-12-26: development cycle written into `CLAUDE.md`, and `MappedFile` built with it (see `docs/ai-log.md`)
+- 2026-12-27: `scripts/check.py` added and used to redo `MappedFile`; `scripts/test_check.py` tries to fool it in 17 ways
 - 2026-12-26: `tsan` preset added and tried on a deliberate race, which it caught, and on a clean test, which passed
 
 ## Decisions made
@@ -25,11 +26,16 @@
 | 2026-12-26 | C. Read-only model, cache passed in, one sequence for now | Threads can share the model; batching mostly changes attention |
 | 2026-12-26 | The project goes on my resume after milestone 1, then the entry is updated after milestone 2 | I'm sending applications every day until about the end of February 2027 |
 | 2026-12-26 | Claude writes the code, including `src/`. I choose the design, review and verify. This replaces the plan where I wrote `src/` by hand. | I think showing AI-assisted coding is worth more to me than writing it all myself |
+| 2026-12-27 | I make the high-level design decisions and don't read code. `scripts/check.py` and a fresh agent take over the review. This replaces the cycle where I reviewed every change. | I want my time to go into design, with a short, clean cycle |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
 
 ## Open
 
+- Who the server is for. This decides what we optimize and what the load test looks like. Claude recommends the first.
+  1. Many AI agents that start with the same long prompt. Goal: a fast first token and little memory for each extra agent. Calculated: 16 agents sharing a 2,000-token prompt need 47 MiB of KV cache for it if they share and 750 MiB if they don't.
+  2. Many unrelated users. Goal: the most tokens per second in total.
+  3. One person on a laptop. Goal: the fastest single answer.
 - Folder layout, proposed by Claude: `src/model/` (weights, forward pass, cache), `src/kernels/` (dot product and other math), `src/server/` (HTTP, scheduler) and `src/main.cpp`. Kernels get their own folder so the SIMD files can have their own compiler flags.
 
 ## Plan edits

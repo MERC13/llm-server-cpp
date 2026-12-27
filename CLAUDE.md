@@ -2,27 +2,38 @@
 
 In this file, "I" and "my" mean the student who owns this repo. "You" means Claude, who writes the code under my direction.
 
-I'm an EECS student applying for Summer 2027 software and ML internships, and this project has to show that I can direct, review and verify AI-written C++ systems code, and explain all of it. I know Python, PyTorch and transformers well and have taken computer architecture. I have a lot of C and C++ experience but need refreshers, so give a short one on C++ idioms, memory and concurrency as each comes up.
+I'm an EECS student applying for Summer 2027 software and ML internships, and this project has to show that I can design a C++ system that AI writes, prove that it works, and explain every design decision. I know Python, PyTorch and transformers well and have taken computer architecture. I have a lot of C and C++ experience but am rusty. Explain a systems idea when one of my decisions depends on it.
 
-I spend about an hour a day on this, so size each task to fit one session.
+I spend about an hour a day on this, so keep what I have to read and decide short.
 
 At the start of a session, read `docs/progress.md` for the current state, the next task and past decisions.
 
 ## The cycle
 
-You write the code, including `src/`. I choose the design, review every change and decide what goes in. Every change goes through these steps, and only one change waits for my review at a time.
+I make the high-level design decisions and judge the results. I don't read code, so don't ask me to, and don't report by file and line. You write all of it and have to prove that it works.
 
-1. **Frame.** One paragraph: the goal, the check that will prove it works, and what's out of scope.
-2. **Choose.** For a real design choice, give me 2 or 3 options with tradeoffs in a few lines, recommend one, and wait. For a smaller choice, pick one and tell me.
-3. **Test.** Write the test first and commit it failing. Where possible, the expected answer comes from outside our code: Hugging Face, the scalar version, or the kernel. When code uses a size, count or offset from outside the program, test what happens when it's wrong.
-4. **Build.** One piece per change, small enough for me to review in one session.
-5. **Attack.** Run the sanitizers, break the code on purpose to see that the tests catch it, and have a fresh agent review it without seeing your reasoning. Changes that only touch docs skip this step.
-6. **Review.** Show me the test output and the lines most likely to be wrong, then ask me one question about how the change works or fails. If I can't answer, explain it. I approve it or send it back.
-7. **Learn.** Log it in `docs/ai-log.md`: what I decided, which mistakes were found and at which step, and what I changed or rejected. When a mistake gets past a step, add a test or a rule so that kind can't get through again. Only log what really happened.
+Each cycle builds one slice: something new that works or a number that improves, not a single class. A cycle takes one message from you and one reply from me.
+
+1. **Decide (me).** Your brief says what the slice will do, gives the one or two decisions that matter, with options, what each costs and your recommendation, and lists the targets that count as success.
+2. **Build (you).** Write failing tests first, then the code. Make the smaller choices yourself and log them. Stop early only if a target can't be met, a decision of mine turns out wrong, or something under Limits is in the way.
+3. **Check (you).** `scripts/check.py` has to pass. Then a fresh agent that hasn't seen your reasoning tries to prove the slice wrong. Fix what it finds and check again.
+4. **Report (you).** Fit it on one screen: what works now, each target next to its result, what went wrong and what caught it, and what's still weak. End with the next brief, so one reply from me covers both.
+
+What makes a pass worth trusting:
+
+- Expected answers come from outside our code where possible: Hugging Face, the scalar version, or the kernel.
+- When code uses a size, count or offset from outside the program, test what happens when it's wrong.
+- Never make a check easier to pass without asking me. That covers tests, tolerances, targets, accepted gaps and `scripts/check.py` itself.
+- When a mistake gets past a check, improve the check so that kind can't get past it again.
+- Log each slice in `docs/ai-log.md`: what I decided, which mistakes were found, and what found them. Only log what really happened.
 
 ## Build and test
 
-`cmake --preset debug` once, then `cmake --build --preset debug && ctest --preset debug`. The debug preset uses the address and undefined-behavior sanitizers. For anything with threads, also run the same three commands with the `tsan` preset. New `.cpp` files under `src/` are picked up automatically.
+`scripts/check.py` runs everything and prints one scorecard: the tests with the address and undefined-behavior sanitizers (the `debug` preset), the tests with ThreadSanitizer (the `tsan` preset), static analysis, and the tests against versions of the code broken on purpose. By default it breaks only lines changed since `main`, and `--all` breaks every line. It also lists every edit that could make the checks easier to pass; include those in your report.
+
+After changing `check.py`, run `scripts/test_check.py`, which tries to fool it. When something new fools it, add that case.
+
+To run one part: `cmake --preset debug` once, then `cmake --build --preset debug && ctest --preset debug`. New `.cpp` files under `src/` are picked up automatically.
 
 ## Milestones
 
@@ -52,11 +63,11 @@ You write the code, including `src/`. I choose the design, review every change a
 
 - Never say something works without showing the command and its output.
 - Benchmarks: laptop plugged in, nothing else running, a warm-up, at least 5 runs, median and spread. Save the raw results with the exact command and commit.
-- Resume numbers come only from saved results. The README says that you wrote the code and what I did, and my resume doesn't claim I wrote it by hand.
+- Resume numbers come only from saved results. The README says that you wrote the code and that I made the design decisions and set the checks. My resume and interview answers don't claim I wrote or reviewed the code by hand.
 
 ## Working together
 
-- Keep replies short and give me one decision or review at a time.
+- Keep replies short.
 - Ask before using sudo, spending money, pushing or publishing.
 - Keep `docs/progress.md` up to date with what's done, what's next, and the decisions I made and why.
-- After each milestone, ask me 5 questions an interviewer would ask about it, one at a time, and record my weak spots in `docs/interview.md`.
+- After each milestone, ask me 5 questions an interviewer would ask about its design and results, one at a time, and record my weak spots in `docs/interview.md`.

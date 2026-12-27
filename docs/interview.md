@@ -2,20 +2,21 @@
 
 ## "How do you use AI?"
 
-The answer has four parts: a belief, what I do because of it, one real story, and what I still don't trust AI with. The story makes it mine, so it has to come from `docs/ai-log.md` and have happened.
+The answer has three parts: a belief, what I built because of it, and one true story from `docs/ai-log.md`.
 
-**Draft, from the first change:**
+**Draft:**
 
-> I assume AI-written code and AI-written tests share the same blind spots, so passing tests aren't enough for me. In my C++ inference server, AI writes the code, and every change has to survive an attack before I review it. The first component maps the weight file into memory, and all its tests passed. But the code assumed a file of size zero is empty, and so did the tests. A pipe full of data also reports size zero, so it would have loaded nothing, with no error. A second agent that hadn't seen the first one's reasoning found that. We also broke the code on purpose in 12 ways, and 2 of them got past the tests. I log which step catches each mistake, so I know where to spend my own review time.
+> I make the design decisions, and I don't let the AI judge its own work. In my C++ inference server, AI writes all the code. Its first plan had me reviewing every change. I turned that down, because I wanted my time to go into design, so the proof had to come from somewhere else. Now one command breaks the code in every way it can generate and fails if the tests miss any of them. The first time it ran, it took 10 seconds and found 9 broken versions that passed tests the AI had called finished. Four of them were one real hole: nobody had tested a server that starts with standard input closed.
 
-**What it still needs:** a mistake that I caught, or a time I overruled the AI and was right or wrong. Replace the story when I have one.
+Say why I turned the first plan down in my own words.
 
-**Follow-ups to be ready for:**
+**The hard follow-up: "So you don't understand your own code?"** I have to be honest that I don't read it line by line. What I can explain is every design decision, what it cost, what we measured and how we know it's right. For a role that is mostly C++, expect to be asked to go through some of the code anyway.
 
-- What did the AI get wrong that you caught yourself?
-- What don't you let it do?
-- How do you know you understand code you didn't write?
-- When did it slow you down?
+**Other follow-ups to be ready for:**
+
+- When did you overrule the AI, and were you right?
+- How could your checks still be fooled? (I had a second AI try. It found nine ways to get "ALL CHECKS PASS" when something was wrong. All nine are fixed, and a test now tries to fool the checker whenever it changes. What's left: a test that expects the wrong answer, so the expected answers come from outside, such as Hugging Face.)
+- When did AI slow you down?
 - Which parts of this project are yours?
 
 ## Weak spots
