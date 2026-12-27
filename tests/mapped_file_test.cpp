@@ -85,16 +85,16 @@ bool IsOpen(const fs::path& path) {
   return false;
 }
 
-// Opens a path that must fail and returns the error, or nothing if it didn't throw. Every error
-// must name the path.
-std::optional<std::system_error> OpenError(const fs::path& path) {
+// Opens a path that must fail and returns its error, which is empty if nothing was thrown. Every
+// error must name the path.
+std::error_code OpenError(const fs::path& path) {
   try {
     llm::MappedFile file(path);
   } catch (const std::system_error& error) {
     EXPECT_NE(std::string(error.what()).find(path.string()), std::string::npos) << error.what();
-    return error;
+    return error.code();
   }
-  return std::nullopt;
+  return {};
 }
 
 TEST(MappedFile, OwnsTheMappingAcrossAMove) {
@@ -147,10 +147,9 @@ TEST(MappedFile, MoveAssignmentReleasesTheOldMapping) {
 TEST(MappedFile, MissingFileThrows) {
   const TempPath path("missing");
 
-  const auto error = OpenError(path.get());
+  const std::error_code error = OpenError(path.get());
 
-  ASSERT_TRUE(error.has_value()) << "opening a missing file did not throw";
-  EXPECT_EQ(error->code(), std::errc::no_such_file_or_directory);
+  EXPECT_EQ(error, std::errc::no_such_file_or_directory);
 }
 
 // open() accepts a directory, so this is a failure after the descriptor exists.
@@ -158,10 +157,9 @@ TEST(MappedFile, DirectoryThrowsAndClosesTheDescriptor) {
   const TempPath path("directory");
   fs::create_directory(path.get());
 
-  const auto error = OpenError(path.get());
+  const std::error_code error = OpenError(path.get());
 
-  ASSERT_TRUE(error.has_value()) << "opening a directory did not throw";
-  EXPECT_EQ(error->code(), std::errc::is_a_directory) << error->what();
+  EXPECT_EQ(error, std::errc::is_a_directory);
   EXPECT_FALSE(IsOpen(path.get())) << "the constructor threw without closing the descriptor";
 }
 
@@ -171,12 +169,11 @@ TEST(MappedFile, PipeThrows) {
   ASSERT_EQ(pipe(ends), 0);
   ASSERT_EQ(write(ends[1], "data", 4), 4);
 
-  const auto error = OpenError("/proc/self/fd/" + std::to_string(ends[0]));
+  const std::error_code error = OpenError("/proc/self/fd/" + std::to_string(ends[0]));
   close(ends[0]);
   close(ends[1]);
 
-  ASSERT_TRUE(error.has_value()) << "a pipe holding data was treated as an empty file";
-  EXPECT_EQ(error->code(), std::errc::no_such_device) << error->what();
+  EXPECT_EQ(error, std::errc::no_such_device) << "a pipe must not look like an empty file";
 }
 
 // A sysfs file opens and reports a size, but the kernel refuses to map it.
@@ -184,11 +181,29 @@ TEST(MappedFile, FailedMmapThrowsAndClosesTheDescriptor) {
   const fs::path path = "/sys/devices/system/cpu/online";
   ASSERT_GT(fs::file_size(path), 0u) << "this test needs a file that opens but can't be mapped";
 
-  const auto error = OpenError(path);
+  const std::error_code error = OpenError(path);
 
-  ASSERT_TRUE(error.has_value()) << "a failed mmap did not throw";
-  EXPECT_EQ(error->code(), std::errc::no_such_device) << error->what();
+  EXPECT_EQ(error, std::errc::no_such_device);
   EXPECT_FALSE(IsOpen(path)) << "the constructor threw without closing the descriptor";
+}
+
+// With standard input closed, as in many background servers, open() returns descriptor 0.
+TEST(MappedFile, WorksWhenTheDescriptorIsZero) {
+  const TempPath path("zero");
+  path.Write("weights");
+  const int saved_stdin = dup(STDIN_FILENO);
+  close(STDIN_FILENO);
+
+  std::string contents;
+  EXPECT_NO_THROW(contents = ToString(llm::MappedFile(path.get()).bytes()));
+  const bool left_open = IsOpen(path.get());
+  if (saved_stdin >= 0) {
+    dup2(saved_stdin, STDIN_FILENO);
+    close(saved_stdin);
+  }
+
+  EXPECT_EQ(contents, "weights");
+  EXPECT_FALSE(left_open) << "descriptor 0 was never closed";
 }
 
 // mmap rejects a length of zero, so this needs its own path.

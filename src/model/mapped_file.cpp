@@ -38,7 +38,7 @@ class ScopedFd {
 }  // namespace
 
 MappedFile::MappedFile(const std::filesystem::path& path) {
-  const ScopedFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  const ScopedFd fd(::open(path.c_str(), O_RDONLY));
   if (fd.get() < 0) ThrowError(errno, "open", path);
 
   struct stat info {};

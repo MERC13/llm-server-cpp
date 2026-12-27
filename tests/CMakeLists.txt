@@ -5,9 +5,12 @@ FetchContent_Declare(
   URL_HASH SHA256=6e3191c1455468b3fc35a417fb565c1c5071aee1b7e7f85e30cf48a98d37d8b5
 )
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 include(GoogleTest)
 
-add_executable(llm_tests mapped_file_test.cpp)
+# Every test file joins, so none can be left out by accident.
+file(GLOB LLM_TESTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp")
+add_executable(llm_tests ${LLM_TESTS})
 target_link_libraries(llm_tests PRIVATE llm GTest::gtest_main)
 gtest_discover_tests(llm_tests)
