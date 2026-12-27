@@ -53,7 +53,7 @@ TEST(Config, RejectsWhatTheModelCodeDoesNotSupport) {
       {"rope_scaling", json{{"rope_type", "yarn"}}},
       {"vocab_size", 0},            {"hidden_size", -24},
       {"num_hidden_layers", 0},     {"num_attention_heads", 0},
-      {"num_attention_heads", 5},   {"num_key_value_heads", 4},
+      {"num_attention_heads", 10},  {"num_key_value_heads", 4},
       {"num_attention_heads", 24},  {"intermediate_size", "40"},
       {"rms_norm_eps", "small"},    {"rope_theta", nullptr},
   };
@@ -62,8 +62,9 @@ TEST(Config, RejectsWhatTheModelCodeDoesNotSupport) {
     config[key] = value;
     EXPECT_NE(ConfigError(config).find("config.json"), std::string::npos) << key << " = " << value;
   }
-  for (const auto& [key, value] : TinyConfig().items()) {
-    json config = TinyConfig();
+  const json complete = TinyConfig();
+  for (const auto& [key, value] : complete.items()) {
+    json config = complete;
     config.erase(key);
     const bool optional = key == "architectures" || key == "max_position_embeddings";
     EXPECT_EQ(ConfigError(config).empty(), optional) << "without " << key;

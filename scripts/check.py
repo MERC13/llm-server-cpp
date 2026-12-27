@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run every automated check and print one scorecard. Exits 1 if any check fails.
 
-  scripts/check.py         break the lines of src/ that changed since main, or all if none did
-  scripts/check.py --all   break every line of src/
+  scripts/check.py         for while you work: breaks lines of src/ that changed since main, or
+                           any line if none did, and samples them if there are many
+  scripts/check.py --all   for before a merge: tests every broken version of every line
 
 After changing this script, run scripts/test_check.py, which tries to fool it.
 """
@@ -25,7 +26,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEBUG = ROOT / "build/debug"
 GAPS = ROOT / "tests/accepted_gaps.toml"
-MAX_BROKEN_VERSIONS = 150  # Above this, test a random sample and say so.
+SAMPLE = 150  # The most broken versions to test without --all.
+FUZZ_SECONDS, FUZZ_JOBS = 10, 4
+COMPILE_TIMEOUT = 120  # Broken code can keep a compiler busy almost forever.
 CODE_SUFFIXES = (".cpp", ".h", ".hpp")
 SANITIZERS = {"debug": "-fsanitize=address,undefined", "tsan": "-fsanitize=thread"}
 
@@ -92,6 +95,40 @@ def check_static_analysis():
     if problems or any(code for code, _ in results):
         return False, f"{len(problems)} problems", "\n".join(problems) or tail(output)
     return True, f"no problems in {len(files)} files", ""
+
+
+def check_damaged_files():
+    """Loads thousands of randomly damaged copies of the tiny model."""
+    code, output = run(["cmake", "--build", "--preset", "fuzz"])
+    if code:
+        return False, "does not build", tail(output)
+    # The example goes in a new folder, because the fuzzer saves files it finds interesting there.
+    with tempfile.TemporaryDirectory(prefix="fuzz-") as folder:
+        example = (ROOT / "tests/data/tiny/model.safetensors").read_bytes()
+        (Path(folder) / "example").write_bytes(example)
+        command = [str(ROOT / "build/fuzz/load_model_fuzz"), folder, f"-max_total_time={FUZZ_SECONDS}",
+                   f"-max_len={len(example) + 64}", "-print_final_stats=1", "-seed=0"]  # fmt: skip
+        dictionary = ROOT / "tests/fuzz/safetensors.dict"
+        with futures.ThreadPoolExecutor(FUZZ_JOBS) as pool:
+            jobs = [pool.submit(run, [*command, f"-dict={dictionary}"], folder) for _ in range(FUZZ_JOBS)]
+            results = [job.result() for job in jobs]
+    files = sum(int(n) for _, text in results for n in re.findall(r"number_of_executed_units: (\d+)", text))
+    for code, text in results:
+        if code:
+            return False, "a damaged weight file crashed the loader", tail(text, 40)
+    return files > 0, f"{files:,} damaged weight files, no crash", ""
+
+
+def check_real_model():
+    python, reference = ROOT / ".venv/bin/python", ROOT / "models/reference/logits.npy"
+    if not python.exists() or not reference.exists():
+        return False, "not run: set up scripts/requirements.txt and run export_reference.py real", ""
+    code, output = run(["cmake", "--build", "--preset", "release"])
+    if code:
+        return False, "does not build", tail(output)
+    code, output = run([str(python), "scripts/check_model.py"])
+    passed = len(re.findall(r"^pass ", output, re.M))
+    return code == 0, f"{passed} of {len(re.findall('^(?:pass|FAIL) ', output, re.M))} targets met", output
 
 
 # --- Breaking the code on purpose ---
@@ -184,9 +221,11 @@ def broken_versions(path, numbers):
             first = last  # Walk back to where a wrapped statement starts.
             while first and codes[first - 1] and not codes[first - 1].endswith((";", "{", "}", ":")):
                 first -= 1
-            # A program that compiles never calls a deleted function, so removing one changes nothing.
-            deleted_function = "= delete;" in " ".join(codes[first : last + 1])
-            if not deleted_function and numbers & set(range(first + 1, last + 2)):
+            # Skip the end of a longer block, because removing only that never compiles. Skip deleted
+            # functions too: a program that compiles never calls one, so removing it changes nothing.
+            statement = " ".join(codes[first : last + 1])
+            whole = all(statement.count(a) == statement.count(b) for a, b in ("{}", "()", "[]"))
+            if whole and "= delete;" not in statement and numbers & set(range(first + 1, last + 2)):
                 add(first, last, "")
     return versions
 
@@ -208,10 +247,12 @@ class DebugBuild:
                 self.compile[words[words.index("-o") + 1]] = words
             elif "tests/llm_tests" in words:
                 self.link = words
+        # Source files compile faster than tests, so try them first in case they don't compile.
+        self.compile = dict(sorted(self.compile.items(), key=lambda item: item[0].startswith("tests/")))
         if not self.link:
             raise RuntimeError("cannot find the command that links llm_tests")
 
-    def test(self, path, text, timeout):
+    def test(self, path, text, timeout, cpu_seconds):
         """Tests the program with `path` replaced by `text`.
 
         Returns "caught", "survived", "skipped" (it doesn't compile), "timeout" or "killed".
@@ -228,10 +269,14 @@ class DebugBuild:
                 command[command.index("-o") + 1] = out
                 if "-MF" in command:
                     command[command.index("-MF") + 1] = f"{folder}/{n}.d"
-                command = [str(broken) if word == str(path) else word for word in command]
+                # Debug information would only slow this down.
+                command = [str(broken) if word == str(path) else word for word in command if word != "-g"]
                 # Searched first, so a broken header wins. The second finds the file's neighbours.
-                command[1:1] = [f"-I{folder}/src", f"-iquote{path.parent}"]
-                code, output = run(command, cwd=DEBUG)
+                command[1:1] = [f"-iquote{folder}/src", f"-I{folder}/src", f"-iquote{path.parent}"]
+                try:
+                    code, output = run(command, cwd=DEBUG, timeout=COMPILE_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    return "skipped"
                 if "Killed" in output or code < 0:
                     return "killed"
                 if code:
@@ -248,8 +293,11 @@ class DebugBuild:
             code, output = run(link, cwd=DEBUG)
             if code:
                 raise RuntimeError(f"cannot link a broken version: {tail(output, 3)}")
+            # A loop that never ends uses up its processor time. Unlike the clock, that hardly depends
+            # on what else is running, so it needs no second try.
+            limited = ["prlimit", f"--cpu={cpu_seconds}", f"{folder}/tests"]
             try:
-                code, _ = run([f"{folder}/tests"], cwd=DEBUG / "tests", timeout=timeout)
+                code, _ = run(limited, cwd=DEBUG / "tests", timeout=timeout)
             except subprocess.TimeoutExpired:
                 return "timeout"
             if code == -9:
@@ -271,26 +319,28 @@ def check_broken_versions(everything):
     if not versions:
         return False, "found nothing in src/ to break", ""
     found = len(versions)
-    if found > MAX_BROKEN_VERSIONS:
-        versions = random.Random(0).sample(versions, MAX_BROKEN_VERSIONS)
+    if found > SAMPLE and not everything:
+        versions = random.Random(0).sample(versions, SAMPLE)
 
     build = DebugBuild()
-    began = time.time()
-    code, output = run([str(DEBUG / "tests/llm_tests")], cwd=DEBUG / "tests")
-    normal = time.time() - began
+    process = subprocess.Popen([str(DEBUG / "tests/llm_tests")], cwd=DEBUG / "tests",
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
+    _, code, usage = os.wait4(process.pid, 0)
     if code:
-        return False, "the unbroken tests fail when run together", tail(output)
+        return False, "the unbroken tests fail when run together", ""
+    cpu = 5 + int(10 * (usage.ru_utime + usage.ru_stime))
+    clock = 10 * cpu  # Only for tests that wait forever without using the processor.
 
     with futures.ThreadPoolExecutor(worker_count()) as pool:
         files = sorted({path for path, *_ in versions})
-        unbroken = list(pool.map(lambda p: build.test(p, p.read_text(), 60 + 10 * normal), files))
+        unbroken = list(pool.map(lambda p: build.test(p, p.read_text(), clock, cpu), files))
         if bad := [p.name for p, result in zip(files, unbroken) if result != "survived"]:
             return False, f"unbroken code fails here, so results mean nothing: {', '.join(bad)}", ""
-        results = list(pool.map(lambda v: build.test(v[0], v[4], 5 + 5 * normal), versions))
-    # Running many at once can slow a test down or use up the memory, so rerun those alone.
+        results = list(pool.map(lambda v: build.test(v[0], v[4], clock, cpu), versions))
+    # Running many at once can use up the memory or the time, so rerun those alone.
     for n, result in enumerate(results):
         if result in ("timeout", "killed"):
-            again = build.test(versions[n][0], versions[n][4], 10 + 5 * normal)
+            again = build.test(versions[n][0], versions[n][4], clock, cpu)
             if again == "killed":
                 raise RuntimeError("a broken version was killed twice, probably for lack of memory")
             results[n] = "caught" if again == "timeout" else again
@@ -344,11 +394,11 @@ def changes_to_the_checks():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("--all", action="store_true", help="break every line of src/")
+    parser.add_argument("--all", action="store_true", help="test every broken version of every line")
     everything = parser.parse_args().all
 
     start = time.time()
-    for preset in ("debug", "tsan"):
+    for preset in ("debug", "tsan", "fuzz", "release"):
         code, output = run(["cmake", "--preset", preset])
         if code:
             sys.exit(f"cannot configure {preset}:\n{tail(output)}")
@@ -366,6 +416,7 @@ def main():
             "Tests + memory errors": pool.submit(timed, check_tests, "debug"),
             "Tests + data races": pool.submit(timed, check_tests, "tsan"),
             "Static analysis": pool.submit(timed, check_static_analysis),
+            "Damaged files": pool.submit(timed, check_damaged_files),
         }
         # This reuses the debug build, so it only makes sense once that passes.
         if jobs["Tests + memory errors"].result()[0]:
@@ -373,6 +424,8 @@ def main():
         else:
             broken = (False, "not run, because the tests fail", "", 0)
         rows = {name: job.result() for name, job in jobs.items()} | {"Broken on purpose": broken}
+    # Runs alone because it needs 3 GB, almost half of this machine's memory.
+    rows["Real model"] = timed(check_real_model)
 
     for name, (passed, detail, _, seconds) in rows.items():
         print(f"{'pass' if passed else 'FAIL'}  {name:23} {detail}  [{seconds:.0f}s]")
