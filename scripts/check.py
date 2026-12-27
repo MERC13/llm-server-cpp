@@ -304,9 +304,10 @@ class DebugBuild:
         Returns "caught", "survived", "skipped" (it doesn't compile), "timeout" or "killed".
         """
         with tempfile.TemporaryDirectory(prefix="broken-") as folder:
-            broken = Path(folder) / "src" / path.relative_to(ROOT / "src")
-            broken.parent.mkdir(parents=True)
-            broken.write_text(text)
+            # A complete copy, because the compiler looks for a header beside the including file first, so
+            # some files would still find the unbroken one.
+            shutil.copytree(ROOT / "src", f"{folder}/src")
+            (Path(folder) / path.relative_to(ROOT)).write_text(text)
             link, new_sources = list(self.link), []
             for n, (obj, command) in enumerate(self.compile.items()):
                 if str(path) not in self.uses.get(obj, ()):
@@ -316,9 +317,7 @@ class DebugBuild:
                 if "-MF" in command:
                     command[command.index("-MF") + 1] = f"{folder}/{n}.d"
                 # Debug information would only slow this down.
-                command = [str(broken) if word == str(path) else word for word in command if word != "-g"]
-                # Searched first, so a broken header wins. The second finds the file's neighbours.
-                command[1:1] = [f"-iquote{folder}/src", f"-I{folder}/src", f"-iquote{path.parent}"]
+                command = [word.replace(f"{ROOT}/src", f"{folder}/src") for word in command if word != "-g"]
                 try:
                     code, output = run(command, cwd=DEBUG, timeout=COMPILE_TIMEOUT)
                 except subprocess.TimeoutExpired:

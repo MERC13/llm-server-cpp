@@ -232,7 +232,7 @@ void Generate(const Model& model, std::span<const int> prompt, std::size_t count
               const std::function<void(int token, std::span<const float> scores)>& on_token) {
   const std::size_t limit = model.config().max_tokens;
   if (count == 0) throw std::invalid_argument("0 tokens to generate leaves nothing to do");
-  if (prompt.size() > limit || count > limit - prompt.size()) {
+  if (count > limit - std::min(prompt.size(), limit)) {
     throw std::invalid_argument("the prompt and answer together can have at most " + std::to_string(limit) + " tokens");
   }
   KvCache cache(model.config(), prompt.size() + count);

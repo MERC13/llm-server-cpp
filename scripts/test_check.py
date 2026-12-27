@@ -82,6 +82,12 @@ int F(int a, int b) {
   return sum.get_future().get();
 }
 """
+# The compiler once found the unbroken header here, so breaking the 48 seemed to change nothing.
+BESIDE = {
+    "src/top.h": "#pragma once\nconstexpr int kTop = 48;\nint Top();\n",
+    "src/top.cpp": '#include "top.h"\nint Top() { return kTop; }\n',
+    "tests/top_test.cpp": '#include "top.h"\n#include <gtest/gtest.h>\nTEST(New, Top) { EXPECT_EQ(Top(), 48); }\n',
+}
 # Fails if another run of the tests is inside it at the same time.
 CLASH = "#include <filesystem>\n#include <thread>\n"
 CLASH_BODY = """
@@ -116,6 +122,7 @@ GROUPS = [
          fails(BROKEN)),
         ("broken version that waits forever", [BROKEN], [],
          source("wait", WAITS) | test("wait", "EXPECT_EQ(F(1, 2), 3);"), True, "PARTIAL RUN"),
+        ("broken header next to the file that uses it", [BROKEN], [], BESIDE, True, "PARTIAL RUN"),
         ("tests that break each other", [BROKEN], [],
          source("clash", RANGE) | test("clash", CLASH_BODY, CLASH), False, "unbroken code fails"),
         ("one accepted gap for two lines", [BROKEN], [],
