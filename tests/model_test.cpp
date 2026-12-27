@@ -94,7 +94,7 @@ TEST(Model, MatchesHuggingFace) {
   const llm::Model model = llm::Model::Load(kTinyModel);
   const json expected = ExpectedAnswers();
   llm::Workers workers(2);
-  for (const llm::Kernel kernel : {llm::Kernel::kScalar, llm::BestKernel()}) {
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
     llm::KvCache cache(model.config());
     double worst = 0.0;
     for (std::size_t n = 0; n < expected["tokens"].size(); ++n) {
@@ -105,7 +105,7 @@ TEST(Model, MatchesHuggingFace) {
         worst = std::max(worst, std::abs(logits[i] - expected["logits"][n][i].get<double>()));
       }
     }
-    EXPECT_LE(worst, 2.0 * expected["error_32bit"].get<double>());
+    EXPECT_LE(worst, 2.0 * expected["error_32bit"].get<double>()) << name;
   }
 }
 
@@ -148,14 +148,14 @@ TEST(Model, BlocksAndThreadsDoNotChangeTheAnswer) {
   const llm::Model model = llm::Model::Load(kTinyModel);
   std::vector<int> prompt(50);
   for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int>(i * 7 % 41);
-  for (const llm::Kernel kernel : {llm::Kernel::kScalar, llm::BestKernel()}) {
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
     llm::Workers one(1);
     const Answer reference = Generate(model, prompt, 3, {.workers = one, .kernel = kernel, .block = 1});
     for (const std::size_t threads : {1, 3}) {
       llm::Workers workers(threads);
       for (const std::size_t block : {1, 2, 7, 49, 50, 51, 1000}) {
         EXPECT_EQ(Generate(model, prompt, 3, {.workers = workers, .kernel = kernel, .block = block}), reference)
-            << threads << " threads, blocks of " << block;
+            << name << ", " << threads << " threads, blocks of " << block;
       }
     }
   }
@@ -168,6 +168,7 @@ TEST(Model, CanBeSharedByThreads) {
   std::vector<Answer> answers(4);
   {
     std::vector<std::jthread> threads;
+    threads.reserve(answers.size());
     for (Answer& answer : answers) {
       threads.emplace_back([&model, &answer] { answer = Generate(model, {1, 2, 3}, 20); });
     }

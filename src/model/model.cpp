@@ -86,7 +86,7 @@ Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file) 
 
 std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, const Compute& compute) const {
   if (tokens.empty()) throw std::invalid_argument("there are no tokens to add");
-  if (compute.block == 0) throw std::invalid_argument("a block needs at least one token");
+  if (compute.block == 0) throw std::invalid_argument("a block needs at least one token, not 0");
   for (const int token : tokens) {
     if (token < 0 || static_cast<std::size_t>(token) >= config_.vocab_size) {
       throw std::invalid_argument("token " + std::to_string(token) + " is not in the vocabulary");
@@ -235,13 +235,15 @@ void Generate(const Model& model, std::span<const int> prompt, std::size_t count
     throw std::invalid_argument("the prompt and answer together can have at most " + std::to_string(limit) + " tokens");
   }
   KvCache cache(model.config());
-  std::vector<float> scores = model.Forward(prompt, cache, compute);
+  int token{};
+  std::span<const int> next = prompt;
   for (std::size_t n = 0; n < count; ++n) {
+    const std::vector<float> scores = model.Forward(next, cache, compute);
     const auto best = std::max_element(scores.begin(), scores.end());
     if (!std::isfinite(*best)) throw std::runtime_error("the model's scores are not finite numbers");
-    const int token = static_cast<int>(best - scores.begin());
+    token = static_cast<int>(best - scores.begin());
     on_token(token, scores);
-    if (n + 1 < count) scores = model.Forward(std::span(&token, 1), cache, compute);
+    next = std::span(&token, 1);
   }
 }
 

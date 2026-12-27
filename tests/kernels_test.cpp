@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -18,28 +19,20 @@ namespace {
 
 using llm::Kernel;
 
-std::vector<Kernel> SupportedKernels() {
-  std::vector<Kernel> kernels;
-  for (const Kernel kernel : {Kernel::kScalar, Kernel::kAvx512}) {
-    if (llm::Supported(kernel)) kernels.push_back(kernel);
-  }
-  return kernels;
-}
-
 // Asks Linux, so a wrong answer can't quietly skip the tests of the fast kernel.
 TEST(Kernels, KnowsWhatTheProcessorSupports) {
   std::ifstream file("/proc/cpuinfo");
   const std::string info{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-  const bool avx512 = info.find(" avx512f ") != std::string::npos;
+  std::map<std::string, Kernel> expected = {{"scalar", Kernel::kScalar}};
+  if (info.find(" avx512f ") != std::string::npos) expected["avx512"] = Kernel::kAvx512;
 
-  EXPECT_TRUE(llm::Supported(Kernel::kScalar));
-  EXPECT_EQ(llm::Supported(Kernel::kAvx512), avx512);
-  EXPECT_EQ(llm::BestKernel(), avx512 ? Kernel::kAvx512 : Kernel::kScalar);
+  EXPECT_EQ(llm::SupportedKernels(), expected);
+  EXPECT_EQ(llm::BestKernel(), expected.contains("avx512") ? Kernel::kAvx512 : Kernel::kScalar);
 }
 
 // Whole numbers this small multiply and add without rounding, so the results must be exact.
 TEST(Kernels, MultiplyIsExactForWholeNumbersOfAnyShape) {
-  for (const Kernel kernel : SupportedKernels()) {
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
     for (const std::size_t columns : {1, 2, 15, 16, 17, 31, 32, 33, 48, 70}) {
       for (std::size_t rows = 1; rows <= 9; ++rows) {
         for (std::size_t inputs = 1; inputs <= 13; ++inputs) {
@@ -54,7 +47,7 @@ TEST(Kernels, MultiplyIsExactForWholeNumbersOfAnyShape) {
               float expected = 0.0f;
               for (std::size_t i = 0; i < columns; ++i) expected += matrix[row * columns + i] * x[n * columns + i];
               ASSERT_EQ(y[n * rows + row], expected)
-                  << columns << " columns, input " << n << " of " << inputs << ", row " << row << " of " << rows;
+                  << name << ": " << columns << " columns, input " << n << " of " << inputs << ", row " << row << " of " << rows;
             }
           }
         }
@@ -65,11 +58,11 @@ TEST(Kernels, MultiplyIsExactForWholeNumbersOfAnyShape) {
 
 // Threads each take some of the rows, so a range must fill its own results and leave the rest alone.
 TEST(Kernels, MultiplyFillsOnlyTheRowsItIsGiven) {
-  const std::vector<float> matrix(10 * 3, 1.0f), x(7 * 3, 2.0f);
-  for (const Kernel kernel : SupportedKernels()) {
+  const std::vector<float> matrix(30, 1.0f), x(21, 2.0f);  // 10 rows and 7 inputs of 3 values
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
     for (std::size_t first = 0; first <= 10; ++first) {
       for (std::size_t last = first; last <= 10; ++last) {
-        std::vector<float> y(7 * 10, -1.0f);
+        std::vector<float> y(70, -1.0f);
         llm::Multiply(kernel, {.matrix = matrix, .inputs = x, .outputs = y, .columns = 3}, first, last);
         for (std::size_t i = 0; i < y.size(); ++i) {
           ASSERT_EQ(y[i], i % 10 >= first && i % 10 < last ? 6.0f : -1.0f) << first << " to " << last;
@@ -85,7 +78,7 @@ TEST(Kernels, MultiplyGivesTheSameBitsInAnyBlock) {
   std::vector<float> matrix(kRows * kColumns), x(kInputs * kColumns);
   for (std::size_t i = 0; i < matrix.size(); ++i) matrix[i] = std::sin(static_cast<float>(i));
   for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::cos(static_cast<float>(3 * i));
-  for (const Kernel kernel : SupportedKernels()) {
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
     std::vector<float> together(kInputs * kRows), alone(kRows);
     llm::Multiply(kernel, {.matrix = matrix, .inputs = x, .outputs = together, .columns = kColumns}, 0, kRows);
     for (std::size_t n = 0; n < kInputs; ++n) {
@@ -109,10 +102,26 @@ TEST(Kernels, FastKernelAgreesWithScalar) {
     size += std::abs(matrix[i] * x[i]);
   }
   const float expected = llm::Dot(matrix.data(), x.data(), kColumns);
-  for (const Kernel kernel : SupportedKernels()) {
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
     std::vector<float> y(1);
     llm::Multiply(kernel, {.matrix = matrix, .inputs = x, .outputs = y, .columns = kColumns}, 0, 1);
     EXPECT_NEAR(y[0], expected, size * 1e-6f);
+  }
+}
+
+// The kernels give nearly the same answers, so nothing else would notice if they were swapped. The
+// product 1.000244140625^2 has one bit too many for a float. The scalar kernel rounds it away before
+// adding, and AVX-512 adds first and rounds once.
+TEST(Kernels, EachKernelRoundsInItsOwnWay) {
+  const float x = 1.0f + std::ldexp(1.0f, -12);
+  std::vector<float> a(32, 0.0f), b(32, 0.0f);
+  a[0] = -1.0f;
+  b[0] = 1.0f + std::ldexp(1.0f, -11);
+  a[16] = b[16] = x;
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+    std::vector<float> y(1);
+    llm::Multiply(kernel, {.matrix = a, .inputs = b, .outputs = y, .columns = 32}, 0, 1);
+    EXPECT_EQ(y[0], name == "avx512" ? std::ldexp(1.0f, -24) : 0.0f) << name;
   }
 }
 
@@ -126,7 +135,7 @@ TEST(Kernels, EveryKernelKeepsSixteenRunningSums) {
   a[16] = -1e8f;
 
   EXPECT_EQ(llm::Dot(a.data(), ones.data(), a.size()), 1.0f);
-  for (const Kernel kernel : SupportedKernels()) {
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
     std::vector<float> y(1);
     llm::Multiply(kernel, {.matrix = a, .inputs = ones, .outputs = y, .columns = 32}, 0, 1);
     EXPECT_EQ(y[0], 1.0f);

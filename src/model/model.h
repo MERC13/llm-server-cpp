@@ -13,13 +13,15 @@
 
 namespace llm {
 
+constexpr std::size_t kDefaultBlock = 48;
+
 // How to run the math. None of this changes the answer, except that the kernels round differently.
 struct Compute {
   Workers& workers;
   Kernel kernel = BestKernel();
   // How many tokens of a prompt go through the model together. Every token needs every weight, so a
   // block shares the slow trip to memory. Larger blocks stop fitting in the processor's caches.
-  std::size_t block = 48;
+  std::size_t block = kDefaultBlock;
 };
 
 // A Qwen2 model with its weights as 32-bit floats. Nothing changes after loading, so any number of

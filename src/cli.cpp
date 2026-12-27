@@ -6,6 +6,7 @@
 #include <exception>
 #include <fstream>
 #include <istream>
+#include <map>
 #include <ostream>
 #include <sstream>
 #include <stdexcept>
@@ -42,7 +43,7 @@ struct Options {
   // assumes two hardware threads per core.
   std::size_t threads = std::max(1u, std::thread::hardware_concurrency() / 2);
   Kernel kernel = BestKernel();
-  std::size_t block = 48;
+  std::size_t block = kDefaultBlock;
   bool stats = false;
 };
 
@@ -55,10 +56,10 @@ std::size_t ParseBetween(const std::string& text, std::size_t low, std::size_t h
 }
 
 Kernel ParseKernel(const std::string& name) {
-  if (name == "scalar") return Kernel::kScalar;
-  if (name != "avx512") throw std::invalid_argument("there is no kernel called '" + name + "'");
-  if (!Supported(Kernel::kAvx512)) throw std::invalid_argument("this processor does not support avx512");
-  return Kernel::kAvx512;
+  const std::map<std::string, Kernel> kernels = SupportedKernels();
+  const auto found = kernels.find(name);
+  if (found == kernels.end()) throw std::invalid_argument("this processor has no kernel called '" + name + "'");
+  return found->second;
 }
 
 Options ParseOptions(std::span<const char* const> arguments) {
@@ -76,7 +77,7 @@ Options ParseOptions(std::span<const char* const> arguments) {
     } else if (name == "--threads") {
       options.threads = ParseBetween(value(), 1, 256);
     } else if (name == "--block") {
-      options.block = ParseBetween(value(), 1, 1'000'000);
+      options.block = ParseNumber<std::size_t>(value());
     } else if (name == "--kernel") {
       options.kernel = ParseKernel(value());
     } else {
@@ -93,7 +94,10 @@ double SecondsSince(std::chrono::steady_clock::time_point start) {
 void Run(const Options& options, std::istream& in, std::ostream& out, std::ostream& error) {
   const auto start = std::chrono::steady_clock::now();
   const Model model = Model::Load(options.folder);
-  if (options.stats) error << "load_seconds=" << SecondsSince(start) << "\n";
+  if (options.stats) {
+    error << "threads=" << options.threads << " block=" << options.block << " load_seconds=" << SecondsSince(start)
+          << "\n";
+  }
   Workers workers(options.threads);
   const Compute compute{.workers = workers, .kernel = options.kernel, .block = options.block};
 
@@ -105,23 +109,21 @@ void Run(const Options& options, std::istream& in, std::ostream& out, std::ostre
     if (!options.score_prefix.empty()) file.open(path, std::ios::binary);
 
     const auto began = std::chrono::steady_clock::now();
-    double first = 0.0;
-    std::size_t made = 0;
+    std::vector<double> times;
     Generate(model, prompt, options.count, compute, [&](int token, std::span<const float> scores) {
-      if (made++ == 0) first = SecondsSince(began);
-      out << (made == 1 ? "" : " ") << token;
+      out << (times.empty() ? "" : " ") << token;
+      times.push_back(SecondsSince(began));
       if (file.is_open()) {
         const auto bytes = std::as_bytes(scores);
         file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
       }
     });
-    const double total = SecondsSince(began);
     out << "\n";
     file.flush();
     if (!options.score_prefix.empty() && !file) throw std::runtime_error("cannot write " + path);
-    if (options.stats && made != 0) {
-      error << "prompt_tokens=" << prompt.size() << " first_token_seconds=" << first << " more_tokens=" << made - 1
-            << " more_seconds=" << total - first << "\n";
+    if (options.stats && !times.empty()) {
+      error << "prompt_tokens=" << prompt.size() << " first_token_seconds=" << times.front()
+            << " tokens=" << times.size() << " last_token_seconds=" << times.back() << "\n";
     }
   }
   out.flush();

@@ -15,18 +15,21 @@ Workers::Workers(std::size_t threads) : Workers() {
 
 Workers::~Workers() {
   stop_ = true;
-  ++round_;
-  round_.notify_all();
+  WakeThreads();
 }
 
 void Workers::ForEach(std::size_t count, const std::function<void(std::size_t, std::size_t)>& work) {
   work_ = &work;
   count_ = count;
   busy_ = static_cast<std::uint32_t>(threads_.size());
-  ++round_;
-  round_.notify_all();
+  WakeThreads();
   DoShare(0);
   for (std::uint32_t busy = busy_; busy != 0; busy = busy_) busy_.wait(busy);
+}
+
+void Workers::WakeThreads() {
+  ++round_;
+  round_.notify_all();
 }
 
 void Workers::WaitForJobs(std::size_t index) {
@@ -39,8 +42,7 @@ void Workers::WaitForJobs(std::size_t index) {
 }
 
 void Workers::DoShare(std::size_t index) const noexcept {
-  const std::size_t first = count_ * index / size(), last = count_ * (index + 1) / size();
-  if (first < last) (*work_)(first, last);
+  (*work_)(count_ * index / size(), count_ * (index + 1) / size());
 }
 
 }  // namespace llm

@@ -66,7 +66,7 @@ def main():
     for name, runs in results.items():
         columns = []
         for values in ([r["prompt_tokens"] / r["first_token_seconds"] for r in runs],
-                       [r["more_tokens"] / r["more_seconds"] for r in runs],
+                       [(r["tokens"] - 1) / (r["last_token_seconds"] - r["first_token_seconds"]) for r in runs],
                        [r["first_token_seconds"] for r in runs]):  # fmt: skip
             columns.append(f"{statistics.median(values):.4g} ({min(values):.4g} to {max(values):.4g})")
         print(f"{name:28} {columns[0]:>24} {columns[1]:>22} {columns[2]:>22}")

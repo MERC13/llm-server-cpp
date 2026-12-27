@@ -5,7 +5,7 @@
 #include "kernels/kernels.h"
 
 // The attribute builds these functions for AVX-512 whatever the rest of the program is built for, so
-// the sanitizer builds test the same code. Supported() has to be checked before calling them.
+// the sanitizer builds test the same code. Only a processor that has AVX-512 can run them.
 #define LLM_AVX512 __attribute__((target("avx512f")))
 
 namespace llm {
@@ -26,8 +26,8 @@ LLM_AVX512 void Tile(const Product& p, std::size_t first_row, std::size_t first_
   for (auto& input : sums) {
     for (__m512& sum : input) sum = _mm512_setzero_ps();
   }
-  std::size_t i = 0;
-  for (; i + kLanes <= columns; i += kLanes) {
+  const std::size_t left = columns % kLanes, end = columns - left;
+  for (std::size_t i = 0; i != end; i += kLanes) {
     __m512 row[kRows];
     for (std::size_t r = 0; r < kRows; ++r) row[r] = _mm512_loadu_ps(matrix + r * p.row_step + i);
     for (std::size_t n = 0; n < kInputs; ++n) {
@@ -35,13 +35,13 @@ LLM_AVX512 void Tile(const Product& p, std::size_t first_row, std::size_t first_
       for (std::size_t r = 0; r < kRows; ++r) sums[n][r] = _mm512_fmadd_ps(row[r], input, sums[n][r]);
     }
   }
-  if (i < columns) {
-    // Loads only the values that are left and fills the other lanes with zeros.
-    const auto mask = static_cast<__mmask16>((1u << (columns - i)) - 1u);
+  if (left != 0) {
+    // Loads only the values that are left over and fills the other lanes with zeros.
+    const auto mask = static_cast<__mmask16>((1u << left) - 1u);
     for (std::size_t n = 0; n < kInputs; ++n) {
-      const __m512 input = _mm512_maskz_loadu_ps(mask, inputs + n * columns + i);
+      const __m512 input = _mm512_maskz_loadu_ps(mask, inputs + n * columns + end);
       for (std::size_t r = 0; r < kRows; ++r) {
-        const __m512 row = _mm512_maskz_loadu_ps(mask, matrix + r * p.row_step + i);
+        const __m512 row = _mm512_maskz_loadu_ps(mask, matrix + r * p.row_step + end);
         sums[n][r] = _mm512_fmadd_ps(row, input, sums[n][r]);
       }
     }
@@ -51,31 +51,49 @@ LLM_AVX512 void Tile(const Product& p, std::size_t first_row, std::size_t first_
   }
 }
 
-// `rows` is how many rows the whole matrix has.
+// `rows` is how many rows the whole matrix has. The sizes are fixed when compiling, so that all the
+// sums stay in registers: 4 x 6 sums, 4 rows and 1 input fit in the 32 there are.
 template <std::size_t kRows>
-LLM_AVX512 void MultiplyRows(const Product& p, std::size_t row, std::size_t rows) {
-  constexpr std::size_t kInputs = 6;  // 4 x 6 sums, 4 rows and 1 input fit in the 32 registers.
+void MultiplyRows(const Product& p, std::size_t row, std::size_t rows) {
   const std::size_t inputs = p.inputs.size() / p.columns;
-  std::size_t n = 0;
-  for (; n + kInputs <= inputs; n += kInputs) Tile<kRows, kInputs>(p, row, n, rows);
-  for (; n < inputs; ++n) Tile<kRows, 1>(p, row, n, rows);
+  for (std::size_t n = 0; n < inputs; n += 6) {
+    switch (inputs - n) {
+      case 1: Tile<kRows, 1>(p, row, n, rows); break;
+      case 2: Tile<kRows, 2>(p, row, n, rows); break;
+      case 3: Tile<kRows, 3>(p, row, n, rows); break;
+      case 4: Tile<kRows, 4>(p, row, n, rows); break;
+      case 5: Tile<kRows, 5>(p, row, n, rows); break;
+      default: Tile<kRows, 6>(p, row, n, rows);
+    }
+  }
 }
+
+bool HasAvx512() { return __builtin_cpu_supports("avx512f"); }
 
 }  // namespace
 
-bool Supported(Kernel kernel) { return kernel == Kernel::kScalar || __builtin_cpu_supports("avx512f") != 0; }
+std::map<std::string, Kernel> SupportedKernels() {
+  std::map<std::string, Kernel> kernels = {{"scalar", Kernel::kScalar}};
+  if (HasAvx512()) kernels.emplace("avx512", Kernel::kAvx512);
+  return kernels;
+}
 
-Kernel BestKernel() { return Supported(Kernel::kAvx512) ? Kernel::kAvx512 : Kernel::kScalar; }
+Kernel BestKernel() { return HasAvx512() ? Kernel::kAvx512 : Kernel::kScalar; }
 
 void Multiply(Kernel kernel, const Product& p, std::size_t first_row, std::size_t last_row) {
   const std::size_t inputs = p.inputs.size() / p.columns, rows = p.outputs.size() / inputs;
-  std::size_t row = first_row;
   if (kernel == Kernel::kAvx512) {
-    for (; row + 4 <= last_row; row += 4) MultiplyRows<4>(p, row, rows);
-    for (; row < last_row; ++row) MultiplyRows<1>(p, row, rows);
+    for (std::size_t row = first_row; row < last_row; row += 4) {
+      switch (last_row - row) {
+        case 1: MultiplyRows<1>(p, row, rows); break;
+        case 2: MultiplyRows<2>(p, row, rows); break;
+        case 3: MultiplyRows<3>(p, row, rows); break;
+        default: MultiplyRows<4>(p, row, rows);
+      }
+    }
     return;
   }
-  for (; row < last_row; ++row) {
+  for (std::size_t row = first_row; row < last_row; ++row) {
     for (std::size_t n = 0; n < inputs; ++n) {
       p.outputs[n * rows + row] = Dot(&p.matrix[row * p.row_step], &p.inputs[n * p.columns], p.columns);
     }

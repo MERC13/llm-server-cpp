@@ -5,11 +5,13 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "kernels/kernels.h"
 #include "tiny_model.h"
 
 namespace {
@@ -55,11 +57,14 @@ TEST(Cli, OptionsDoNotChangeTheAnswer) {
   const std::string model = kTinyModel.string(), prompt = Join(expected["prompt"]);
   const std::string answer = Join(expected["greedy"]) + "\n";
   for (const std::vector<std::string>& options : std::vector<std::vector<std::string>>{
-           {"--threads", "1"}, {"--threads", "3"}, {"--kernel", "scalar"}, {"--block", "1"}, {"--block", "3"}}) {
+           {"--threads", "1"}, {"--threads", "3"}, {"--block", "1"}, {"--block", "3"}}) {
     std::vector<std::string> arguments = {model, "32"};
     arguments.insert(arguments.end(), options.begin(), options.end());
     const Result result = RunProgram(arguments, prompt);
     EXPECT_EQ(result.out, answer) << options[0] << " " << options[1] << ": " << result.error;
+  }
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+    EXPECT_EQ(RunProgram({model, "32", "--kernel", name}, prompt).out, answer) << name;
   }
 }
 
@@ -78,11 +83,29 @@ TEST(Cli, ReportsTimesWhenAsked) {
   const Result result = RunProgram({kTinyModel.string(), "3", "--stats"}, "1 2 3 4\n5\n");
 
   EXPECT_EQ(result.code, 0);
-  const std::regex expected(
-      "load_seconds=[0-9.e-]+\n"
-      "prompt_tokens=4 first_token_seconds=[0-9.e-]+ more_tokens=2 more_seconds=[0-9.e-]+\n"
-      "prompt_tokens=1 first_token_seconds=[0-9.e-]+ more_tokens=2 more_seconds=[0-9.e-]+\n");
-  EXPECT_TRUE(std::regex_match(result.error, expected)) << result.error;
+  const std::string time = "([0-9.e-]+)";
+  const std::regex expected("threads=2 block=48 load_seconds=" + time + "\n" +
+                            "prompt_tokens=4 first_token_seconds=" + time + " tokens=3 last_token_seconds=" + time +
+                            "\nprompt_tokens=1 first_token_seconds=" + time + " tokens=3 last_token_seconds=" + time +
+                            "\n");
+  std::smatch times;
+  ASSERT_TRUE(std::regex_match(result.error, times, expected)) << result.error;
+  EXPECT_LT(std::stod(times[2]), std::stod(times[3]));
+  EXPECT_LT(std::stod(times[4]), std::stod(times[5]));
+}
+
+// Two threads on one core would compete for its vector units. Linux knows how many cores there are.
+TEST(Cli, UsesOneThreadPerCoreByDefault) {
+  std::ifstream file("/proc/cpuinfo");
+  const std::string info{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  std::smatch cores;
+  ASSERT_TRUE(std::regex_search(info, cores, std::regex("cpu cores\\s*: ([0-9]+)")));
+
+  std::istringstream in;
+  std::ostringstream out, error;
+  const std::string model = kTinyModel.string();
+  EXPECT_EQ(llm::RunCli(std::vector<const char*>{"llm", model.c_str(), "1", "--stats"}, in, out, error), 0);
+  EXPECT_EQ(error.str().find("threads=" + cores[1].str() + " "), 0u) << error.str();
 }
 
 // The process number keeps test runs that happen at the same time apart.
