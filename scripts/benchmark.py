@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure tokens/s and the time to the first token, and save the raw results.
 
-  scripts/benchmark.py          about 6 minutes; needs a release build and a clean git state
+  scripts/benchmark.py          about 6 minutes; needs a clean git state
   scripts/benchmark.py --trial  prints without saving, for uncommitted code or a busy machine
 
 Versions take turns, so if the laptop slows down it affects all of them. Before a real run, plug the
@@ -49,11 +49,14 @@ def run(prompt_tokens, options):
 def main():
     trial = "--trial" in sys.argv
     power = output("powershell.exe", "-NoProfile", "-Command",
-                   "(Get-CimInstance Win32_Battery).BatteryStatus; powercfg /getactivescheme").split("\r\n")  # fmt: skip
+                   "(Get-CimInstance Win32_Battery).BatteryStatus; powercfg /getactivescheme").splitlines()  # fmt: skip
     if not trial and output("git", "status", "--porcelain"):
         sys.exit("commit first, so the results belong to a known version")
-    if not trial and power[0] == "1":
-        sys.exit("the laptop is on battery")
+    if not trial and power[:1] != ["2"]:
+        sys.exit("the laptop is on battery, or Windows didn't say")
+    # Build here, so the program is certain to come from the commit in the results.
+    for command in (["cmake", "--preset", "release"], ["cmake", "--build", "--preset", "release"]):
+        subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
 
     start, results = time.time(), {name: [] for name in VERSIONS}
     for number in range(RUNS + 1):

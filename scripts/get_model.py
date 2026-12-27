@@ -9,7 +9,9 @@ start without reading 1 GB again. Damage that happens later is only found by --v
 """
 
 import hashlib
+import os
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -36,13 +38,17 @@ def get(name, source, folder, expected, verify=False):
             return f"{path} is damaged. Delete it and run this again."
         return None
     folder.mkdir(parents=True, exist_ok=True)
-    part = folder / (name + ".part")
+    # A name of its own, so two downloads at once can't write to the same file.
+    handle, part = tempfile.mkstemp(prefix=name + ".", suffix=".part", dir=folder)
+    os.close(handle)
+    part = Path(part)
     try:
         with urllib.request.urlopen(source + name) as response, part.open("wb") as file:
             while piece := response.read(1 << 20):
                 file.write(piece)
         if checksum(part) != expected:
             return f"the download of {name} is damaged or not the version we expect"
+        part.chmod(0o644)  # Temporary files start out private.
         part.rename(path)
         return None
     except OSError as error:

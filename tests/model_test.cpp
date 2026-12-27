@@ -95,7 +95,7 @@ TEST(Model, MatchesHuggingFace) {
   const json expected = ExpectedAnswers();
   llm::Workers workers(2);
   for (const auto& [name, kernel] : llm::SupportedKernels()) {
-    llm::KvCache cache(model.config());
+    llm::KvCache cache(model.config(), 64);
     double worst = 0.0;
     for (std::size_t n = 0; n < expected["tokens"].size(); ++n) {
       const std::vector<int> token = {expected["tokens"][n]};
@@ -178,7 +178,7 @@ TEST(Model, CanBeSharedByThreads) {
 
 TEST(Model, RejectsBadInput) {
   const llm::Model model = llm::Model::Load(kTinyModel);
-  llm::KvCache cache(model.config());
+  llm::KvCache cache(model.config(), 64);
   llm::Workers workers(1);
   const auto forward = [&](const std::vector<int>& tokens) { model.Forward(tokens, cache, {.workers = workers}); };
 
@@ -192,7 +192,7 @@ TEST(Model, RejectsBadInput) {
 
   EXPECT_THROW(Generate(model, {}, 1), std::invalid_argument);
   EXPECT_THROW(Generate(model, {1}, 1, {.workers = workers, .block = 0}), std::invalid_argument);
-  EXPECT_TRUE(Generate(model, {3}, 0).tokens.empty());
+  EXPECT_THROW(Generate(model, {3}, 0), std::invalid_argument);
 }
 
 TEST(Model, StopsAtTheLongestSequenceItAllows) {
@@ -200,18 +200,32 @@ TEST(Model, StopsAtTheLongestSequenceItAllows) {
   const std::vector<int> prompt(60, 1);
   EXPECT_EQ(Generate(model, prompt, 4).tokens.size(), 4u);
   EXPECT_THROW(Generate(model, prompt, 5), std::invalid_argument);
-  EXPECT_NO_THROW(Generate(model, std::vector<int>(64, 1), 0));
-  EXPECT_THROW(Generate(model, std::vector<int>(65, 1), 0), std::invalid_argument);
+  EXPECT_NO_THROW(Generate(model, std::vector<int>(63, 1), 1));
+  EXPECT_THROW(Generate(model, std::vector<int>(64, 1), 1), std::invalid_argument);
+  EXPECT_THROW(Generate(model, std::vector<int>(65, 1), 1), std::invalid_argument);
   // Large enough that adding the prompt or multiplying by a size would wrap around.
   EXPECT_THROW(Generate(model, prompt, 1152921504606846975u), std::invalid_argument);
   EXPECT_THROW(Generate(model, prompt, static_cast<std::size_t>(-1)), std::invalid_argument);
 
-  llm::KvCache cache(model.config());
+  llm::KvCache cache(model.config(), 64);
   EXPECT_EQ(cache.Append(60), 0u);
   EXPECT_THROW(cache.Append(5), std::length_error);
   EXPECT_THROW(cache.Append(static_cast<std::size_t>(-1)), std::length_error);
   EXPECT_EQ(cache.Append(4), 60u);
   EXPECT_THROW(cache.Append(1), std::length_error);
+  EXPECT_THROW(llm::KvCache(model.config(), 65), std::length_error);
+}
+
+// Memory for each extra agent is what this server is about, so the cache must not take more than it needs.
+TEST(KvCache, SetsAsideAllItsMemoryAtOnce) {
+  const llm::Model model = llm::Model::Load(kTinyModel);
+  llm::KvCache cache(model.config(), 64);
+  cache.Append(1);
+  const float *key = cache.Keys(1, 0, 1).data(), *value = cache.Values(1, 0, 1).data();
+  cache.Append(63);
+  // Growing would have moved them.
+  EXPECT_EQ(cache.Keys(1, 0, 1).data(), key);
+  EXPECT_EQ(cache.Values(1, 0, 1).data(), value);
 }
 
 // Changes the tiny model's header or its data, then returns the error from loading and using it, or "".

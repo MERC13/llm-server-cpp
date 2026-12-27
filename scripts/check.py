@@ -356,24 +356,23 @@ def run_unless_stuck(command, cwd, timeout):
     """Returns the exit code, "timeout", or "stuck" if the program waits for something that never comes.
 
     A busy computer can slow a program down, but one that still has work to do gets some processor
-    time. One that gets none at all for STUCK_SECONDS is waiting, and its tests would never finish.
+    time. One that gets none for STUCK_SECONDS is waiting, and its tests would never finish. Time is
+    counted in looks at the program, so a laptop that slept or a paused program isn't called stuck.
     """
     process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    start = last_change = time.time()
-    used = None
+    pause, looks, idle, used = 0.2, 0, 0, None
     try:
         while True:
             try:
-                return process.wait(0.2)
+                return process.wait(pause)
             except subprocess.TimeoutExpired:
-                pass
-            fields = Path(f"/proc/{process.pid}/stat").read_text().rpartition(")")[2].split()
-            now, was, used = time.time(), used, fields[11:13]  # Its user and system time.
-            if used != was:
-                last_change = now
-            if now - last_change > STUCK_SECONDS:
+                looks += 1
+            state, *fields = Path(f"/proc/{process.pid}/stat").read_text().rpartition(")")[2].split()
+            was, used = used, fields[10:12]  # Its user and system time.
+            idle = 0 if used != was or state == "T" else idle + 1  # T: paused from outside.
+            if idle * pause >= STUCK_SECONDS:
                 return "stuck"
-            if now - start > timeout:
+            if looks * pause >= timeout:
                 return "timeout"
     finally:
         process.kill()

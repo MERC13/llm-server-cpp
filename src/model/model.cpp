@@ -231,10 +231,11 @@ void Model::Mlp(const Layer& layer, const Compute& compute, Scratch& scratch) co
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
               const std::function<void(int token, std::span<const float> scores)>& on_token) {
   const std::size_t limit = model.config().max_tokens;
+  if (count == 0) throw std::invalid_argument("0 tokens to generate leaves nothing to do");
   if (prompt.size() > limit || count > limit - prompt.size()) {
     throw std::invalid_argument("the prompt and answer together can have at most " + std::to_string(limit) + " tokens");
   }
-  KvCache cache(model.config());
+  KvCache cache(model.config(), prompt.size() + count);
   int token{};
   std::span<const int> next = prompt;
   for (std::size_t n = 0; n < count; ++n) {

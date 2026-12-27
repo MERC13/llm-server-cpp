@@ -5,8 +5,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import get_model
 from get_model import get
 
 GOOD = b"weights" * 1000
@@ -42,6 +44,22 @@ class GetModel(unittest.TestCase):
     def test_missing_download_leaves_nothing(self):
         self.assertIn("cannot download", self.get(None))
         self.assertEqual(self.files(), [])
+
+    def test_two_downloads_at_once(self):
+        real, calls = get_model.checksum, []
+
+        def slow_checksum(path):
+            result = real(path)
+            calls.append(path)
+            if len(calls) == 1:  # A second download runs before the first can rename its file.
+                self.assertIsNone(self.get(GOOD))
+            return result
+
+        with mock.patch.object(get_model, "checksum", slow_checksum):
+            self.assertIsNone(self.get(GOOD))
+        self.assertNotEqual(calls[0], calls[1])
+        self.assertEqual((self.folder / "file").read_bytes(), GOOD)
+        self.assertEqual(self.files(), ["file"])
 
     def test_later_damage_is_found_only_by_verify(self):
         self.get(GOOD)

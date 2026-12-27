@@ -67,8 +67,9 @@ Options ParseOptions(std::span<const char* const> arguments) {
   for (std::size_t i = 3; i < arguments.size(); ++i) {
     const std::string name = arguments[i];
     const auto value = [&]() -> std::string {
-      if (++i == arguments.size()) throw std::invalid_argument(name + " needs a value");
-      return arguments[i];
+      const std::string text = ++i < arguments.size() ? arguments[i] : "";
+      if (text.empty()) throw std::invalid_argument(name + " needs a value");
+      return text;
     };
     if (name == "--stats") {
       options.stats = true;
@@ -126,6 +127,7 @@ void Run(const Options& options, std::istream& in, std::ostream& out, std::ostre
             << " tokens=" << times.size() << " last_token_seconds=" << times.back() << "\n";
     }
   }
+  if (number == 0) throw std::invalid_argument("there are no prompts to read");
   out.flush();
   if (!out) throw std::runtime_error("cannot write the answers");
 }

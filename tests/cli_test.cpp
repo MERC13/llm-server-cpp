@@ -101,7 +101,7 @@ TEST(Cli, UsesOneThreadPerCoreByDefault) {
   std::smatch cores;
   ASSERT_TRUE(std::regex_search(info, cores, std::regex("cpu cores\\s*: ([0-9]+)")));
 
-  std::istringstream in;
+  std::istringstream in("1");
   std::ostringstream out, error;
   const std::string model = kTinyModel.string();
   EXPECT_EQ(llm::RunCli(std::vector<const char*>{"llm", model.c_str(), "1", "--stats"}, in, out, error), 0);
@@ -155,6 +155,9 @@ TEST(Cli, ExplainsMistakes) {
     EXPECT_NE(result.error.find(options.back()), std::string::npos) << result.error;
     EXPECT_EQ(result.out, "");
   }
+  EXPECT_NE(RunProgram({model, "1", "--scores", ""}, "1").error.find("--scores needs a value"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "1"}, "").error.find("no prompts"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "0"}, "1").error.find("0 tokens"), std::string::npos);
   EXPECT_NE(RunProgram({"/nowhere", "1"}, "1").error.find("/nowhere"), std::string::npos);
   EXPECT_EQ(RunProgram({"/nowhere", "1"}, "1").code, 1);
   EXPECT_NE(RunProgram({model, "many"}, "1").error.find("many"), std::string::npos);

@@ -223,11 +223,35 @@ def work(n):
         return lines
 
 
+def paused_programs():
+    """A healthy program that gets paused must not count as stuck, and one that waits forever must."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check
+
+    check.STUCK_SECONDS = 2
+    busy = "import time\nend = time.process_time() + 3\nwhile time.process_time() < end: pass"
+    with futures.ThreadPoolExecutor() as pool:
+        waiting = pool.submit(check.run_unless_stuck, ["sleep", "60"], ROOT, 30)
+        # Pauses the program from outside while the check watches it.
+        script = Path(tempfile.mkdtemp(prefix="fool-check-")) / "busy.py"
+        script.write_text(busy)
+        healthy = pool.submit(check.run_unless_stuck, [sys.executable, str(script)], ROOT, 30)
+        time.sleep(1)
+        subprocess.run(["pkill", "-STOP", "-f", str(script)])
+        time.sleep(4)
+        subprocess.run(["pkill", "-CONT", "-f", str(script)])
+        results = {"program that waits forever": waiting.result() == "stuck", "paused program": healthy.result() == 0}
+    shutil.rmtree(script.parent)
+    return [f"{'pass' if good else 'FAIL'}  {name}" for name, good in results.items()]
+
+
 def main():
-    with futures.ProcessPoolExecutor(len(GROUPS)) as pool:
+    with futures.ProcessPoolExecutor(len(GROUPS) + 1) as pool:
+        paused = pool.submit(paused_programs)
         results = [line for lines in pool.map(work, range(len(GROUPS))) for line in lines]
+        results += paused.result()
     print("\n".join(results))
-    cases = sum(len(group) for group in GROUPS)
+    cases = sum(len(group) for group in GROUPS) + 2  # paused_programs has two.
     good = sum(line.startswith("pass") for line in results)
     print(f"\n{good} of {cases} cases behave as expected")
     sys.exit(good != cases)
