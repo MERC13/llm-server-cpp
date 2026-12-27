@@ -46,13 +46,18 @@ class Model {
   struct Rotation {
     std::vector<float> cos, sin;
   };
+  // Space for one block's intermediate results, kept because allocating it for every layer is slow.
+  struct Scratch {
+    std::vector<float> normed, change, queries, mixed, gate, up;
+  };
 
-  // These work on a block of tokens. `x` and `out` have hidden_size values for each of them.
+  // These work on a block of tokens. The last two read scratch.normed and write scratch.change, which
+  // have hidden_size values for each token.
   std::vector<float> RunLayers(std::span<const int> tokens, std::size_t position, KvCache& cache,
-                               const Compute& compute) const;
+                               const Compute& compute, Scratch& scratch) const;
   void Attention(std::size_t layer, std::size_t position, std::span<const Rotation> rotations,
-                 std::span<const float> x, std::span<float> out, KvCache& cache, const Compute& compute) const;
-  void Mlp(const Layer& layer, std::span<const float> x, std::span<float> out, const Compute& compute) const;
+                 KvCache& cache, const Compute& compute, Scratch& scratch) const;
+  void Mlp(const Layer& layer, const Compute& compute, Scratch& scratch) const;
   Rotation RotationAt(std::size_t position) const;
 
   ModelConfig config_;

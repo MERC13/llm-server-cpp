@@ -94,9 +94,10 @@ std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, c
   }
   std::size_t position = cache.Append(tokens.size());
   std::vector<float> x;
+  Scratch scratch;
   while (!tokens.empty()) {
     const std::span<const int> block = tokens.first(std::min(compute.block, tokens.size()));
-    x = RunLayers(block, position, cache, compute);
+    x = RunLayers(block, position, cache, compute, scratch);
     position += block.size();
     tokens = tokens.subspan(block.size());
   }
@@ -111,7 +112,7 @@ std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, c
 }
 
 std::vector<float> Model::RunLayers(std::span<const int> tokens, std::size_t position, KvCache& cache,
-                                    const Compute& compute) const {
+                                    const Compute& compute, Scratch& scratch) const {
   const std::size_t hidden = config_.hidden_size;
   std::vector<Rotation> rotations;
   std::vector<float> x;
@@ -120,20 +121,22 @@ std::vector<float> Model::RunLayers(std::span<const int> tokens, std::size_t pos
     const auto embedding = embeddings_.subspan(static_cast<std::size_t>(token) * hidden, hidden);
     x.insert(x.end(), embedding.begin(), embedding.end());
   }
-  std::vector<float> normed(x.size()), change(x.size());
+  scratch.normed.resize(x.size());
+  scratch.change.resize(x.size());
   const auto norm = [&](std::span<const float> weight) {
     for (std::size_t i = 0; i < x.size(); i += hidden) {
-      RmsNorm(weight, config_.norm_epsilon, std::span(x).subspan(i, hidden), std::span(normed).subspan(i, hidden));
+      RmsNorm(weight, config_.norm_epsilon, std::span(x).subspan(i, hidden),
+              std::span(scratch.normed).subspan(i, hidden));
     }
   };
 
   for (std::size_t n = 0; n < layers_.size(); ++n) {
     norm(layers_[n].attention_norm);
-    Attention(n, position, rotations, normed, change, cache, compute);
-    Add(change, x);
+    Attention(n, position, rotations, cache, compute, scratch);
+    Add(scratch.change, x);
     norm(layers_[n].mlp_norm);
-    Mlp(layers_[n], normed, change, compute);
-    Add(change, x);
+    Mlp(layers_[n], compute, scratch);
+    Add(scratch.change, x);
   }
   return x;
 }
@@ -153,11 +156,11 @@ Model::Rotation Model::RotationAt(std::size_t position) const {
 }
 
 void Model::Attention(std::size_t layer, std::size_t position, std::span<const Rotation> rotations,
-                      std::span<const float> x, std::span<float> out, KvCache& cache, const Compute& compute) const {
+                      KvCache& cache, const Compute& compute, Scratch& scratch) const {
   const Layer& weights = layers_[layer];
   const std::size_t hidden = config_.hidden_size, size = config_.head_size, tokens = rotations.size();
   const auto project = [&](std::span<const float> matrix, std::span<const float> bias, std::span<float> y) {
-    MultiplyOnAllThreads(compute, {.matrix = matrix, .inputs = x, .outputs = y, .columns = hidden});
+    MultiplyOnAllThreads(compute, {.matrix = matrix, .inputs = scratch.normed, .outputs = y, .columns = hidden});
     AddToEach(bias, y);
   };
   const auto rotate = [&](std::span<float> heads) {
@@ -173,7 +176,8 @@ void Model::Attention(std::size_t layer, std::size_t position, std::span<const R
     }
   };
 
-  std::vector<float> queries(x.size());
+  std::vector<float>& queries = scratch.queries;
+  queries.resize(tokens * hidden);
   project(weights.q, weights.q_bias, queries);
   project(weights.k, weights.k_bias, cache.Keys(layer, position, tokens));
   project(weights.v, weights.v_bias, cache.Values(layer, position, tokens));
@@ -185,16 +189,19 @@ void Model::Attention(std::size_t layer, std::size_t position, std::span<const R
   const float scale = 1.0f / std::sqrt(static_cast<float>(size));
   const std::span<const float> keys = cache.Keys(layer, 0, position + tokens);
   const std::span<const float> values = cache.Values(layer, 0, position + tokens);
-  std::vector<float> mixed(x.size());
+  std::vector<float>& mixed = scratch.mixed;
+  mixed.assign(tokens * hidden, 0.0f);
   compute.workers.ForEach(tokens * config_.heads, [&](std::size_t first, std::size_t last) {
     std::vector<float> scores;
     for (std::size_t item = first; item < last; ++item) {
       const std::size_t token = item / config_.heads, kv_start = item % config_.heads / sharing * size;
       // A token sees itself and the tokens before it, but not the later ones in its block.
       scores.resize(position + token + 1);
-      for (std::size_t p = 0; p < scores.size(); ++p) {
-        scores[p] = Dot(&queries[item * size], &keys[p * kv_size + kv_start], size) * scale;
-      }
+      const std::span<const float> query = std::span(queries).subspan(item * size, size);
+      Multiply(compute.kernel,
+               {.matrix = keys.subspan(kv_start), .inputs = query, .outputs = scores, .columns = size, .row_step = kv_size},
+               0, scores.size());
+      for (float& score : scores) score *= scale;
       Softmax(scores);
       for (std::size_t p = 0; p < scores.size(); ++p) {
         const float* value = &values[p * kv_size + kv_start];
@@ -203,19 +210,22 @@ void Model::Attention(std::size_t layer, std::size_t position, std::span<const R
     }
   });
   MultiplyOnAllThreads(compute,
-                       {.matrix = weights.attention_out, .inputs = mixed, .outputs = out, .columns = hidden});
+                       {.matrix = weights.attention_out, .inputs = mixed, .outputs = scratch.change, .columns = hidden});
 }
 
-void Model::Mlp(const Layer& layer, std::span<const float> x, std::span<float> out, const Compute& compute) const {
+void Model::Mlp(const Layer& layer, const Compute& compute, Scratch& scratch) const {
   const std::size_t hidden = config_.hidden_size, size = config_.intermediate_size;
-  std::vector<float> gate(x.size() / hidden * size), up(gate.size());
+  const std::span<const float> x = scratch.normed;
+  std::vector<float>&gate = scratch.gate, &up = scratch.up;
+  gate.resize(x.size() / hidden * size);
+  up.resize(gate.size());
   MultiplyOnAllThreads(compute, {.matrix = layer.gate, .inputs = x, .outputs = gate, .columns = hidden});
   MultiplyOnAllThreads(compute, {.matrix = layer.up, .inputs = x, .outputs = up, .columns = hidden});
   // The SiLU function, x / (1 + e^-x), decides how much of each value passes.
   compute.workers.ForEach(up.size(), [&](std::size_t first, std::size_t last) {
     for (std::size_t i = first; i < last; ++i) up[i] *= gate[i] / (1.0f + std::exp(-gate[i]));
   });
-  MultiplyOnAllThreads(compute, {.matrix = layer.mlp_out, .inputs = up, .outputs = out, .columns = size});
+  MultiplyOnAllThreads(compute, {.matrix = layer.mlp_out, .inputs = up, .outputs = scratch.change, .columns = size});
 }
 
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,

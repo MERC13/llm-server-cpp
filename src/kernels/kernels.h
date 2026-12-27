@@ -18,6 +18,7 @@ struct Product {
   std::span<const float> matrix, inputs;
   std::span<float> outputs;
   std::size_t columns;
+  std::size_t row_step = columns;  // Distance between the starts of two matrix rows.
 };
 // Fills in the results of the rows from first_row up to, but not including, last_row.
 void Multiply(Kernel kernel, const Product& p, std::size_t first_row, std::size_t last_row);
