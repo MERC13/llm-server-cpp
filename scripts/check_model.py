@@ -5,7 +5,6 @@ Needs models/reference, which export_reference.py writes.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -19,25 +18,27 @@ MODEL = ROOT / "models/qwen2.5-0.5b-instruct"
 REFERENCE = ROOT / "models/reference"
 MAX_ERROR_RATIO = 2.0  # Our error divided by the error of Hugging Face's own 32-bit run.
 MAX_MEMORY = 3e9
-MAX_CACHE_RATIO = 1.1  # Memory for the longest prompt divided by what its keys and values need.
+# Memory for the longest prompt divided by what its keys and values need. A lower ratio is impossible,
+# so it means that the measurement is broken.
+MIN_CACHE_RATIO, MAX_CACHE_RATIO = 0.95, 1.1
 
 
 def generate(prompts, count, *extra, model=MODEL):
     """Runs the program on all prompts in turn. Returns its answers, seconds and peak memory."""
     text = "".join(" ".join(map(str, prompt)) + "\n" for prompt in prompts)
-    with tempfile.TemporaryFile("w+") as stdin, tempfile.TemporaryFile("w+") as stdout:
-        stdin.write(text)
-        stdin.seek(0)
+    with tempfile.NamedTemporaryFile("r") as report:
+        # Linux counts the memory of whatever started a program as part of its peak. This script is
+        # large, so let the small `time` program start it.
+        command = ["/usr/bin/time", "-f", "%M", "-o", report.name, str(ROOT / "build/release/llm"),
+                   str(model), str(count), *map(str, extra)]  # fmt: skip
         start = time.time()
-        command = [str(ROOT / "build/release/llm"), str(model), str(count), *map(str, extra)]
-        process = subprocess.Popen(command, stdin=stdin, stdout=stdout)
-        _, status, usage = os.wait4(process.pid, 0)
+        result = subprocess.run(command, input=text, stdout=subprocess.PIPE, text=True)
         seconds = time.time() - start
-        if status:
+        if result.returncode:
             sys.exit("the program failed")
-        stdout.seek(0)
-        answers = [[int(token) for token in line.split()] for line in stdout]
-    return answers, seconds, usage.ru_maxrss * 1024
+        memory = int(report.read()) * 1024
+    answers = [[int(token) for token in line.split()] for line in result.stdout.splitlines()]
+    return answers, seconds, memory
 
 
 def cache_ratio(folder):
@@ -103,7 +104,7 @@ def main():
     print(f"{'pass' if good else 'FAIL'}  peak memory {memory / 1e9:.2f} GB")
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
         ratio = cache_ratio(Path(folder))
-    good = ratio < MAX_CACHE_RATIO
+    good = MIN_CACHE_RATIO < ratio < MAX_CACHE_RATIO
     ok &= good
     print(f"{'pass' if good else 'FAIL'}  long prompts in a row use {ratio:.2f}x the memory that the longest one needs")
     print(f"{len(cases)} prompts in {seconds:.0f}s")

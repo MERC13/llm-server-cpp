@@ -3,13 +3,7 @@
 ## Now
 
 - Milestone: 1 (one request on the CPU)
-- Current slice: a fast first token, with threads, a SIMD dot product and prompts processed in blocks.
-- Targets for it:
-  - Speed: first token in under 5 s on a 1,030-token prompt (89 s before)
-  - Output: the same 32 tokens as Hugging Face on 8 prompts
-  - Accuracy: at most twice Hugging Face's own 32-bit rounding error
-  - Memory: under 3 GB
-  - Tokens/s saved for the scalar, SIMD and multithreaded versions
+- Next slice: see the brief under Open.
 
 ## Done
 
@@ -18,6 +12,12 @@
 - 2026-12-26: CMake, GoogleTest 1.18.0 and the first failing test added
 - 2026-12-26: development cycle written into `CLAUDE.md`, and `MappedFile` built with it (see `docs/ai-log.md`)
 - 2026-12-27: `scripts/check.py` added and used to redo `MappedFile`; `scripts/test_check.py` tries to fool it in 17 ways
+- 2026-12-27: a fast first token. Prompts go through in blocks, on all cores, with an AVX-512 kernel. `scripts/benchmark.py` measures it, and `scripts/get_model.py` downloads the model and verifies it. Targets and results:
+  - Speed: first token in under 5 s on a 1,030-token prompt. Result: 2.95 s.
+  - Output: the same 32 tokens as Hugging Face on 8 prompts. Met, also on a ninth prompt of 1,030 tokens.
+  - Accuracy: at most twice Hugging Face's own 32-bit rounding error. Met.
+  - Memory: under 3 GB. Met, 2.97 GB while loading.
+  - Tokens/s saved for the plain, SIMD and multithreaded versions: `results/2026-12-27-1425-cb8bfd8.json`
 - 2026-12-27: the model runs. It loads the real weights and matches Hugging Face. `scripts/check_model.py` measures it against these targets:
   - Accuracy: at most twice Hugging Face's own 32-bit rounding error, both measured against a 64-bit run
   - Output: the same 32 tokens as Hugging Face on 8 prompts
@@ -46,6 +46,9 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 
 ## Open
 
+- Milestone 1 still needs a longer fuzzing run, for a time I set. Everything else on its list is done.
+- Generating tokens after the first got slightly slower (about 13 per second, 16 with the plain kernel on one thread).
+- Attention takes a growing share of the time on longer prompts. The best layout for it depends on the shared cache blocks in 2c.
 - Folder layout, proposed by Claude: `src/model/` (weights, forward pass, cache), `src/kernels/` (dot product and other math), `src/server/` (HTTP, scheduler) and `src/main.cpp`. Kernels get their own folder so the SIMD files can have their own compiler flags.
 
 ## Plan edits
