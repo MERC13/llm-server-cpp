@@ -5,11 +5,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -91,60 +93,124 @@ TEST(Config, RejectsWhatTheModelCodeDoesNotSupport) {
 TEST(Model, MatchesHuggingFace) {
   const llm::Model model = llm::Model::Load(kTinyModel);
   const json expected = ExpectedAnswers();
-  llm::KvCache cache(model.config());
-
-  double worst = 0.0;
-  for (std::size_t n = 0; n < expected["tokens"].size(); ++n) {
-    const std::vector<float> logits = model.Forward(expected["tokens"][n], cache);
-    ASSERT_EQ(logits.size(), expected["logits"][n].size());
-    for (std::size_t i = 0; i < logits.size(); ++i) {
-      worst = std::max(worst, std::abs(logits[i] - expected["logits"][n][i].get<double>()));
+  llm::Workers workers(2);
+  for (const llm::Kernel kernel : {llm::Kernel::kScalar, llm::BestKernel()}) {
+    llm::KvCache cache(model.config());
+    double worst = 0.0;
+    for (std::size_t n = 0; n < expected["tokens"].size(); ++n) {
+      const std::vector<int> token = {expected["tokens"][n]};
+      const std::vector<float> logits = model.Forward(token, cache, {.workers = workers, .kernel = kernel});
+      ASSERT_EQ(logits.size(), expected["logits"][n].size());
+      for (std::size_t i = 0; i < logits.size(); ++i) {
+        worst = std::max(worst, std::abs(logits[i] - expected["logits"][n][i].get<double>()));
+      }
     }
+    EXPECT_LE(worst, 2.0 * expected["error_32bit"].get<double>());
   }
-  EXPECT_LE(worst, 2.0 * expected["error_32bit"].get<double>());
+}
+
+struct Answer {
+  std::vector<int> tokens;
+  std::vector<float> scores;
+  bool operator==(const Answer&) const = default;
+};
+
+Answer Generate(const llm::Model& model, const std::vector<int>& prompt, std::size_t count,
+                const llm::Compute& compute) {
+  Answer answer;
+  llm::Generate(model, prompt, count, compute, [&](int token, std::span<const float> scores) {
+    answer.tokens.push_back(token);
+    answer.scores.insert(answer.scores.end(), scores.begin(), scores.end());
+  });
+  return answer;
+}
+
+Answer Generate(const llm::Model& model, const std::vector<int>& prompt, std::size_t count) {
+  llm::Workers workers(1);
+  return Generate(model, prompt, count, {.workers = workers});
 }
 
 TEST(Model, GeneratesTheSameTokensAsHuggingFace) {
   const llm::Model model = llm::Model::Load(kTinyModel);
   const json expected = ExpectedAnswers();
   const std::vector<int> prompt = expected["prompt"], greedy = expected["greedy"];
-  std::ostringstream scores;
 
-  EXPECT_EQ(llm::Generate(model, prompt, greedy.size(), &scores), greedy);
+  const Answer answer = Generate(model, prompt, greedy.size());
 
-  std::vector<float> logits(greedy.size() * 41);
-  ASSERT_EQ(scores.str().size(), logits.size() * sizeof(float));
-  std::memcpy(logits.data(), scores.str().data(), scores.str().size());
+  EXPECT_EQ(answer.tokens, greedy);
+  ASSERT_EQ(answer.scores.size(), greedy.size() * 41);
   // The first token is picked from the scores after the whole prompt.
-  EXPECT_NEAR(logits[7], expected["logits"][prompt.size() - 1][7].get<double>(), 1e-5);
+  EXPECT_NEAR(answer.scores[7], expected["logits"][prompt.size() - 1][7].get<double>(), 1e-5);
+}
+
+// One token at a time on one thread is the reference. Every other split must match it bit for bit.
+TEST(Model, BlocksAndThreadsDoNotChangeTheAnswer) {
+  const llm::Model model = llm::Model::Load(kTinyModel);
+  std::vector<int> prompt(50);
+  for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int>(i * 7 % 41);
+  for (const llm::Kernel kernel : {llm::Kernel::kScalar, llm::BestKernel()}) {
+    llm::Workers one(1);
+    const Answer reference = Generate(model, prompt, 10, {.workers = one, .kernel = kernel, .block = 1});
+    for (const std::size_t threads : {1, 2, 5}) {
+      llm::Workers workers(threads);
+      for (const std::size_t block : {1, 2, 7, 48, 49, 50, 51, 1000}) {
+        EXPECT_EQ(Generate(model, prompt, 10, {.workers = workers, .kernel = kernel, .block = block}), reference)
+            << threads << " threads, blocks of " << block;
+      }
+    }
+  }
+}
+
+// ThreadSanitizer checks this one: the model is shared, and each thread has its own cache and workers.
+TEST(Model, CanBeSharedByThreads) {
+  const llm::Model model = llm::Model::Load(kTinyModel);
+  const Answer expected = Generate(model, {1, 2, 3}, 20);
+  std::vector<Answer> answers(4);
+  {
+    std::vector<std::jthread> threads;
+    for (Answer& answer : answers) {
+      threads.emplace_back([&model, &answer] { answer = Generate(model, {1, 2, 3}, 20); });
+    }
+  }
+  for (const Answer& answer : answers) EXPECT_EQ(answer, expected);
 }
 
 TEST(Model, RejectsBadInput) {
   const llm::Model model = llm::Model::Load(kTinyModel);
   llm::KvCache cache(model.config());
+  llm::Workers workers(1);
+  const auto forward = [&](const std::vector<int>& tokens) { model.Forward(tokens, cache, {.workers = workers}); };
 
-  EXPECT_THROW(model.Forward(-1, cache), std::invalid_argument);
-  EXPECT_THROW(model.Forward(41, cache), std::invalid_argument);
-  EXPECT_NO_THROW(model.Forward(40, cache));
-  EXPECT_NO_THROW(model.Forward(0, cache));
-  EXPECT_THROW(llm::Generate(model, {}, 1), std::invalid_argument);
-  EXPECT_TRUE(llm::Generate(model, std::vector<int>{3}, 0).empty());
+  EXPECT_THROW(forward({}), std::invalid_argument);
+  EXPECT_THROW(forward({-1}), std::invalid_argument);
+  EXPECT_THROW(forward({1, 2, 41}), std::invalid_argument);
+  // A rejected block must leave nothing behind, so the whole length is still free.
+  EXPECT_NO_THROW(forward(std::vector<int>(62, 1)));
+  EXPECT_NO_THROW(forward({0, 40}));
+  EXPECT_THROW(forward({1}), std::length_error);
+
+  EXPECT_THROW(Generate(model, {}, 1), std::invalid_argument);
+  EXPECT_THROW(Generate(model, {1}, 1, {.workers = workers, .block = 0}), std::invalid_argument);
+  EXPECT_TRUE(Generate(model, {3}, 0).tokens.empty());
 }
 
 TEST(Model, StopsAtTheLongestSequenceItAllows) {
   const llm::Model model = llm::Model::Load(kTinyModel);
   const std::vector<int> prompt(60, 1);
-  EXPECT_EQ(llm::Generate(model, prompt, 4).size(), 4u);
-  EXPECT_THROW(llm::Generate(model, prompt, 5), std::invalid_argument);
-  EXPECT_NO_THROW(llm::Generate(model, std::vector<int>(64, 1), 0));
-  EXPECT_THROW(llm::Generate(model, std::vector<int>(65, 1), 0), std::invalid_argument);
+  EXPECT_EQ(Generate(model, prompt, 4).tokens.size(), 4u);
+  EXPECT_THROW(Generate(model, prompt, 5), std::invalid_argument);
+  EXPECT_NO_THROW(Generate(model, std::vector<int>(64, 1), 0));
+  EXPECT_THROW(Generate(model, std::vector<int>(65, 1), 0), std::invalid_argument);
   // Large enough that adding the prompt or multiplying by a size would wrap around.
-  EXPECT_THROW(llm::Generate(model, prompt, 1152921504606846975u), std::invalid_argument);
-  EXPECT_THROW(llm::Generate(model, prompt, static_cast<std::size_t>(-1)), std::invalid_argument);
+  EXPECT_THROW(Generate(model, prompt, 1152921504606846975u), std::invalid_argument);
+  EXPECT_THROW(Generate(model, prompt, static_cast<std::size_t>(-1)), std::invalid_argument);
 
   llm::KvCache cache(model.config());
-  for (int n = 0; n < 64; ++n) cache.Append();
-  EXPECT_THROW(cache.Append(), std::length_error);
+  EXPECT_EQ(cache.Append(60), 0u);
+  EXPECT_THROW(cache.Append(5), std::length_error);
+  EXPECT_THROW(cache.Append(static_cast<std::size_t>(-1)), std::length_error);
+  EXPECT_EQ(cache.Append(4), 60u);
+  EXPECT_THROW(cache.Append(1), std::length_error);
 }
 
 // Changes the tiny model's header or its data, then returns the error from loading and using it, or "".
@@ -160,7 +226,7 @@ std::string LoadError(const std::function<void(json&)>& damage,
   const std::string rebuilt = WeightFile(header.dump(), 0) + data;
   try {
     const llm::Model model(llm::ParseConfig(TinyConfig().dump()), std::as_bytes(std::span(rebuilt)));
-    llm::Generate(model, std::vector<int>{1}, 1);
+    Generate(model, {1}, 1);
   } catch (const std::runtime_error& error) {
     return error.what();
   }

@@ -3,7 +3,13 @@
 ## Now
 
 - Milestone: 1 (one request on the CPU)
-- Next slice: a fast first token. The brief is waiting for my decisions (see Open).
+- Current slice: a fast first token, with threads, a SIMD dot product and prompts processed in blocks.
+- Targets for it:
+  - Speed: first token in under 5 s on a 1,030-token prompt (89 s before)
+  - Output: the same 32 tokens as Hugging Face on 8 prompts
+  - Accuracy: at most twice Hugging Face's own 32-bit rounding error
+  - Memory: under 3 GB
+  - Tokens/s saved for the scalar, SIMD and multithreaded versions
 
 ## Done
 
@@ -33,13 +39,13 @@
 | 2026-12-27 | I make the high-level design decisions and don't read code. `scripts/check.py` and a fresh agent take over the review. This replaces the cycle where I reviewed every change. | I want my time to go into design, with a short, clean cycle |
 | 2026-12-27 | The server is for many AI agents that start with the same long prompt. We optimize for a fast first token and little memory for each extra agent. The alternatives were many unrelated users, or one person on a laptop. | Large, easy-to-explain gain: 16 agents sharing a 2,000-token prompt need 47 MiB of KV cache for it instead of 750 MiB (calculated) |
 | 2026-12-27 | Claude merges to `main` and pushes to the private repo when a slice passes every check | Less waiting on me |
+| 2026-12-27 | Process the prompt in blocks of tokens. The alternative was one token at a time with more threads. | Each token reads almost 2 GB of weights, so single tokens would soon wait on memory. Costs a second path through the model, checked against the first. |
+| 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
 
 ## Open
 
-- Process the prompt in blocks or one token at a time, and how to split the work between threads.
-- Whether to verify the weight file's checksum, and when.
 - Folder layout, proposed by Claude: `src/model/` (weights, forward pass, cache), `src/kernels/` (dot product and other math), `src/server/` (HTTP, scheduler) and `src/main.cpp`. Kernels get their own folder so the SIMD files can have their own compiler flags.
 
 ## Plan edits
