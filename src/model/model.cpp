@@ -3,12 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
-#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
-#include "kernels/kernels.h"
 #include "model/mapped_file.h"
 #include "model/safetensors.h"
 
@@ -17,6 +15,17 @@ namespace {
 
 void Add(std::span<const float> x, std::span<float> total) {
   for (std::size_t i = 0; i < x.size(); ++i) total[i] += x[i];
+}
+
+// Adds `x` to each row of `rows`.
+void AddToEach(std::span<const float> x, std::span<float> rows) {
+  for (; !rows.empty(); rows = rows.subspan(x.size())) Add(x, rows.first(x.size()));
+}
+
+void MultiplyOnAllThreads(const Compute& compute, const Product& product) {
+  compute.workers.ForEach(product.matrix.size() / product.columns, [&](std::size_t first, std::size_t last) {
+    Multiply(compute.kernel, product, first, last);
+  });
 }
 
 // Catches damage that leaves the file's structure intact, such as a download that was never finished
@@ -75,30 +84,58 @@ Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file) 
   if (weights_.size() != tensors.size()) throw std::runtime_error("the weight file has tensors this model does not use");
 }
 
-std::vector<float> Model::Forward(int token, KvCache& cache) const {
-  if (token < 0 || static_cast<std::size_t>(token) >= config_.vocab_size) {
-    throw std::invalid_argument("token " + std::to_string(token) + " is not in the vocabulary");
+std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, const Compute& compute) const {
+  if (tokens.empty()) throw std::invalid_argument("there are no tokens to add");
+  if (compute.block == 0) throw std::invalid_argument("a block needs at least one token");
+  for (const int token : tokens) {
+    if (token < 0 || static_cast<std::size_t>(token) >= config_.vocab_size) {
+      throw std::invalid_argument("token " + std::to_string(token) + " is not in the vocabulary");
+    }
   }
-  const std::size_t position = cache.Append();
-  const Rotation rotation = RotationAt(position);
+  std::size_t position = cache.Append(tokens.size());
+  std::vector<float> x;
+  while (!tokens.empty()) {
+    const std::span<const int> block = tokens.first(std::min(compute.block, tokens.size()));
+    x = RunLayers(block, position, cache, compute);
+    position += block.size();
+    tokens = tokens.subspan(block.size());
+  }
+
+  // Only the last token's scores are needed.
+  std::vector<float> normed(config_.hidden_size), logits(config_.vocab_size);
+  RmsNorm(final_norm_, config_.norm_epsilon, std::span(x).last(config_.hidden_size), normed);
+  // This model reuses its embeddings as the output layer.
+  MultiplyOnAllThreads(
+      compute, {.matrix = embeddings_, .inputs = normed, .outputs = logits, .columns = config_.hidden_size});
+  return logits;
+}
+
+std::vector<float> Model::RunLayers(std::span<const int> tokens, std::size_t position, KvCache& cache,
+                                    const Compute& compute) const {
   const std::size_t hidden = config_.hidden_size;
-  const auto embedding = embeddings_.subspan(static_cast<std::size_t>(token) * hidden, hidden);
-  std::vector<float> x(embedding.begin(), embedding.end());
-  std::vector<float> normed(hidden), change(hidden);
+  std::vector<Rotation> rotations;
+  std::vector<float> x;
+  for (const int token : tokens) {
+    rotations.push_back(RotationAt(position + rotations.size()));
+    const auto embedding = embeddings_.subspan(static_cast<std::size_t>(token) * hidden, hidden);
+    x.insert(x.end(), embedding.begin(), embedding.end());
+  }
+  std::vector<float> normed(x.size()), change(x.size());
+  const auto norm = [&](std::span<const float> weight) {
+    for (std::size_t i = 0; i < x.size(); i += hidden) {
+      RmsNorm(weight, config_.norm_epsilon, std::span(x).subspan(i, hidden), std::span(normed).subspan(i, hidden));
+    }
+  };
 
   for (std::size_t n = 0; n < layers_.size(); ++n) {
-    RmsNorm(layers_[n].attention_norm, config_.norm_epsilon, x, normed);
-    Attention(n, position, rotation, normed, change, cache);
+    norm(layers_[n].attention_norm);
+    Attention(n, position, rotations, normed, change, cache, compute);
     Add(change, x);
-    RmsNorm(layers_[n].mlp_norm, config_.norm_epsilon, x, normed);
-    Mlp(layers_[n], normed, change);
+    norm(layers_[n].mlp_norm);
+    Mlp(layers_[n], normed, change, compute);
     Add(change, x);
   }
-
-  RmsNorm(final_norm_, config_.norm_epsilon, x, normed);
-  std::vector<float> logits(config_.vocab_size);
-  MatVec(embeddings_, normed, logits);  // This model reuses its embeddings as the output layer.
-  return logits;
+  return x;
 }
 
 // Rotary position embedding: each pair of values in a query or key is rotated by an angle that
@@ -115,16 +152,19 @@ Model::Rotation Model::RotationAt(std::size_t position) const {
   return rotation;
 }
 
-void Model::Attention(std::size_t layer, std::size_t position, const Rotation& rotation, std::span<const float> x,
-                      std::span<float> out, KvCache& cache) const {
+void Model::Attention(std::size_t layer, std::size_t position, std::span<const Rotation> rotations,
+                      std::span<const float> x, std::span<float> out, KvCache& cache, const Compute& compute) const {
   const Layer& weights = layers_[layer];
-  const std::size_t size = config_.head_size, pairs = size / 2;
+  const std::size_t hidden = config_.hidden_size, size = config_.head_size, tokens = rotations.size();
   const auto project = [&](std::span<const float> matrix, std::span<const float> bias, std::span<float> y) {
-    MatVec(matrix, x, y);
-    Add(bias, y);
+    MultiplyOnAllThreads(compute, {.matrix = matrix, .inputs = x, .outputs = y, .columns = hidden});
+    AddToEach(bias, y);
   };
   const auto rotate = [&](std::span<float> heads) {
-    for (float* head = heads.data(); head != heads.data() + heads.size(); head += size) {
+    const std::size_t per_token = heads.size() / tokens, pairs = size / 2;
+    for (std::size_t start = 0; start < heads.size(); start += size) {
+      const Rotation& rotation = rotations[start / per_token];
+      float* head = &heads[start];
       for (std::size_t i = 0; i < pairs; ++i) {
         const float a = head[i], b = head[i + pairs];
         head[i] = a * rotation.cos[i] - b * rotation.sin[i];
@@ -133,63 +173,66 @@ void Model::Attention(std::size_t layer, std::size_t position, const Rotation& r
     }
   };
 
-  std::vector<float> queries(config_.hidden_size);
+  std::vector<float> queries(x.size());
   project(weights.q, weights.q_bias, queries);
-  project(weights.k, weights.k_bias, cache.Key(layer, position));
-  project(weights.v, weights.v_bias, cache.Value(layer, position));
+  project(weights.k, weights.k_bias, cache.Keys(layer, position, tokens));
+  project(weights.v, weights.v_bias, cache.Values(layer, position, tokens));
   rotate(queries);
-  rotate(cache.Key(layer, position));
+  rotate(cache.Keys(layer, position, tokens));
 
   // Several query heads share each key and value head.
-  const std::size_t sharing = config_.heads / config_.kv_heads;
+  const std::size_t sharing = config_.heads / config_.kv_heads, kv_size = config_.kv_size();
   const float scale = 1.0f / std::sqrt(static_cast<float>(size));
-  std::vector<float> mixed(config_.hidden_size), scores(position + 1);
-  for (std::size_t head = 0; head < config_.heads; ++head) {
-    const std::size_t kv_start = head / sharing * size;
-    for (std::size_t p = 0; p <= position; ++p) {
-      scores[p] = Dot(&queries[head * size], &cache.Key(layer, p)[kv_start], size) * scale;
+  const std::span<const float> keys = cache.Keys(layer, 0, position + tokens);
+  const std::span<const float> values = cache.Values(layer, 0, position + tokens);
+  std::vector<float> mixed(x.size());
+  compute.workers.ForEach(tokens * config_.heads, [&](std::size_t first, std::size_t last) {
+    std::vector<float> scores;
+    for (std::size_t item = first; item < last; ++item) {
+      const std::size_t token = item / config_.heads, kv_start = item % config_.heads / sharing * size;
+      // A token sees itself and the tokens before it, but not the later ones in its block.
+      scores.resize(position + token + 1);
+      for (std::size_t p = 0; p < scores.size(); ++p) {
+        scores[p] = Dot(&queries[item * size], &keys[p * kv_size + kv_start], size) * scale;
+      }
+      Softmax(scores);
+      for (std::size_t p = 0; p < scores.size(); ++p) {
+        const float* value = &values[p * kv_size + kv_start];
+        for (std::size_t i = 0; i < size; ++i) mixed[item * size + i] += scores[p] * value[i];
+      }
     }
-    Softmax(scores);
-    for (std::size_t p = 0; p <= position; ++p) {
-      const std::span<const float> value = cache.Value(layer, p).subspan(kv_start, size);
-      for (std::size_t i = 0; i < size; ++i) mixed[head * size + i] += scores[p] * value[i];
-    }
-  }
-  MatVec(weights.attention_out, mixed, out);
+  });
+  MultiplyOnAllThreads(compute,
+                       {.matrix = weights.attention_out, .inputs = mixed, .outputs = out, .columns = hidden});
 }
 
-void Model::Mlp(const Layer& layer, std::span<const float> x, std::span<float> out) const {
-  std::vector<float> gate(config_.intermediate_size), up(config_.intermediate_size);
-  MatVec(layer.gate, x, gate);
-  MatVec(layer.up, x, up);
+void Model::Mlp(const Layer& layer, std::span<const float> x, std::span<float> out, const Compute& compute) const {
+  const std::size_t hidden = config_.hidden_size, size = config_.intermediate_size;
+  std::vector<float> gate(x.size() / hidden * size), up(gate.size());
+  MultiplyOnAllThreads(compute, {.matrix = layer.gate, .inputs = x, .outputs = gate, .columns = hidden});
+  MultiplyOnAllThreads(compute, {.matrix = layer.up, .inputs = x, .outputs = up, .columns = hidden});
   // The SiLU function, x / (1 + e^-x), decides how much of each value passes.
-  for (std::size_t i = 0; i < up.size(); ++i) up[i] *= gate[i] / (1.0f + std::exp(-gate[i]));
-  MatVec(layer.mlp_out, up, out);
+  compute.workers.ForEach(up.size(), [&](std::size_t first, std::size_t last) {
+    for (std::size_t i = first; i < last; ++i) up[i] *= gate[i] / (1.0f + std::exp(-gate[i]));
+  });
+  MultiplyOnAllThreads(compute, {.matrix = layer.mlp_out, .inputs = up, .outputs = out, .columns = size});
 }
 
-std::vector<int> Generate(const Model& model, std::span<const int> prompt, std::size_t count,
-                          std::ostream* scores) {
+void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
+              const std::function<void(int token, std::span<const float> scores)>& on_token) {
   const std::size_t limit = model.config().max_tokens;
-  if (prompt.empty()) throw std::invalid_argument("the prompt is empty");
   if (prompt.size() > limit || count > limit - prompt.size()) {
     throw std::invalid_argument("the prompt and answer together can have at most " + std::to_string(limit) + " tokens");
   }
   KvCache cache(model.config());
-  std::vector<float> logits;
-  for (const int token : prompt) logits = model.Forward(token, cache);
-
-  std::vector<int> tokens;
-  while (tokens.size() < count) {
-    if (!tokens.empty()) logits = model.Forward(tokens.back(), cache);
-    const auto best = std::max_element(logits.begin(), logits.end());
+  std::vector<float> scores = model.Forward(prompt, cache, compute);
+  for (std::size_t n = 0; n < count; ++n) {
+    const auto best = std::max_element(scores.begin(), scores.end());
     if (!std::isfinite(*best)) throw std::runtime_error("the model's scores are not finite numbers");
-    tokens.push_back(static_cast<int>(best - logits.begin()));
-    if (scores != nullptr) {
-      const auto bytes = std::as_bytes(std::span(logits));
-      scores->write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    }
+    const int token = static_cast<int>(best - scores.begin());
+    on_token(token, scores);
+    if (n + 1 < count) scores = model.Forward(std::span(&token, 1), cache, compute);
   }
-  return tokens;
 }
 
 }  // namespace llm

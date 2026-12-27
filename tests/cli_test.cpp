@@ -111,7 +111,7 @@ TEST(Cli, ExplainsMistakes) {
   EXPECT_EQ(RunProgram({}, "").code, 2);
   EXPECT_EQ(RunProgram({model}, "1").code, 2);
   for (const std::vector<std::string>& options : std::vector<std::vector<std::string>>{
-           {"extra"}, {"--unknown", "1"}, {"--threads"}, {"--threads", "0"}, {"--threads", "257"}, {"--threads", "x"},
+           {"extra"}, {"--unknown"}, {"--threads"}, {"--threads", "0"}, {"--threads", "257"}, {"--threads", "x"},
            {"--block", "0"}, {"--kernel", "gpu"}, {"--stats", "extra"}}) {
     std::vector<std::string> arguments = {model, "1"};
     arguments.insert(arguments.end(), options.begin(), options.end());

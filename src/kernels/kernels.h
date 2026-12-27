@@ -8,8 +8,19 @@ namespace llm {
 
 float Dot(const float* a, const float* b, std::size_t size);
 
-// y[row] = dot(matrix row, x). The matrix has y.size() rows of x.size() values.
-void MatVec(std::span<const float> matrix, std::span<const float> x, std::span<float> y);
+// Versions of the matrix multiplication. The scalar one is the reference for the other.
+enum class Kernel { kScalar, kAvx512 };
+bool Supported(Kernel kernel);
+Kernel BestKernel();
+
+// outputs[input][row] = dot(matrix[row], inputs[input]), where every row and input has `columns` values.
+struct Product {
+  std::span<const float> matrix, inputs;
+  std::span<float> outputs;
+  std::size_t columns;
+};
+// Fills in the results of the rows from first_row up to, but not including, last_row.
+void Multiply(Kernel kernel, const Product& p, std::size_t first_row, std::size_t last_row);
 
 // Turns scores into probabilities, in place.
 void Softmax(std::span<float> x);

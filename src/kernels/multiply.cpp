@@ -1,0 +1,85 @@
+#include <immintrin.h>
+
+#include <cstddef>
+
+#include "kernels/kernels.h"
+
+// The attribute builds these functions for AVX-512 whatever the rest of the program is built for, so
+// the sanitizer builds test the same code. Supported() has to be checked before calling them.
+#define LLM_AVX512 __attribute__((target("avx512f")))
+
+namespace llm {
+namespace {
+
+constexpr std::size_t kLanes = 16;  // Floats in one AVX-512 register.
+
+// Multiplies kRows rows with kInputs inputs at once, so each value loaded is used several times.
+// Each result has its own 16 running sums and adds in the same order whatever the tile's size, so
+// tiles of different sizes give identical bits.
+template <std::size_t kRows, std::size_t kInputs>
+LLM_AVX512 void Tile(const float* matrix, const float* inputs, std::size_t columns, float* out, std::size_t stride) {
+  __m512 sums[kInputs][kRows];
+  for (auto& input : sums) {
+    for (__m512& sum : input) sum = _mm512_setzero_ps();
+  }
+  std::size_t i = 0;
+  for (; i + kLanes <= columns; i += kLanes) {
+    __m512 row[kRows];
+    for (std::size_t r = 0; r < kRows; ++r) row[r] = _mm512_loadu_ps(matrix + r * columns + i);
+    for (std::size_t n = 0; n < kInputs; ++n) {
+      const __m512 input = _mm512_loadu_ps(inputs + n * columns + i);
+      for (std::size_t r = 0; r < kRows; ++r) sums[n][r] = _mm512_fmadd_ps(row[r], input, sums[n][r]);
+    }
+  }
+  if (i < columns) {
+    // Loads only the values that are left and fills the other lanes with zeros.
+    const auto mask = static_cast<__mmask16>((1u << (columns - i)) - 1u);
+    for (std::size_t n = 0; n < kInputs; ++n) {
+      const __m512 input = _mm512_maskz_loadu_ps(mask, inputs + n * columns + i);
+      for (std::size_t r = 0; r < kRows; ++r) {
+        const __m512 row = _mm512_maskz_loadu_ps(mask, matrix + r * columns + i);
+        sums[n][r] = _mm512_fmadd_ps(row, input, sums[n][r]);
+      }
+    }
+  }
+  for (std::size_t n = 0; n < kInputs; ++n) {
+    for (std::size_t r = 0; r < kRows; ++r) out[n * stride + r] = _mm512_reduce_add_ps(sums[n][r]);
+  }
+}
+
+template <std::size_t kRows>
+LLM_AVX512 void MultiplyRows(const Product& p, std::size_t row, std::size_t stride) {
+  constexpr std::size_t kInputs = 6;  // 4 x 6 sums, 4 rows and 1 input fit in the 32 registers.
+  const float* matrix = p.matrix.data() + row * p.columns;
+  const std::size_t inputs = p.inputs.size() / p.columns;
+  std::size_t n = 0;
+  for (; n + kInputs <= inputs; n += kInputs) {
+    Tile<kRows, kInputs>(matrix, p.inputs.data() + n * p.columns, p.columns, p.outputs.data() + n * stride + row, stride);
+  }
+  for (; n < inputs; ++n) {
+    Tile<kRows, 1>(matrix, p.inputs.data() + n * p.columns, p.columns, p.outputs.data() + n * stride + row, stride);
+  }
+}
+
+}  // namespace
+
+bool Supported(Kernel kernel) { return kernel == Kernel::kScalar || __builtin_cpu_supports("avx512f") != 0; }
+
+Kernel BestKernel() { return Supported(Kernel::kAvx512) ? Kernel::kAvx512 : Kernel::kScalar; }
+
+void Multiply(Kernel kernel, const Product& p, std::size_t first_row, std::size_t last_row) {
+  const std::size_t stride = p.matrix.size() / p.columns;
+  std::size_t row = first_row;
+  if (kernel == Kernel::kAvx512) {
+    for (; row + 4 <= last_row; row += 4) MultiplyRows<4>(p, row, stride);
+    for (; row < last_row; ++row) MultiplyRows<1>(p, row, stride);
+    return;
+  }
+  for (; row < last_row; ++row) {
+    for (std::size_t n = 0; n < p.inputs.size() / p.columns; ++n) {
+      p.outputs[n * stride + row] = Dot(&p.matrix[row * p.columns], &p.inputs[n * p.columns], p.columns);
+    }
+  }
+}
+
+}  // namespace llm

@@ -2,17 +2,28 @@
 
 #include <cstddef>
 #include <filesystem>
-#include <iosfwd>
+#include <functional>
 #include <span>
 #include <vector>
 
+#include "kernels/kernels.h"
+#include "kernels/workers.h"
 #include "model/config.h"
 #include "model/kv_cache.h"
 
 namespace llm {
 
+// How to run the math. None of this changes the answer, except that the kernels round differently.
+struct Compute {
+  Workers& workers;
+  Kernel kernel = BestKernel();
+  // How many tokens of a prompt go through the model together. Every token needs every weight, so a
+  // block shares the slow trip to memory. Larger blocks stop fitting in the processor's caches.
+  std::size_t block = 48;
+};
+
 // A Qwen2 model with its weights as 32-bit floats. Nothing changes after loading, so any number of
-// threads can use one model at the same time, each with its own cache.
+// threads can use one model at the same time, each with its own cache and workers.
 class Model {
  public:
   // Loads config.json and model.safetensors. Throws std::runtime_error if either is unusable.
@@ -24,8 +35,8 @@ class Model {
 
   const ModelConfig& config() const { return config_; }
 
-  // Adds one token to the sequence in `cache`. Returns a score for every token that could be next.
-  std::vector<float> Forward(int token, KvCache& cache) const;
+  // Adds tokens to the sequence in `cache`. Returns a score for every token that could be next.
+  std::vector<float> Forward(std::span<const int> tokens, KvCache& cache, const Compute& compute) const;
 
  private:
   struct Layer {
@@ -36,10 +47,13 @@ class Model {
     std::vector<float> cos, sin;
   };
 
+  // These work on a block of tokens. `x` and `out` have hidden_size values for each of them.
+  std::vector<float> RunLayers(std::span<const int> tokens, std::size_t position, KvCache& cache,
+                               const Compute& compute) const;
+  void Attention(std::size_t layer, std::size_t position, std::span<const Rotation> rotations,
+                 std::span<const float> x, std::span<float> out, KvCache& cache, const Compute& compute) const;
+  void Mlp(const Layer& layer, std::span<const float> x, std::span<float> out, const Compute& compute) const;
   Rotation RotationAt(std::size_t position) const;
-  void Attention(std::size_t layer, std::size_t position, const Rotation& rotation, std::span<const float> x,
-                 std::span<float> out, KvCache& cache) const;
-  void Mlp(const Layer& layer, std::span<const float> x, std::span<float> out) const;
 
   ModelConfig config_;
   // Owns every weight, one list per tensor. All the spans here point into these lists, so a copy's
@@ -49,9 +63,9 @@ class Model {
   std::vector<Layer> layers_;
 };
 
-// Continues the prompt by `count` tokens, always taking the one with the highest score. If `scores`
-// is given, the scores that each token was picked from are written to it as 32-bit floats.
-std::vector<int> Generate(const Model& model, std::span<const int> prompt, std::size_t count,
-                          std::ostream* scores = nullptr);
+// Continues the prompt by `count` tokens, always taking the one with the highest score. Calls
+// `on_token` for each as soon as it's known, with the scores it was picked from.
+void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
+              const std::function<void(int token, std::span<const float> scores)>& on_token);
 
 }  // namespace llm
