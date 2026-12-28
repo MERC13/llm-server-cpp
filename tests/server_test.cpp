@@ -216,6 +216,16 @@ TEST_F(ServerTest, StopsAtTheRequestedLength) {
   EXPECT_NE(error["error"]["message"].get<std::string>().find("64"), std::string::npos) << error;
 }
 
+TEST_F(ServerTest, UsesTheLastTokenThereIsRoomFor) {
+  const auto chat = [](std::size_t letters) {
+    return json{{"messages", {{{"role", "system"}, {"content", ""}}, {{"role", "user"}, {"content", std::string(letters, 'a')}}}}};
+  };
+  const std::size_t others = Post(kChat, chat(1))["usage"]["prompt_tokens"].get<std::size_t>() - 1;
+  EXPECT_EQ(Post(kChat, chat(63 - others))["usage"], (json{{"prompt_tokens", 63}, {"completion_tokens", 1}, {"total_tokens", 64}}));
+  const json error = Post(kChat, chat(64 - others), 400)["error"];
+  EXPECT_EQ(error["message"], "the model can handle 64 tokens, but the prompt has 64 and the answer may have 1");
+}
+
 TEST_F(ServerTest, ExplainsWhatIsWrong) {
   const json chat = {{"messages", {{{"role", "user"}, {"content", "a"}}}}};  // Too long with the default system message.
   for (const json& error : {Post(kChat, {{"messages", 5}}, 400), Post(kChat, chat, 400), Post("/tokenize", {{"text", "a"}}, 400),

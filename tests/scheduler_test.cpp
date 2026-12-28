@@ -144,7 +144,7 @@ TEST_F(SchedulerTest, AlwaysReadsSomeOfANewPrompt) {
 
 TEST_F(SchedulerTest, StopsAfterTheTokenThatEndsTheAnswer) {
   const std::vector<int> expected = Alone(model_, {1, 2, 3}, 20, compute_);
-  llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 1, .tokens = 0});
+  llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 0, .tokens = 0});
   int calls = 0;
   const auto answer = scheduler.Start({1, 2, 3}, 20, [&](int token) { return ++calls == 4 && token == expected[3]; });
   EXPECT_EQ(All(*answer), std::vector<int>(expected.begin(), expected.begin() + 4));
@@ -252,7 +252,7 @@ TEST_F(SchedulerTest, BreaksOffEverythingWhenItStops) {
 
 // Token 41 doesn't exist.
 TEST_F(SchedulerTest, SurvivesAPassThatFails) {
-  llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 1, .tokens = 0});
+  llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 0, .tokens = 0});
   for (int n = 0; n < 5; ++n) EXPECT_EQ(Problem(*scheduler.Start({41}, 1, never_ends)), "token 41 is not in the vocabulary");
   EXPECT_EQ(All(*scheduler.Start({1}, 63, never_ends)).size(), 63u);
 }
