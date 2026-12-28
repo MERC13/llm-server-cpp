@@ -17,7 +17,7 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 **Goal:** answer 16 users at the same time from one copy of the model, and tell the rest quickly that the server is busy.
 
 **I decided:** read a new prompt in pieces between the running answers' tokens, and set aside memory for a whole answer before it starts. I agreed to the targets.
-**Claude decided:** one thread runs the model and never waits for a client, requests start strictly in the order they arrive, and prompts are read in that order too. Idle connections no longer take a thread. For that, the server uses a feature that its HTTP library still calls experimental.
+**Claude decided:** one thread runs the model and never waits for a client, and requests start strictly in the order they arrive. Prompts were read in that order too, until the reviewer showed what that costs. Idle connections no longer take a thread. For that, the server uses a feature that its HTTP library still calls experimental.
 
 **A failed check that was a false alarm:** reading a prompt over HTTP looked 40% slower than on the command line. Claude had been building another version at the same time. Alone on the machine, both took about 1.5 s.
 
@@ -30,6 +30,22 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 3. A second round found 5 more. Four were about freeing a place before the client hears that its answer is done, because a client that comes straight back would be told that the server is busy.
 
 One number is written in a way that the checker doesn't change: how often a waiting request looks whether its client is still there (every 50 ms). One millisecond more or less makes no difference that a test could see.
+
+**Found by a reviewer that hadn't seen the reasoning,** although every test and every check of the real server passed:
+
+1. One long prompt held up everyone who came after it. A short question waited 12 s behind 4,023 tokens and 139 s behind 18,023. Half of the room in each pass now goes to the prompt with the least left to read, and the rest goes in order of arrival, so nobody waits forever.
+2. The check for "the same answers 16 at once" never had more than 11 at once, because short answers ended while long prompts were still being read. Two bugs planted for the 13th user got past everything. The check now uses 16 long answers and fails unless all of them overlap, a normal test covers 16 too, and one of the two bugs is now a permanent test of the checker.
+3. Refusing wasn't always quick. The server read and tokenized each request before it looked for a free place, so with 120 clients sending 1 MB each, a refusal took 64 s and memory reached 3.05 GB. A place is now taken before the request is read.
+4. A client that sent one byte per second kept the server from ever stopping. The server now drops such clients when it stops, and a second signal ends it at once.
+5. About 500 MB stayed behind after 400 broken 1 MB requests, because memory was only given back when an answer ended. The C library now gets fixed limits instead, which cover every kind of request.
+6. A client that leaves from the middle of the queue had no test. It has one now.
+7. No saved measurement covered the most memory the server can need. The load test now ends with 16 full-length answers.
+
+It could not get a wrong answer, a race or a lost place in about 75,000 answers with random arrivals and departures.
+
+**Found by the reviewer and not fixed:** a client that asks for a very long answer reserves memory for all of it, and others may have to wait until it ends. This follows from the decision to set memory aside. If a client sends extra bytes and then leaves without streaming, the server doesn't notice and finishes the answer. 208 clients that each send one byte per second can block everyone else. A client that closes only its sending side gets an error.
+
+**A mistake in a new test, found by running many copies at once:** the test for clients leaving the queue hung in 11 of 75 runs. To find out whether the server was full, it kept sending requests, and each of those took a place for a moment. If one of them had the last place when a real client arrived, that client was refused and the test waited forever. An older test had the same flaw. Both now wait until each client has its place, and 120 runs in a row passed.
 
 ## 5. Milestone 1 finished, and chats over HTTP (2026-12-27)
 

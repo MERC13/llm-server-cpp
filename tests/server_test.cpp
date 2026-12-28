@@ -75,6 +75,13 @@ class Connection {
     return send(socket_, text.data(), text.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(text.size());
   }
 
+  // Waits for the start of the response, such as "HTTP/1.1 200".
+  std::string ReceiveStatus() const {
+    std::string status(12, ' ');
+    const ssize_t size = recv(socket_, status.data(), status.size(), MSG_WAITALL);
+    return status.substr(0, static_cast<std::size_t>(std::max<ssize_t>(size, 0)));
+  }
+
  private:
   int socket_ = socket(AF_INET, SOCK_STREAM, 0);
 };
@@ -167,6 +174,19 @@ class RoomyServerTest : public ServerTest {
   }
 
   json long_chat_ = ExpectedChats().back()["messages"];
+
+  // Connects clients that ask for a long answer, and returns once all of them have their place. A streamed
+  // response starts at that moment. Asking the server whether it's full instead would take a place for a
+  // moment, and one of these clients could be refused because of that.
+  std::vector<std::unique_ptr<Connection>> TakePlaces(int count) {
+    const std::string body = json{{"messages", long_chat_}, {"max_tokens", 9000}, {"stream", true}}.dump();
+    const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Length: " +
+                                std::to_string(body.size()) + "\r\n\r\n" + body;
+    std::vector<std::unique_ptr<Connection>> clients;
+    for (int n = 0; n < count; ++n) clients.push_back(std::make_unique<Connection>(port_, request));
+    for (const auto& client : clients) EXPECT_EQ(client->ReceiveStatus(), "HTTP/1.1 200");
+    return clients;
+  }
 };
 
 TEST_F(ServerTest, AnswersLikeHuggingFace) {
@@ -451,20 +471,16 @@ class QueueServerTest : public RoomyServerTest {
 };
 
 TEST_F(QueueServerTest, FreesThePlaceOfAnyClientThatLeaves) {
-  const std::string body = json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump();
-  const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-  const Connection first(port_, request), second(port_, request);
-  auto third = std::make_unique<Connection>(port_, request);
-  const auto wait_for = [&](int status) {  // For what happens to a request that would be wrong.
-    for (int found = 0; found != status;) {
-      const httplib::Result result = client_.Post(kChat, "5", kJson);
-      ASSERT_TRUE(result);
-      found = result->status;
-    }
-  };
-  wait_for(503);
-  third.reset();
-  wait_for(400);
+  std::vector<std::unique_ptr<Connection>> clients = TakePlaces(3);
+  Post(kChat, 5, 503);
+  clients.pop_back();
+  int status = 503;
+  while (status == 503) {
+    const httplib::Result result = client_.Post(kChat, "5", kJson);
+    ASSERT_TRUE(result);
+    status = result->status;
+  }
+  EXPECT_EQ(status, 400);  // For what is wrong with the request.
 }
 
 // A client that sends its request slowly takes a thread, and there are 128 more than requests that can be
@@ -499,17 +515,8 @@ class CrowdedServerTest : public RoomyServerTest {
 };
 
 TEST_F(CrowdedServerTest, StaysReachableWhileManyClientsWait) {
-  const std::string body = json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump();
-  const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-  std::vector<std::unique_ptr<Connection>> clients(200);
-  for (auto& client : clients) client = std::make_unique<Connection>(port_, request);
-  // Wait until all of them are in the queue.
-  httplib::Client late("127.0.0.1", port_);
-  late.set_read_timeout(std::chrono::milliseconds(300));
-  for (int status = 0; status != 503;) {
-    const httplib::Result result = late.Post(kChat, body, kJson);
-    status = result ? result->status : 0;
-  }
+  const auto clients = TakePlaces(200);
+  Post(kChat, 5, 503);
   ExpectHealthy();
 }
 
