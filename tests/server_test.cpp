@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <httplib.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -10,11 +11,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstring>
 #include <functional>
 #include <future>
-#include <iostream>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -395,15 +397,8 @@ TEST(ServerProgram, RunsUntilItIsToldToStop) {
   }
 }
 
-TEST_F(ServerTest, ProgramUsesPort8080UnlessToldOtherwise) {
-  // Makes sure that the port is taken, by this server or whatever has it already.
-  llm::Workers workers(1);
-  llm::Server other("other", model_, tokenizer_, {.workers = workers});
-  try {
-    other.Start("127.0.0.1", 8080);
-  } catch (const std::runtime_error& problem) {
-    std::cout << "something else has the port: " << problem.what() << '\n';
-  }
+TEST(ServerProgram, UsesPort8080UnlessToldOtherwise) {
+  const Deadline deadline;
   const std::string folder = kTinyModel.string();
   std::ostringstream out, error;
   EXPECT_EQ(llm::RunServer(std::vector<const char*>{"llm-server", folder.c_str(), "--threads", "1"}, out, error), 1);
@@ -429,6 +424,19 @@ TEST(ServerProgram, ExplainsWrongArguments) {
 }
 
 }  // namespace
+
+// Port 8080 always looks taken, so that no test depends on what else is running.
+extern "C" int bind(int socket, const sockaddr* address, socklen_t size) noexcept {
+  sockaddr_in internet{};
+  if (address->sa_family == AF_INET && size >= sizeof(internet)) {
+    std::memcpy(&internet, address, sizeof(internet));
+    if (ntohs(internet.sin_port) == 8080) {
+      errno = EADDRINUSE;
+      return -1;
+    }
+  }
+  return static_cast<int>(syscall(SYS_bind, socket, address, size));
+}
 
 extern "C" int setsockopt(int socket, int level, int name, const void* value, socklen_t size) noexcept {
   if (size == sizeof(int)) {

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <stdexcept>
+#include <thread>
 
 namespace llm {
 namespace {
@@ -13,6 +14,7 @@ void WaitForChange(const std::atomic<std::uint32_t>& value, std::uint32_t old) {
   while (value == old) {
     const auto waited = std::chrono::steady_clock::now() - start;
     if (std::chrono::floor<std::chrono::milliseconds>(waited).count() != 0) return value.wait(old);
+    std::this_thread::yield();  // To a thread that has work, if there are more threads than cores.
   }
 }
 

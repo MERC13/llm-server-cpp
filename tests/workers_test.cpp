@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
 
 #include <algorithm>
@@ -89,6 +90,23 @@ TEST(Workers, StayAwakeBetweenStepsThatFollowClosely) {
     }
     EXPECT_LT(TimesAsleep() - before, kSteps / 4) << (caller_is_busy ? "the worker" : "the caller") << " sleeps";
   }
+}
+
+// With more threads than cores, a thread that is waiting must not keep the core from one that has work.
+TEST(Workers, GiveWayToEachOtherWhenTheyShareACore) {
+  constexpr int kSteps = 200;
+  cpu_set_t before{}, one_core{};
+  ASSERT_EQ(sched_getaffinity(0, sizeof(before), &before), 0);
+  CPU_SET(sched_getcpu(), &one_core);
+  ASSERT_EQ(sched_setaffinity(0, sizeof(one_core), &one_core), 0);
+  {
+    llm::Workers workers(2);  // The new thread stays on the same core.
+    const double start = ProcessorMilliseconds(CLOCK_PROCESS_CPUTIME_ID);
+    for (int step = 0; step < kSteps; ++step) workers.ForEach(2, [](std::size_t, std::size_t) {});
+    // Without giving way, each step takes a millisecond or more.
+    EXPECT_LT(ProcessorMilliseconds(CLOCK_PROCESS_CPUTIME_ID) - start, kSteps / 4);
+  }
+  ASSERT_EQ(sched_setaffinity(0, sizeof(before), &before), 0);
 }
 
 TEST(Workers, StopUsingTheProcessorAfterAMillisecond) {
