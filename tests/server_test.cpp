@@ -2,17 +2,27 @@
 
 #include <gtest/gtest.h>
 #include <httplib.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <functional>
 #include <future>
+#include <mutex>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "server/program.h"
@@ -25,19 +35,32 @@ using nlohmann::json;
 const char* const kChat = "/v1/chat/completions";
 const char* const kJson = "application/json";
 
-// The tiny model with room for much longer answers. Generating all of one would take hours.
+// The tiny model with room for much longer answers. Generating all of one would take minutes.
 llm::ModelConfig Roomy() {
   llm::ModelConfig config = llm::ParseConfig(ReadFile(kTinyModel / "config.json"));
-  config.max_tokens = 100000;
+  config.max_tokens = 10000;
   return config;
 }
+
+// Ends the program if the server hangs, because the HTTP library would wait forever.
+struct Deadline {
+  Deadline() { alarm(30); }
+  ~Deadline() { alarm(0); }
+  Deadline(const Deadline&) = delete;
+  Deadline& operator=(const Deadline&) = delete;
+};
+
+// The options that were set on any connection, noted by standing in for the system's function below.
+std::mutex options_mutex;
+std::set<std::tuple<int, int, int>> socket_options;
 
 // A server for the tiny model and a client that is connected to it.
 class ServerTest : public testing::Test {
  protected:
-  explicit ServerTest(const llm::ModelConfig& config = llm::ParseConfig(ReadFile(kTinyModel / "config.json")))
-      : model_(config, std::as_bytes(std::span(weights_))) {
-    client_.set_read_timeout(20);
+  explicit ServerTest(const llm::ModelConfig& config = llm::ParseConfig(ReadFile(kTinyModel / "config.json")),
+                      std::string weights = ReadFile(kTinyModel / "model.safetensors"))
+      : weights_(std::move(weights)), model_(config, std::as_bytes(std::span(weights_))) {
+    client_.set_read_timeout(10);
   }
 
   json Post(const char* path, const json& body, int status = 200) {
@@ -70,7 +93,25 @@ class ServerTest : public testing::Test {
     return events;
   }
 
-  std::string weights_ = ReadFile(kTinyModel / "model.safetensors");
+  // Asks for a stream and returns all of its text, and whether it ended properly.
+  std::pair<std::string, bool> RawStream(json body, const std::function<void()>& on_text = [] {}) {
+    body["stream"] = true;
+    httplib::Request request;
+    request.method = "POST";
+    request.path = kChat;
+    request.body = body.dump();
+    std::string text;
+    request.content_receiver = [&](const char* data, std::size_t size, std::size_t, std::size_t) {
+      text.append(data, size);
+      on_text();
+      return true;
+    };
+    const bool complete = static_cast<bool>(httplib::Client("127.0.0.1", port_).send(request));
+    return {text, complete};
+  }
+
+  const Deadline deadline_;
+  std::string weights_;
   llm::Model model_;
   llm::Tokenizer tokenizer_{ReadFile(kTinyModel / "tokenizer.json")};
   llm::Workers workers_{2};
@@ -83,12 +124,12 @@ class RoomyServerTest : public ServerTest {
  protected:
   RoomyServerTest() : ServerTest(Roomy()) {}
 
-  // Asks for an answer that would take hours and leaves after a few pieces of it.
+  // Asks for an answer that would take minutes and leaves after a few pieces of it.
   void StartAndLeave() {
     httplib::Request request;
     request.method = "POST";
     request.path = kChat;
-    request.body = json{{"messages", long_chat_}, {"max_tokens", 90000}, {"stream", true}}.dump();
+    request.body = json{{"messages", long_chat_}, {"max_tokens", 9000}, {"stream", true}}.dump();
     int pieces = 0;
     request.content_receiver = [&](const char*, std::size_t, std::size_t, std::size_t) { return ++pieces < 5; };
     httplib::Client client("127.0.0.1", port_);
@@ -100,6 +141,7 @@ class RoomyServerTest : public ServerTest {
 };
 
 TEST_F(ServerTest, AnswersLikeHuggingFace) {
+  int answers = 0;
   for (const auto& expected : ExpectedChats()) {
     if (!expected.contains("tokens")) continue;
     const bool stops = expected["finish_reason"] == "stop";
@@ -148,7 +190,8 @@ TEST_F(ServerTest, AnswersLikeHuggingFace) {
       }
     }
     EXPECT_EQ(text, expected["text"].get<std::string>());
-    EXPECT_NE(events[0]["id"], answer["id"]);
+    EXPECT_TRUE(answer["id"].get<std::string>().ends_with("-" + std::to_string(++answers))) << answer["id"];
+    EXPECT_TRUE(events[0]["id"].get<std::string>().ends_with("-" + std::to_string(++answers))) << events[0]["id"];
   }
 }
 
@@ -178,10 +221,48 @@ TEST_F(ServerTest, ExplainsWhatIsWrong) {
   json streamed = chat;
   streamed["stream"] = true;  // Also before a stream has started.
   Post(kChat, streamed, 400);
+  for (const char* path : {kChat, "/tokenize"}) {
+    const httplib::Result result = client_.Post(path, "{not json", kJson);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->status, 400) << path;
+  }
+}
+
+// Its weights are all about 3e38, which overflows as soon as they are used.
+class BrokenModelTest : public ServerTest {
+ protected:
+  BrokenModelTest() : ServerTest(llm::ParseConfig(ReadFile(kTinyModel / "config.json")), Weights()) {}
+  static std::string Weights() {
+    std::string weights = ReadFile(kTinyModel / "model.safetensors");
+    const std::size_t header = 8 + static_cast<unsigned char>(weights[0]) + 256u * static_cast<unsigned char>(weights[1]);
+    std::fill(weights.begin() + static_cast<std::ptrdiff_t>(header), weights.end(), '\x7f');
+    return weights;
+  }
+};
+
+TEST_F(BrokenModelTest, SaysThatItIsTheServersFault) {
+  const json chat = {{"messages", ExpectedChats().back()["messages"]}};
+  const json error = Post(kChat, chat, 500)["error"];
+  EXPECT_EQ(error["type"], "server_error");
+  EXPECT_NE(error["message"].get<std::string>().find("not finite"), std::string::npos) << error;
+
+  const auto [text, complete] = RawStream(chat);
+  EXPECT_NE(text.find(json{{"error", error}}.dump()), std::string::npos) << text;
+  EXPECT_EQ(text.find("[DONE]"), std::string::npos);
+  EXPECT_FALSE(complete) << "a failed answer looks complete";
+}
+
+// Small pieces of text have to leave at once, and a port that was just in use has to be free again.
+TEST_F(ServerTest, SetsUpItsConnections) {
+  Post("/tokenize", {{"content", "a"}});
+  const std::lock_guard lock(options_mutex);
+  EXPECT_TRUE(socket_options.contains({IPPROTO_TCP, TCP_NODELAY, 1}));
+  EXPECT_TRUE(socket_options.contains({SOL_SOCKET, SO_REUSEADDR, 1}));
+  for (const auto& [level, name, value] : socket_options) EXPECT_FALSE(level == SOL_SOCKET && name == SO_REUSEPORT);
 }
 
 TEST_F(ServerTest, LimitsTheSizeOfRequests) {
-  const std::size_t limit = 1024 * 1024, rest = json{{"content", ""}}.dump().size();
+  const std::size_t limit = 1048576, rest = json{{"content", ""}}.dump().size();
   EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest, '!')}})["tokens"], json::array());
   EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest + 1, '!')}}, 413)["error"]["type"],
             "invalid_request_error");
@@ -230,29 +311,20 @@ TEST_F(RoomyServerTest, StopsWorkingWhenTheClientLeaves) {
 
   httplib::Client impatient("127.0.0.1", port_);
   impatient.set_read_timeout(std::chrono::milliseconds(200));
-  EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 90000}}.dump(), kJson));
+  EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump(), kJson));
   impatient.stop();
   EXPECT_EQ(Post(kChat, {{"messages", long_chat_}, {"max_tokens", 1}})["usage"]["completion_tokens"], 1);
 }
 
 TEST_F(RoomyServerTest, CanStopInTheMiddleOfAnAnswer) {
   std::promise<void> started;
-  std::jthread reader([&] {
-    httplib::Request request;
-    request.method = "POST";
-    request.path = kChat;
-    request.body = json{{"messages", long_chat_}, {"max_tokens", 90000}, {"stream", true}}.dump();
-    std::string text;
-    bool first = true;
-    request.content_receiver = [&](const char* data, std::size_t size, std::size_t, std::size_t) {
+  std::jthread reader([&, first = true]() mutable {
+    const auto [text, complete] = RawStream({{"messages", long_chat_}, {"max_tokens", 9000}}, [&] {
       if (std::exchange(first, false)) started.set_value();
-      text.append(data, size);
-      return true;
-    };
-    httplib::Client client("127.0.0.1", port_);
-    client.send(request);
-    EXPECT_EQ(text.find("[DONE]"), std::string::npos) << "an answer that was broken off looks complete";
-    EXPECT_EQ(text.find("finish_reason\":\""), std::string::npos);
+    });
+    EXPECT_NE(text.find("broken off"), std::string::npos) << text.substr(text.size() - 300);
+    EXPECT_EQ(text.find("[DONE]"), std::string::npos);
+    EXPECT_FALSE(complete) << "an answer that was broken off looks complete";
   });
   started.get_future().wait();
   server_.Stop();
@@ -297,28 +369,43 @@ class Ready : public std::stringbuf {
 };
 
 TEST(ServerProgram, RunsUntilItIsToldToStop) {
-  for (const int signal : {SIGINT, SIGTERM}) {
+  const Deadline deadline;
+  const std::string folder = kTinyModel.string();
+  for (const auto& [signal, host, options] : std::vector<std::tuple<int, std::string, std::vector<const char*>>>{
+           {SIGINT, "127.0.0.1", {}}, {SIGTERM, "127.0.0.2", {"--host", "127.0.0.2"}}}) {
+    std::vector<const char*> command = {"llm-server", folder.c_str(), "--threads", "2", "--port", "0"};
+    command.insert(command.end(), options.begin(), options.end());
     Ready ready;
     std::ostream out(&ready);
     std::ostringstream error;
     auto text = ready.text();
     int code = -1;
-    std::thread program([&] {
-      const std::string folder = kTinyModel.string();
-      code = llm::RunServer(std::vector<const char*>{"llm-server", folder.c_str(), "--threads", "2", "--port", "0"}, out, error);
-    });
-    ASSERT_EQ(text.wait_for(std::chrono::seconds(20)), std::future_status::ready);
-    const std::string address = text.get(), start = "listening on http://127.0.0.1:";
-    ASSERT_EQ(address.substr(0, start.size()), start);
-    httplib::Client client("127.0.0.1", std::stoi(address.substr(start.size())));
+    std::thread program([&] { code = llm::RunServer(command, out, error); });
+    const std::string address = text.get(), start = "listening on http://" + host + ":";
+    EXPECT_EQ(address.substr(0, start.size()), start);
+    httplib::Client client(host, std::stoi(address.substr(address.rfind(':') + 1)));
     const httplib::Result models = client.Get("/v1/models");
-    ASSERT_TRUE(models);
-    EXPECT_EQ(json::parse(models->body)["data"][0]["id"], "tiny");
+    EXPECT_TRUE(models);
+    if (models) EXPECT_EQ(json::parse(models->body)["data"][0]["id"], "tiny");
     pthread_kill(program.native_handle(), signal);
     program.join();
     EXPECT_EQ(code, 0);
     EXPECT_EQ(error.str(), "");
   }
+}
+
+TEST_F(ServerTest, ProgramUsesPort8080UnlessToldOtherwise) {
+  // Makes sure that the port is taken, by this server or whatever has it already.
+  llm::Workers workers(1);
+  llm::Server other("other", model_, tokenizer_, {.workers = workers});
+  try {
+    other.Start("127.0.0.1", 8080);
+  } catch (const std::runtime_error&) {
+  }
+  const std::string folder = kTinyModel.string();
+  std::ostringstream out, error;
+  EXPECT_EQ(llm::RunServer(std::vector<const char*>{"llm-server", folder.c_str(), "--threads", "1"}, out, error), 1);
+  EXPECT_EQ(error.str(), "error: cannot listen on 127.0.0.1:8080\n");
 }
 
 TEST(ServerProgram, ExplainsWrongArguments) {
@@ -340,3 +427,11 @@ TEST(ServerProgram, ExplainsWrongArguments) {
 }
 
 }  // namespace
+
+extern "C" int setsockopt(int socket, int level, int name, const void* value, socklen_t size) noexcept {
+  if (size == sizeof(int)) {
+    const std::lock_guard lock(options_mutex);
+    socket_options.insert({level, name, *static_cast<const int*>(value)});
+  }
+  return static_cast<int>(syscall(SYS_setsockopt, socket, level, name, value, size));
+}

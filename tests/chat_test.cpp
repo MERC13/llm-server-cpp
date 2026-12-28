@@ -81,7 +81,8 @@ TEST(ChatRequest, AcceptsOptionsThatChangeNothing) {
            {{"temperature", 0}}, {{"temperature", 0.0}}, {{"temperature", nullptr}}, {{"n", 1}}, {{"top_p", 0.5}},
            {{"stop", nullptr}}, {{"stop", json::array()}}, {{"tools", json::array()}}, {{"max_tokens", nullptr}},
            {{"stream", nullptr}}, {{"stream_options", nullptr}}, {{"logprobs", false}}, {{"model", "any"}},
-           {{"response_format", {{"type", "text"}}}}, {{"presence_penalty", 0}}, {{"seed", 5}}}) {
+           {{"response_format", {{"type", "text"}}}}, {{"presence_penalty", 0}}, {{"frequency_penalty", 0}},
+           {{"logit_bias", json::object()}}, {{"functions", json::array()}}, {{"seed", 5}}}) {
     EXPECT_NO_THROW(Parse(changes)) << changes;
   }
 }

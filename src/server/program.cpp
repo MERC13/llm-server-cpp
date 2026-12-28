@@ -20,7 +20,6 @@ namespace {
 class EndSignals {
  public:
   EndSignals() {
-    sigemptyset(&signals_);
     sigaddset(&signals_, SIGINT);
     sigaddset(&signals_, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &signals_, &before_);
@@ -35,7 +34,7 @@ class EndSignals {
   }
 
  private:
-  sigset_t signals_{}, before_{};
+  sigset_t signals_{}, before_{};  // Both start out empty.
 };
 
 void Run(std::span<const char* const> arguments, std::ostream& out) {
@@ -63,7 +62,7 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
   Server server(folder.filename().string(), model, tokenizer,
                 {.workers = workers, .kernel = options.kernel, .block = options.block});
   const int bound = server.Start(host, static_cast<int>(port));
-  out << "listening on http://" << host << ":" << bound << std::endl;
+  out << "listening on http://" << host << ":" << bound << "\n" << std::flush;
   end.Wait();
 }
 
@@ -72,7 +71,8 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
 int RunServer(std::span<const char* const> arguments, std::ostream& out, std::ostream& error) {
   if (arguments.size() < 2) {
     error << "usage: llm-server <model folder> [--host <address>] [--port <number>] [--threads <number>]\n"
-             "                  [--kernel scalar|avx512] [--block <tokens>]\n";
+             "                  [--kernel scalar|avx512] [--block <tokens>]\n"
+             "Without --host, only this computer can connect. The usual port is 8080.\n";
     return 2;
   }
   try {

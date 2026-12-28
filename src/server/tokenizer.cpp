@@ -25,6 +25,16 @@ void Store(void* context, const void* data, std::size_t bytes) noexcept {
   static_cast<std::string*>(context)->assign(static_cast<const char*>(data), bytes);
 }
 
+// Calls one of the functions above and returns what it hands over, or throws if that's an error message.
+template <typename Function, typename Input>
+std::string Call(Function function, const LlmTokenizer* tokenizer, const Input* input, std::size_t size) {
+  std::string result;
+  if (!function(tokenizer, input, size, Store, &result)) {
+    throw std::invalid_argument("the tokenizer cannot handle this: " + result);
+  }
+  return result;
+}
+
 }  // namespace
 
 void Tokenizer::Free::operator()(LlmTokenizer* tokenizer) const { llm_tokenizer_free(tokenizer); }
@@ -36,10 +46,7 @@ Tokenizer::Tokenizer(std::string_view json) {
 }
 
 std::vector<int> Tokenizer::Encode(std::string_view text) const {
-  std::string result;
-  if (!llm_tokenizer_encode(tokenizer_.get(), text.data(), text.size(), Store, &result)) {
-    throw std::invalid_argument("cannot turn the text into tokens: " + result);
-  }
+  const std::string result = Call(llm_tokenizer_encode, tokenizer_.get(), text.data(), text.size());
   // Token numbers are far below the point where the two types differ.
   std::vector<int> tokens(result.size() / sizeof(int));
   std::ranges::copy(std::as_bytes(std::span(result)), std::as_writable_bytes(std::span(tokens)).begin());
@@ -48,11 +55,7 @@ std::vector<int> Tokenizer::Encode(std::string_view text) const {
 
 std::string Tokenizer::Decode(std::span<const int> tokens) const {
   const std::vector<std::uint32_t> ids(tokens.begin(), tokens.end());
-  std::string result;
-  if (!llm_tokenizer_decode(tokenizer_.get(), ids.data(), ids.size(), Store, &result)) {
-    throw std::runtime_error("cannot turn the tokens into text: " + result);
-  }
-  return result;
+  return Call(llm_tokenizer_decode, tokenizer_.get(), ids.data(), ids.size());
 }
 
 int Tokenizer::Special(std::string_view token) const {

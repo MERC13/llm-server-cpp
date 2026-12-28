@@ -12,6 +12,7 @@ After changing this script, run scripts/test_check.py, which tries to fool it.
 import argparse
 import collections
 import concurrent.futures as futures
+import contextlib
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -37,6 +39,7 @@ FUZZ_MINIMUM = 10_000  # Far fewer tries than usual means the fuzzer is hardly r
 REQUESTS = [{}, {"max_tokens": 5}, {"stream": True, "stream_options": {"include_usage": True}},
             {"temperature": 0, "n": 1, "stop": None}]  # fmt: skip
 STUCK_SECONDS = 10  # No test waits this long without using the processor.
+LARGEST_COMPILE, TEST_MEMORY = 800, 500  # Megabytes, a little more than the most that was measured.
 COMPILE_TIMEOUT = 120  # Broken code can keep a compiler busy almost forever.
 CODE_SUFFIXES = (".cpp", ".h", ".hpp")
 SANITIZERS = {"debug": "-fsanitize=address,undefined", "tsan": "-fsanitize=thread"}
@@ -299,11 +302,34 @@ def broken_versions(path, numbers):
     return versions
 
 
+class Memory:
+    """Holds a program back until the memory it's expected to need is free."""
+
+    def __init__(self, megabytes):
+        self.total = self.free = megabytes
+        self.changed = threading.Condition()
+
+    @contextlib.contextmanager
+    def reserve(self, megabytes):
+        megabytes = min(megabytes, self.total)
+        with self.changed:
+            self.changed.wait_for(lambda: self.free >= megabytes)
+            self.free -= megabytes
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.free += megabytes
+                self.changed.notify_all()
+
+
 class DebugBuild:
     """Rebuilds the test program with one file swapped, reusing everything else."""
 
     def __init__(self):
         self.uses = dependencies("debug")
+        self.memory = Memory(available_memory())
+        self.needs = {}  # The megabytes that compiling each object file took so far.
         _, commands = run(["ninja", "-t", "commands", "llm_tests"], cwd=DEBUG)
         self.compile, self.link = {}, None
         for command in re.split(r"\n| && ", commands):
@@ -337,10 +363,14 @@ class DebugBuild:
                     command[command.index("-MF") + 1] = f"{folder}/{n}.d"
                 # Debug information would only slow this down.
                 command = [word.replace(f"{ROOT}/src", f"{folder}/src") for word in command if word != "-g"]
+                measured = ["/usr/bin/time", "-q", "-f", "%M", "-o", f"{folder}/peak", *command]
                 try:
-                    code, output = run(command, cwd=DEBUG, timeout=COMPILE_TIMEOUT)
+                    with self.memory.reserve(self.needs.get(obj, LARGEST_COMPILE)):
+                        code, output = run(measured, cwd=DEBUG, timeout=COMPILE_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     return "skipped"
+                peak = int(Path(f"{folder}/peak").read_text().split()[-1]) // 1000
+                self.needs[obj] = max(peak, self.needs.get(obj, 0))
                 if "Killed" in output or code < 0:
                     return "killed"
                 if code:
@@ -354,15 +384,21 @@ class DebugBuild:
             # These come before the library, so the linker never needs its unbroken copies.
             link[1:1] = new_sources
             link[link.index("tests/llm_tests")] = f"{folder}/tests"
-            code, output = run(link, cwd=DEBUG)
+            with self.memory.reserve(TEST_MEMORY):
+                code, output = run(link, cwd=DEBUG)
+            # The linker found a removed function in the library's unbroken copy, next to the broken one.
+            if code and "multiple definition of" in output:
+                return "skipped"
             if code:
                 raise RuntimeError(f"cannot link a broken version: {tail(output, 3)}")
             # A loop that never ends uses up its processor time. Unlike the clock, that hardly depends
             # on what else is running, so it needs no second try.
             # Past the first limit it gets SIGXCPU, which can't be mistaken for running out of memory.
             limited = ["env", "ASAN_OPTIONS=hard_rss_limit_mb=1024", f"TEST_TMPDIR={folder}", "prlimit",
-                       f"--cpu={cpu_seconds}:{cpu_seconds + 5}", f"{folder}/tests"]  # fmt: skip
-            code = run_unless_stuck(limited, DEBUG / "tests", timeout)
+                       f"--cpu={cpu_seconds}:{cpu_seconds + 5}", f"{folder}/tests",
+                       "--gtest_fail_fast"]  # fmt: skip
+            with self.memory.reserve(TEST_MEMORY):
+                code = run_unless_stuck(limited, DEBUG / "tests", timeout)
             if code in ("stuck", "timeout"):
                 return {"stuck": "caught"}.get(code, code)
             if code == -9:
@@ -397,10 +433,17 @@ def run_unless_stuck(command, cwd, timeout):
         process.wait()
 
 
+def available_memory():
+    """In megabytes."""
+    return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1000
+
+
+def core_count():
+    return max(1, len(os.sched_getaffinity(0)) // 2)
+
+
 def worker_count():
-    """Allows 500 MB per compile, about twice what the largest file needs now."""
-    available = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1])
-    return max(1, min(len(os.sched_getaffinity(0)) // 2, available // 500_000))
+    return max(1, min(core_count(), available_memory() // LARGEST_COMPILE))
 
 
 def check_broken_versions(everything):
@@ -423,7 +466,8 @@ def check_broken_versions(everything):
     cpu = 5 + int(10 * (usage.ru_utime + usage.ru_stime))
     clock = 10 * cpu  # Only for tests that wait forever without using the processor.
 
-    with futures.ThreadPoolExecutor(worker_count()) as pool:
+    # The build itself holds programs back while there isn't enough memory for them.
+    with futures.ThreadPoolExecutor(core_count()) as pool:
         files = sorted({path for path, *_ in versions})
         unbroken = list(pool.map(lambda p: build.test(p, p.read_text(), clock, cpu), files))
         if bad := [p.name for p, result in zip(files, unbroken) if result != "survived"]:

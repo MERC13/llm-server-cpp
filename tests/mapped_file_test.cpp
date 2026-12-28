@@ -238,12 +238,10 @@ TEST(MappedFile, GivesBackMemoryButCanStillBeRead) {
   const std::size_t all = InMemory(path.get());
   ASSERT_GE(all, contents.size());
 
-  // Starts and ends in the middle of a page. The system may bring in neighbouring pages when one is
-  // read, so nothing is read before measuring.
-  file.Forget(file.bytes().subspan(50000, 100000));
-  const std::size_t less = InMemory(path.get());
-  EXPECT_LE(less, all - 100000);
-  EXPECT_GT(less, contents.size() - 100000 - 2 * 4096);
+  // Starts near the end of page 12 and ends in page 37. Nothing may be read before measuring, because
+  // the system would bring in neighbouring pages too.
+  file.Forget(file.bytes().subspan(53000, 100000));
+  EXPECT_EQ(InMemory(path.get()), all - std::size_t{26} * 4096);
   EXPECT_EQ(ToString(file.bytes()), contents);
 
   file.Forget(file.bytes());

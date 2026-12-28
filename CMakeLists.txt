@@ -45,6 +45,15 @@ FetchContent_Declare(
   SOURCE_SUBDIR none  # It's one header. Its own build files would look for libraries we don't need.
 )
 FetchContent_MakeAvailable(httplib)
+# The header holds the whole library, which takes 1 GB of memory and 19 seconds to compile. The
+# library's own script moves most of it to a source file, so only that one is slow.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(HTTPLIB_SPLIT "${CMAKE_BINARY_DIR}/httplib")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${httplib_SOURCE_DIR}/split.py" --out "${HTTPLIB_SPLIT}"
+                COMMAND_ERROR_IS_FATAL ANY OUTPUT_QUIET)
+add_library(httplib STATIC "${HTTPLIB_SPLIT}/httplib.cc")
+target_include_directories(httplib SYSTEM PUBLIC "${HTTPLIB_SPLIT}")
+target_link_libraries(httplib PUBLIC Threads::Threads)
 find_program(CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
 get_filename_component(CARGO_BIN "${CARGO}" DIRECTORY)
 set(TOKENIZER_CRATE "${PROJECT_SOURCE_DIR}/src/server/tokenizer")
@@ -62,9 +71,8 @@ add_custom_target(tokenizer_library DEPENDS "${TOKENIZER_LIBRARY}")
 
 add_library(llm_server STATIC ${SERVER_SOURCES})
 add_dependencies(llm_server tokenizer_library)
-target_include_directories(llm_server SYSTEM PUBLIC "${httplib_SOURCE_DIR}")
 target_compile_options(llm_server PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
-target_link_libraries(llm_server PUBLIC llm "${TOKENIZER_LIBRARY}" ${CMAKE_DL_LIBS} PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(llm_server PUBLIC llm httplib "${TOKENIZER_LIBRARY}" ${CMAKE_DL_LIBS} PRIVATE nlohmann_json::nlohmann_json)
 
 if(LLM_FUZZ)
   foreach(target load_model_fuzz chat_request_fuzz)

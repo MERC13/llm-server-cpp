@@ -22,7 +22,7 @@ class Server {
   // Starts answering in the background and returns the port. Port 0 picks a free one. Throws
   // std::runtime_error if it can't listen there. Can only be called once, even if it fails.
   int Start(const std::string& host, int port);
-  // Breaks off the answers in progress and returns when all threads have ended.
+  // Breaks off the answers in progress and accepts no more requests.
   void Stop();
 
  private:

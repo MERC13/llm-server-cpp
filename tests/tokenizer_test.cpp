@@ -32,6 +32,7 @@ TEST(Tokenizer, KnowsItsSpecialTokensAndSize) {
   EXPECT_NE(end, tokenizer.Special("<|im_start|>"));
   EXPECT_EQ(tokenizer.Decode(std::vector<int>{end}), "");
   EXPECT_THROW(tokenizer.Special("<|nothing|>"), std::runtime_error);
+  EXPECT_EQ(tokenizer.Special(tokenizer.Decode(std::vector<int>{0})), 0);
 }
 
 TEST(Tokenizer, RejectsUnusableFiles) {
@@ -66,6 +67,7 @@ TEST(Tokenizer, CanBeSharedByThreads) {
   std::vector<std::vector<int>> found(4);
   {
     std::vector<std::jthread> threads;
+    threads.reserve(found.size());
     for (auto& tokens : found) {
       threads.emplace_back([&] {
         for (int n = 0; n < 50; ++n) tokens = tokenizer.Encode(text);

@@ -15,8 +15,10 @@ TEST(OneThread, RunsEveryJobOnTheSameOtherThread) {
   std::vector<std::vector<std::thread::id>> seen(4);
   {
     std::vector<std::jthread> callers;
+    callers.reserve(seen.size());
     for (auto& ids : seen) {
       callers.emplace_back([&] {
+        ids.reserve(50);
         for (int n = 0; n < 50; ++n) ids.push_back(one.Run([] { return std::this_thread::get_id(); }));
       });
     }

@@ -22,7 +22,7 @@ using nlohmann::json;
 
 const char* const kJson = "application/json";
 // Several times as much as a text that fills the model's whole context.
-constexpr std::size_t kLargestBody = 1024 * 1024;
+constexpr std::size_t kLargestBody = std::size_t{1} << 20;
 // Used if the client sets no limit. Memory for the whole answer is set aside before it starts.
 constexpr std::size_t kDefaultAnswer = 1024;
 
@@ -57,24 +57,23 @@ class Server::Implementation {
     http_.Get("/health", [](const auto&, auto& out) { Send(out, {{"status", "ok"}}); });
     // For errors that the HTTP library finds, such as an unknown address.
     http_.set_error_handler([](const auto&, auto& out) {
-      if (out.body.empty()) Send(out, Problem(httplib::status_message(out.status), out.status < 500));
+      if (out.body.empty()) Send(out, Problem(httplib::status_message(out.status), true));
     });
   }
 
   ~Implementation() { Stop(); }
 
   int Start(const std::string& host, int port) {
-    const int bound = port == 0 ? http_.bind_to_any_port(host) : (http_.bind_to_port(host, port) ? port : -1);
-    if (bound < 0) throw std::runtime_error("cannot listen on " + host + ":" + std::to_string(port));
+    const std::string address = host + ":" + std::to_string(port);
+    const bool listening = port == 0 ? (port = http_.bind_to_any_port(host)) != -1 : http_.bind_to_port(host, port);
+    if (!listening) throw std::runtime_error("cannot listen on " + address);
     listener_ = std::jthread([this] { http_.listen_after_bind(); });
-    http_.wait_until_ready();
-    return bound;
+    return port;
   }
 
   void Stop() {
     stopping_ = true;
     http_.stop();
-    if (listener_.joinable()) listener_.join();
   }
 
  private:
@@ -85,7 +84,6 @@ class Server::Implementation {
     }
   };
   struct Outcome {
-    bool complete = false;  // Whether nobody broke it off.
     const char* finish_reason = "length";
     std::size_t tokens = 0;
   };
@@ -105,25 +103,28 @@ class Server::Implementation {
     };
   }
 
-  // Generates one answer, once it's this request's turn, and passes on its text piece by piece. Breaks
-  // off if the client leaves, the server stops, or `send` returns false.
+  // Generates one answer, once it's this request's turn, and passes on its text piece by piece. Throws
+  // if the client leaves, the server stops, or `send` returns false.
   Outcome Answer(const httplib::Request& request, std::span<const int> prompt, std::size_t count,
                  const std::function<bool(const std::string&)>& send) {
     const std::lock_guard turn(turn_);
     Outcome outcome;
     TextStream stream(tokenizer_);
-    const auto pass_on = [&](const std::string& text) { return text.empty() || send(text); };
-    bool wanted = true;
+    const auto pass_on = [&](const std::string& text) {
+      if (stopping_ || request.is_connection_closed() || !(text.empty() || send(text))) {
+        throw std::runtime_error("the answer was broken off");
+      }
+    };
     Generate(model_, prompt, count, compute_, [&](int token, std::span<const float>) {
       ++outcome.tokens;
       if (format_.EndsAnswer(token)) {
         outcome.finish_reason = "stop";
         return false;
       }
-      wanted = !stopping_ && !request.is_connection_closed() && pass_on(stream.Add(token));
-      return wanted;
+      pass_on(stream.Add(token));
+      return true;
     });
-    outcome.complete = wanted && pass_on(stream.Finish());
+    pass_on(stream.Finish());
     return outcome;
   }
 
@@ -144,7 +145,9 @@ class Server::Implementation {
       response.set_chunked_content_provider(
           "text/event-stream", [this, &request, base, prompt = std::move(prompt), count,
                                 include_usage = chat.include_usage](std::size_t, httplib::DataSink& sink) {
-            return StreamAnswer(request, base, prompt, count, include_usage, sink);
+            const bool complete = StreamAnswer(request, base, prompt, count, include_usage, sink);
+            if (complete) sink.done();
+            return complete;  // If not, the connection is closed, so the client can tell.
           });
       return;
     }
@@ -153,7 +156,6 @@ class Server::Implementation {
       text += piece;
       return true;
     });
-    if (!outcome.complete) throw std::runtime_error("the server is stopping");
     base["object"] = "chat.completion";
     base["choices"] = {{{"index", 0},
                         {"message", {{"role", "assistant"}, {"content", text}}},
@@ -162,7 +164,7 @@ class Server::Implementation {
     Send(response, base);
   }
 
-  // Returns false if the client didn't get all of it, which closes the connection.
+  // Returns whether the client got all of it.
   bool StreamAnswer(const httplib::Request& request, const json& base, std::span<const int> prompt, std::size_t count,
                     bool include_usage, httplib::DataSink& sink) {
     const auto send = [&](const std::string& data) {
@@ -179,7 +181,6 @@ class Server::Implementation {
       const Outcome outcome = Answer(request, prompt, count, [&](const std::string& piece) {
         return send_choice({{"content", piece}}, nullptr);
       });
-      if (!outcome.complete) return false;
       send_choice(json::object(), outcome.finish_reason);
       if (include_usage) {
         json chunk = base;
@@ -188,12 +189,11 @@ class Server::Implementation {
         send(chunk.dump());
       }
       send("[DONE]");
+      return true;
     } catch (const std::exception& problem) {
       send(Problem(problem.what(), false).dump());  // Too late for an error status.
       return false;
     }
-    sink.done();
-    return true;
   }
 
   void Tokenize(const httplib::Request& request, httplib::Response& response) {
