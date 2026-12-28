@@ -28,6 +28,7 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 1. The largest group was missing locks. A test hardly ever fails without one, so nothing would have noticed if Claude had forgotten any. Shared data can now only be reached through a small wrapper that always locks, and the wrapper has its own test.
 2. Several lines were second checks of something already checked elsewhere, such as the prompt's length. They are gone.
 3. A second round found 5 more. Four were about freeing a place before the client hears that its answer is done, because a client that comes straight back would be told that the server is busy.
+4. A third round, after the reviewer's findings were fixed, broke 359 versions. 232 were caught, 123 didn't compile and 4 got through. All 4 are caught now. One needed a test that steps in at the exact moment when the server sends the end of an answer, because the mistake would only show for a few microseconds.
 
 One number is written in a way that the checker doesn't change: how often a waiting request looks whether its client is still there (every 50 ms). One millisecond more or less makes no difference that a test could see.
 
@@ -35,7 +36,7 @@ One number is written in a way that the checker doesn't change: how often a wait
 
 1. One long prompt held up everyone who came after it. A short question waited 12 s behind 4,023 tokens and 139 s behind 18,023. Half of the room in each pass now goes to the prompt with the least left to read, and the rest goes in order of arrival, so nobody waits forever.
 2. The check for "the same answers 16 at once" never had more than 11 at once, because short answers ended while long prompts were still being read. Two bugs planted for the 13th user got past everything. The check now uses 16 long answers and fails unless all of them overlap, a normal test covers 16 too, and one of the two bugs is now a permanent test of the checker.
-3. Refusing wasn't always quick. The server read and tokenized each request before it looked for a free place, so with 120 clients sending 1 MB each, a refusal took 64 s and memory reached 3.05 GB. A place is now taken before the request is read.
+3. Refusing wasn't always quick. The server read and tokenized each request before it looked for a free place, so with 120 clients sending 1 MB each, a refusal took 64 s and memory reached 3.05 GB. A place is now taken before the request is read. In the same flood, all 56 refusals came at once and memory peaked at 2.70 GB. A small request that does get a place can still wait 30 s, because the large ones before it are read one at a time.
 4. A client that sent one byte per second kept the server from ever stopping. The server now drops such clients when it stops, and a second signal ends it at once.
 5. About 500 MB stayed behind after 400 broken 1 MB requests, because memory was only given back when an answer ended. The C library now gets fixed limits instead, which cover every kind of request.
 6. A client that leaves from the middle of the queue had no test. It has one now.

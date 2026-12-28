@@ -26,6 +26,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -53,6 +54,8 @@ llm::ModelConfig Roomy() {
 std::mutex options_mutex;
 std::set<std::tuple<int, int, int>> socket_options;
 std::set<std::pair<int, int>> memory_options;  // The same for the C library's.
+// What to do once, on the server's thread, when it is about to send the end of an answer.
+std::function<void()> before_the_end;
 
 // A connection to the server that never reads.
 class Connection {
@@ -178,12 +181,12 @@ class RoomyServerTest : public ServerTest {
   // Connects clients that ask for a long answer, and returns once all of them have their place. A streamed
   // response starts at that moment. Asking the server whether it's full instead would take a place for a
   // moment, and one of these clients could be refused because of that.
-  std::vector<std::unique_ptr<Connection>> TakePlaces(int count) {
+  std::vector<std::unique_ptr<Connection>> TakePlaces(std::size_t count) {
     const std::string body = json{{"messages", long_chat_}, {"max_tokens", 9000}, {"stream", true}}.dump();
     const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Length: " +
                                 std::to_string(body.size()) + "\r\n\r\n" + body;
-    std::vector<std::unique_ptr<Connection>> clients;
-    for (int n = 0; n < count; ++n) clients.push_back(std::make_unique<Connection>(port_, request));
+    std::vector<std::unique_ptr<Connection>> clients(count);
+    for (auto& client : clients) client = std::make_unique<Connection>(port_, request);
     for (const auto& client : clients) EXPECT_EQ(client->ReceiveStatus(), "HTTP/1.1 200");
     return clients;
   }
@@ -443,26 +446,23 @@ class SingleServerTest : public ServerTest {
 
 TEST_F(SingleServerTest, FreesThePlaceBeforeTheAnswerIsComplete) {
   json chat = {{"messages", ExpectedChats().back()["messages"]}, {"max_tokens", 2}};
-  httplib::Request streamed;
-  streamed.method = "POST";
-  streamed.path = kChat;
-  int complete = 0;
-  streamed.content_receiver = [&](const char* data, std::size_t size, std::size_t, std::size_t) {
-    if (std::string(data, size).find("\"finish_reason\":\"length\"") != std::string::npos) {
-      ++complete;
-      Post(kChat, chat);
+  for (const bool stream : {false, true}) {
+    bool came_back = false;
+    {
+      const std::lock_guard lock(options_mutex);
+      before_the_end = [&, again = chat] {
+        httplib::Client client("127.0.0.1", port_);
+        const httplib::Result result = client.Post(kChat, again.dump(), kJson);
+        came_back = result && result->status == 200;
+      };
     }
-    return true;
-  };
-  json stream = chat;
-  stream["stream"] = true;
-  streamed.body = stream.dump();
-  for (int n = 0; n < 20; ++n) {
-    Post(kChat, chat);
-    EXPECT_TRUE(httplib::Client("127.0.0.1", port_).send(streamed));
+    chat["stream"] = stream;
+    EXPECT_TRUE(client_.Post(kChat, chat.dump(), kJson));
+    EXPECT_TRUE(came_back) << (stream ? "streamed" : "whole");
   }
-  EXPECT_EQ(complete, 20);
 }
+
+TEST(ServerLimits, AreTheOnesWeChose) { EXPECT_EQ(llm::Server::Limits{}.waiting, 64u); }
 
 // Has places for one that runs and two that wait. The last one leaves while the one before it still waits.
 class QueueServerTest : public RoomyServerTest {
@@ -701,6 +701,18 @@ extern "C" int setsockopt(int socket, int level, int name, const void* value, so
     socket_options.insert({level, name, *static_cast<const int*>(value)});
   }
   return static_cast<int>(syscall(SYS_setsockopt, socket, level, name, value, size));
+}
+
+extern "C" ssize_t send(int socket, const void* data, size_t size, int flags) {
+  if (std::string_view(static_cast<const char*>(data), size).find("\"finish_reason\":\"") != std::string_view::npos) {
+    std::function<void()> act;
+    {
+      const std::lock_guard lock(options_mutex);
+      act = std::exchange(before_the_end, nullptr);
+    }
+    if (act) act();
+  }
+  return syscall(SYS_sendto, socket, data, size, flags, nullptr, 0);
 }
 
 extern "C" int mallopt(int name, int value) noexcept {

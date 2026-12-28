@@ -143,6 +143,16 @@ TEST_F(SchedulerTest, ReadsAShortPromptNextToALongOne) {
   EXPECT_EQ(order_, "a" "a" "ac" "aaaaaaaa" "ab");
 }
 
+TEST_F(SchedulerTest, ReadsSeveralPromptsInOnePassIfTheyFit) {
+  compute_.block = 12;
+  llm::Scheduler scheduler(model_, compute_, {});
+  const auto a = StartAndHold(scheduler, 'a', 3);
+  const auto b = Start(scheduler, 'b', 5, 1), c = Start(scheduler, 'c', 2, 1), d = Start(scheduler, 'd', 3, 1);
+  go_on_.release();
+  for (const auto& answer : {a, b, c, d}) All(*answer);
+  EXPECT_EQ(order_, "a" "acbd" "a");
+}
+
 // Nine prompts of different lengths don't show that sixteen fit, because the short ones are done too early.
 TEST_F(SchedulerTest, SixteenAtOnceGetTheirOwnAnswers) {
   llm::Scheduler scheduler(model_, compute_, {});
@@ -269,6 +279,10 @@ TEST_F(SchedulerTest, BreaksOffEverythingWhenItStops) {
 TEST_F(SchedulerTest, SurvivesAPassThatFails) {
   llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 0});
   for (int n = 0; n < 5; ++n) EXPECT_EQ(Problem(*scheduler.Start({41}, 1, never_ends)), "token 41 is not in the vocabulary");
+  EXPECT_EQ(All(*scheduler.Start({1}, 63, never_ends)).size(), 63u);
+  // It also frees the place of an answer that someone still holds.
+  const auto failed = scheduler.Start({41}, 1, never_ends);
+  EXPECT_EQ(Problem(*failed), "token 41 is not in the vocabulary");
   EXPECT_EQ(All(*scheduler.Start({1}, 63, never_ends)).size(), 63u);
 }
 
