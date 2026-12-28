@@ -100,6 +100,7 @@ std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, c
   std::vector<float> x;
   Scratch scratch;
   while (!tokens.empty()) {
+    compute.before_block();
     const std::span<const int> block = tokens.first(std::min(compute.block, tokens.size()));
     x = RunLayers(block, position, cache, compute, scratch);
     position += block.size();

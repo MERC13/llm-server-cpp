@@ -22,6 +22,8 @@ struct Compute {
   // How many tokens of a prompt go through the model together. Every token needs every weight, so a
   // block shares the slow trip to memory. Larger blocks stop fitting in the processor's caches.
   std::size_t block = kDefaultBlock;
+  // Called before each block. It can throw to break off long work.
+  std::function<void()> before_block = [] {};
 };
 
 // A Qwen2 model with its weights as 32-bit floats. Nothing changes after loading, so any number of

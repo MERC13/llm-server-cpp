@@ -49,8 +49,13 @@ class Server::Implementation {
     http_.set_tcp_nodelay(true);  // Otherwise the system holds back small pieces of text.
     // By default, two servers could share one port, and each would get some of the requests.
     http_.set_socket_options([](socket_t socket) { httplib::set_socket_opt(socket, SOL_SOCKET, SO_REUSEADDR, 1); });
-    http_.Post("/v1/chat/completions", Explaining([this](const auto& in, auto& out) { Chat(in, out); }));
-    http_.Post("/tokenize", Explaining([this](const auto& in, auto& out) { Tokenize(in, out); }));
+    http_.Post("/v1/chat/completions", Reading([this](const auto& in, std::string body, auto& out) {
+      Chat(in, std::move(body), out);
+    }));
+    http_.Post("/tokenize", Reading([this](const auto&, std::string body, auto& out) {
+      const auto encode = [&] { return tokenizer_.Encode(ParseTokenizeRequest(std::exchange(body, {}))); };
+      Send(out, {{"tokens", reader_.Run(encode)}});
+    }));
     http_.Get("/v1/models", [this](const auto&, auto& out) {
       Send(out, {{"object", "list"}, {"data", {{{"id", name_}, {"object", "model"}, {"owned_by", "llm-server"}}}}});
     });
@@ -88,11 +93,21 @@ class Server::Implementation {
     std::size_t tokens = 0;
   };
 
-  // Turns errors in a request into an answer that says what's wrong.
-  static httplib::Server::Handler Explaining(httplib::Server::Handler handler) {
-    return [handler = std::move(handler)](const httplib::Request& request, httplib::Response& response) {
+  using Handler = std::function<void(const httplib::Request&, std::string body, httplib::Response&)>;
+
+  // Reads the body for `handler` and turns errors into an answer that says what's wrong. If the library
+  // read the body, it would refuse long ones from clients that don't say they send JSON, such as curl.
+  static httplib::Server::HandlerWithContentReader Reading(Handler handler) {
+    return [handler = std::move(handler)](const httplib::Request& request, httplib::Response& response,
+                                          const httplib::ContentReader& read) {
       try {
-        handler(request, response);
+        if (request.is_multipart_form_data()) throw std::invalid_argument("the request must be JSON, not a form");
+        std::string body;
+        const bool complete = read([&](const char* data, std::size_t size) {
+          body.append(data, size);
+          return true;
+        });
+        if (complete) handler(request, std::move(body), response);  // If not, the library says why.
       } catch (const std::invalid_argument& problem) {
         response.status = httplib::StatusCode::BadRequest_400;
         Send(response, Problem(problem.what(), true));
@@ -110,12 +125,13 @@ class Server::Implementation {
     const std::lock_guard turn(turn_);
     Outcome outcome;
     TextStream stream(tokenizer_);
-    const auto pass_on = [&](const std::string& text) {
-      if (stopping_ || request.is_connection_closed() || !(text.empty() || send(text))) {
-        throw std::runtime_error("the answer was broken off");
-      }
+    const auto keep_going = [](bool wanted) {
+      if (!wanted) throw std::runtime_error("the answer was broken off");
     };
-    Generate(model_, prompt, count, compute_, [&](int token, std::span<const float>) {
+    const auto pass_on = [&](const std::string& text) { keep_going(text.empty() || send(text)); };
+    Compute compute = compute_;
+    compute.before_block = [&] { keep_going(!stopping_ && !request.is_connection_closed()); };
+    Generate(model_, prompt, count, compute, [&](int token, std::span<const float>) {
       ++outcome.tokens;
       if (format_.EndsAnswer(token)) {
         outcome.finish_reason = "stop";
@@ -128,9 +144,13 @@ class Server::Implementation {
     return outcome;
   }
 
-  void Chat(const httplib::Request& request, httplib::Response& response) {
-    const ChatRequest chat = ParseChatRequest(request.body);
-    std::vector<int> prompt = encoder_.Run([&] { return format_.Prompt(chat.messages); });
+  void Chat(const httplib::Request& request, std::string body, httplib::Response& response) {
+    ChatRequest chat;
+    // Only the tokens stay in memory while the request waits for its turn.
+    std::vector<int> prompt = reader_.Run([&] {
+      chat = ParseChatRequest(std::exchange(body, {}));
+      return format_.Prompt(std::exchange(chat.messages, {}));
+    });
     const std::size_t limit = model_.config().max_tokens, room = limit - std::min(limit, prompt.size());
     const std::size_t count = chat.max_tokens.value_or(std::min(kDefaultAnswer, room));
     if (room == 0 || count > room) {
@@ -196,22 +216,14 @@ class Server::Implementation {
     }
   }
 
-  void Tokenize(const httplib::Request& request, httplib::Response& response) {
-    const json body = json::parse(request.body, nullptr, false);
-    if (!body.is_object() || !body.contains("content") || !body["content"].is_string()) {
-      throw std::invalid_argument("the request must be a JSON object with text called 'content'");
-    }
-    const auto text = body["content"].get<std::string>();
-    Send(response, {{"tokens", encoder_.Run([&] { return tokenizer_.Encode(text); })}});
-  }
-
   const std::string name_;
   const Model& model_;
   const Tokenizer& tokenizer_;
   const Compute compute_;
   const ChatFormat format_;
-  // Turning a large text into tokens leaves about 100 MB behind on every thread that did it.
-  OneThread encoder_;
+  // Reading a large request and turning it into tokens takes over 100 MB for a moment, and leaves much
+  // of it behind on every thread that did it. So one thread does it for all requests.
+  OneThread reader_;
   std::mutex turn_;  // Held while an answer is made.
   std::atomic<bool> stopping_ = false;
   std::atomic<std::size_t> answers_ = 0;

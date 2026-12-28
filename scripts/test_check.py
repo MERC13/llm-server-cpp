@@ -159,21 +159,31 @@ GROUPS = [
          "built without the sanitizers"),
     ],
 ]  # fmt: skip
+# Both bugs once got past every check. This runs alone, because the real model needs the memory.
+REAL_CASE = ("server slow and leaking", [REAL],
+             [("src/server/program.cpp", ".kernel = options.kernel", ".kernel = Kernel::kScalar"),
+              ("src/server/server.cpp", "prompt = reader_.Run([&] {", "prompt = std::invoke([&] {")],
+             {}, False, "FAIL  speed", "FAIL  peak memory")  # fmt: skip
 
 
 def sh(command, cwd):
     return subprocess.run(command, cwd=cwd, shell=True, capture_output=True, text=True)
 
 
-def in_copy(command, folder):
+def in_copy(command, folder, real_model):
     """Runs a command where the copy appears at the repo's own path, so it can use the finished builds.
+
+    With `real_model`, the copy also gets to read the repo's models and Python packages.
 
     Only this command sees that. It stops unless the copy's marker is there, so it can't touch the repo.
     """
-    show = '''mount --bind "$1" "$2" && cd "$2" && test -e build/this-is-a-copy && exec setpriv \\
+    show = '''for name in $4; do
+                mkdir "$1/$name" && mount --bind "$2/$name" "$1/$name" && mount -o remount,bind,ro "$1/$name" || exit 1
+            done
+            mount --rbind "$1" "$2" && cd "$2" && test -e build/this-is-a-copy && exec setpriv \\
             --ambient-caps=-all --inh-caps=-all sh -c "$3"'''
     return subprocess.run(["unshare", "--map-current-user", "--keep-caps", "--mount", "sh", "-c", show, "_",
-                           str(folder), str(ROOT), command], cwd="/", capture_output=True, text=True,
+                           str(folder), str(ROOT), command, "models .venv" if real_model else ""], cwd="/", capture_output=True, text=True,
                           timeout=TIMEOUT)  # fmt: skip
 
 
@@ -194,7 +204,7 @@ def make_copy(folder):
 
 
 def try_case(folder, case):
-    name, checks, edits, files, should_pass, expected = case
+    name, checks, edits, files, should_pass, *expected = case
     for path, old, new in edits:
         text = (folder / path).read_text()
         if text.count(old) != 1:
@@ -203,10 +213,10 @@ def try_case(folder, case):
     for path, text in files.items():
         (folder / path).write_text(text)
     only = " ".join(f"--only '{check}'" for check in checks)
-    result = in_copy(f"scripts/check.py {only}", folder)
+    result = in_copy(f"scripts/check.py {only}", folder, case is REAL_CASE)
     sh("git checkout -q . && git clean -qfd", folder)
     passed = result.returncode == 0
-    if expected in result.stdout and should_pass in (None, passed):
+    if all(text in result.stdout for text in expected) and should_pass in (None, passed):
         return f"pass  {name}"
     return f"FAIL  {name}: check.py {'passed' if passed else 'failed'} without the expected output\n" + re.sub(
         r"(?m)^", "      ", result.stdout + result.stderr[-1500:])  # fmt: skip
@@ -232,6 +242,13 @@ def work(n):
             first, *rest = line.split("\n")
             lines.append("\n".join([f"{first}  [{seconds}]", *rest]))
         return lines
+
+
+def real_case():
+    with tempfile.TemporaryDirectory(prefix="fool-check-") as folder:
+        make_copy(Path(folder))
+        line, seconds = timed(try_case, Path(folder), REAL_CASE)
+        return f"{line}  [{seconds}]"
 
 
 def paused_programs():
@@ -261,8 +278,9 @@ def main():
         paused = pool.submit(paused_programs)
         results = [line for lines in pool.map(work, range(len(GROUPS))) for line in lines]
         results += paused.result()
+    results.append(real_case())
     print("\n".join(results))
-    cases = sum(len(group) for group in GROUPS) + 2  # paused_programs has two.
+    cases = sum(len(group) for group in GROUPS) + 3  # paused_programs has two, and real_case is one.
     good = sum(line.startswith("pass") for line in results)
     print(f"\n{good} of {cases} cases behave as expected")
     sys.exit(good != cases)

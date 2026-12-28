@@ -25,6 +25,9 @@ struct ChatRequest {
 // client, if it's malformed or asks for something that would change the answer and isn't supported.
 ChatRequest ParseChatRequest(std::string_view body);
 
+// Reads {"content": text} and returns the text. Throws std::invalid_argument if it's anything else.
+std::string ParseTokenizeRequest(std::string_view body);
+
 // Qwen2.5's chat format, which marks where each message starts and ends with special tokens.
 class ChatFormat {
  public:

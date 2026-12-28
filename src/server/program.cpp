@@ -38,7 +38,8 @@ class EndSignals {
 };
 
 void Run(std::span<const char* const> arguments, std::ostream& out) {
-  const std::filesystem::path folder = arguments[1];
+  // The full path always ends in the folder's name, whatever way it was written.
+  const std::filesystem::path folder = std::filesystem::canonical(arguments[1]);
   std::string host = "127.0.0.1";  // Only this computer can connect.
   std::size_t port = 8080;
   ComputeOptions options;

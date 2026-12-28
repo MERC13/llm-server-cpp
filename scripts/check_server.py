@@ -23,6 +23,8 @@ COUNT = 32  # Tokens for each answer.
 MAX_MEMORY = 3e9
 MIN_CHARACTERS = 5_000_000  # Less text than this means that some of it wasn't found.
 PIECE = 200_000  # Characters in one request. Each uses a new connection, so memory that stays behind adds up.
+REPEATS = 3  # The fastest of these counts, because other programs can only slow one down.
+MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be about 2.
 STDLIB = Path(json.__file__).parent.parent
 LICENSE = Path("/usr/share/common-licenses/Apache-2.0")
 
@@ -99,26 +101,69 @@ def compare_tokens(port):
 
 def expected_answers():
     """Uses Hugging Face for the text and our command line for the tokens. That one is compared with
-    Hugging Face's own answers by check_model.py."""
+    Hugging Face's own answers by check_model.py. Also returns how long that takes to read the last prompt."""
     tokenizer = AutoTokenizer.from_pretrained(MODEL)
     prompts = []
     for chat in CHATS.values():
         messages = [{"role": role, "content": content} for role, content in chat]
         text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         prompts.append(tokenizer.encode(text, add_special_tokens=False))
-    lines = "".join(" ".join(map(str, prompt)) + "\n" for prompt in prompts)
-    result = subprocess.run([ROOT / "build/release/llm", MODEL, str(COUNT)], input=lines, stdout=subprocess.PIPE,
-                            text=True, check=True)  # fmt: skip
+    lines = "".join(" ".join(map(str, prompt)) + "\n" for prompt in prompts + prompts[-1:] * REPEATS)
+    result = subprocess.run([ROOT / "build/release/llm", MODEL, str(COUNT), "--stats"], input=lines,
+                            capture_output=True, text=True, check=True)  # fmt: skip
+    seconds = [float(value) for value in re.findall(r"first_token_seconds=(\S+)", result.stderr)]
+    assert len(seconds) == len(prompts) + REPEATS
     ends = tokenizer.convert_tokens_to_ids(["<|im_end|>", "<|endoftext|>"])
     answers = []
-    for prompt, line in zip(prompts, result.stdout.splitlines(), strict=True):
+    for prompt, line in zip(prompts, result.stdout.splitlines()[: len(prompts)], strict=True):
         tokens = [int(token) for token in line.split()]
         end = next((n for n, token in enumerate(tokens) if token in ends), None)
         text = tokenizer.decode(tokens[:end], skip_special_tokens=True, clean_up_tokenization_spaces=False)
         usage = {"prompt_tokens": len(prompt), "completion_tokens": COUNT if end is None else end + 1}
         usage["total_tokens"] = sum(usage.values())
         answers.append((text, "length" if end is None else "stop", usage))
-    return answers
+    return answers, min(seconds[-REPEATS:])
+
+
+def messages(chat):
+    return [{"role": role, "content": content} for role, content in chat]
+
+
+def refuse_large_chats(port):
+    """Sends many requests that take a lot of memory to read, each on a new connection."""
+    text = "".join(random.Random(1).choices("abc ABC 123 é你😀.\n", k=400_000))
+    bodies = [json.dumps({"messages": [{}] * 260_000}), json.dumps({"messages": messages([("user", text)])}, ensure_ascii=False)]
+
+    def refused(body):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+        connection.request("POST", "/v1/chat/completions", body.encode())
+        return connection.getresponse().status == 400
+
+    with ThreadPoolExecutor(12) as pool:
+        good = list(pool.map(refused, bodies * 30))
+    return all(good), f"{sum(good)} of {len(good)}"
+
+
+def seconds_for(client, chat):
+    began = time.time()
+    client.post("/v1/chat/completions", {"messages": messages(chat), "max_tokens": 1})
+    return time.time() - began
+
+
+def compare_speed(client, command_line):
+    server = min(seconds_for(client, CHATS["long"]) for _ in range(REPEATS))
+    return server < MAX_SLOWDOWN * command_line, f"reads a prompt in {server:.2f} s, the command line in {command_line:.2f} s"
+
+
+def leave_early(port, prompt_seconds):
+    """Three clients ask for a long answer and leave, and the next one shouldn't have to wait for them."""
+    for _ in range(3):
+        gone = http.client.HTTPConnection("127.0.0.1", port)
+        gone.request("POST", "/v1/chat/completions", json.dumps({"messages": messages(CHATS["long"])}).encode())
+        time.sleep(0.1)
+        gone.close()
+    waited = seconds_for(Client(port), CHATS["question"])
+    return waited < prompt_seconds, f"the next client waited {waited:.2f} s"
 
 
 def streamed(client, request):
@@ -138,22 +183,25 @@ def whole(client, request):
 
 def main():
     start = time.time()
-    expected = expected_answers()  # Before the server starts, because both need 2 GB of memory.
+    expected, command_line = expected_answers()  # Before the server starts, because both need 2 GB of memory.
     server = subprocess.Popen([ROOT / "build/release/llm-server", MODEL, "--port", "0"], stdout=subprocess.PIPE, text=True)
     results = []
     try:
         address = re.fullmatch(r"listening on http://127\.0\.0\.1:(\d+)\n", server.stdout.readline())
         if not address:
             sys.exit("the server did not start")
-        client = Client(int(address[1]))
-        results.append(("tokens", *compare_tokens(int(address[1]))))
+        port = int(address[1])
+        client = Client(port)
+        results.append(("tokens", *compare_tokens(port)))
         for (name, chat), wanted in zip(CHATS.items(), expected, strict=True):
-            messages = [{"role": role, "content": content} for role, content in chat]
-            request = {"messages": messages, "max_tokens": COUNT, "temperature": 0}
+            request = {"messages": messages(chat), "max_tokens": COUNT, "temperature": 0}
             for way, ask in {"whole": whole, "streamed": streamed}.items():
                 found = ask(client, request)
                 detail = f"{wanted[2]['prompt_tokens']:4} tokens in, {wanted[2]['completion_tokens']:2} out, {wanted[1]}"
                 results.append((f"{name}, {way}", found == wanted, detail if found == wanted else f"{found} is not {wanted}"))
+        results.append(("speed", *compare_speed(client, command_line)))
+        results.append(("clients that leave", *leave_early(port, command_line)))
+        results.append(("large chats refused", *refuse_large_chats(port)))
         peak = int(re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{server.pid}/status").read_text())[1]) * 1024
         results.append(("peak memory", peak < MAX_MEMORY, f"{peak / 1e9:.2f} GB"))
     finally:

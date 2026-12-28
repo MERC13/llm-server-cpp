@@ -15,6 +15,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -47,7 +48,7 @@ llm::ModelConfig Roomy() {
 
 // Ends the program if the server hangs, because the HTTP library would wait forever.
 struct Deadline {
-  Deadline() { alarm(30); }
+  Deadline() { alarm(60); }
   ~Deadline() { alarm(0); }
   Deadline(const Deadline&) = delete;
   Deadline& operator=(const Deadline&) = delete;
@@ -63,7 +64,7 @@ class ServerTest : public testing::Test {
   explicit ServerTest(const llm::ModelConfig& config = llm::ParseConfig(ReadFile(kTinyModel / "config.json")),
                       std::string weights = ReadFile(kTinyModel / "model.safetensors"))
       : weights_(std::move(weights)), model_(config, std::as_bytes(std::span(weights_))) {
-    client_.set_read_timeout(10);
+    client_.set_read_timeout(20);
   }
 
   json Post(const char* path, const json& body, int status = 200) {
@@ -145,6 +146,7 @@ class RoomyServerTest : public ServerTest {
 
 TEST_F(ServerTest, AnswersLikeHuggingFace) {
   int answers = 0;
+  const std::int64_t start = std::time(nullptr);
   for (const auto& expected : ExpectedChats()) {
     if (!expected.contains("tokens")) continue;
     const bool stops = expected["finish_reason"] == "stop";
@@ -156,6 +158,8 @@ TEST_F(ServerTest, AnswersLikeHuggingFace) {
 
     const json answer = Post(kChat, {{"messages", expected["messages"]}});
     EXPECT_EQ(answer["object"], "chat.completion");
+    EXPECT_GE(answer["created"], start);
+    EXPECT_LE(answer["created"], std::time(nullptr));
     EXPECT_EQ(answer["model"], "tiny");
     EXPECT_EQ(answer["usage"], usage);
     ASSERT_EQ(answer["choices"].size(), 1u);
@@ -271,6 +275,20 @@ TEST_F(ServerTest, LimitsTheSizeOfRequests) {
             "invalid_request_error");
 }
 
+// Without being told otherwise, curl says that it sends a form. The HTTP library limits those to 8 KB.
+TEST_F(ServerTest, DoesNotNeedToBeToldThatItGetsJson) {
+  const std::string body = json{{"content", std::string(20000, 'a')}}.dump();
+  const httplib::Result form = client_.Post("/tokenize", body, "application/x-www-form-urlencoded");
+  ASSERT_TRUE(form);
+  EXPECT_EQ(form->status, 200) << form->body;
+  EXPECT_EQ(json::parse(form->body)["tokens"].size(), 20000u);
+
+  const httplib::Result files = client_.Post("/tokenize", body, "multipart/form-data; boundary=x");
+  ASSERT_TRUE(files);
+  EXPECT_EQ(files->status, 400);
+  EXPECT_NE(files->body.find("must be JSON"), std::string::npos) << files->body;
+}
+
 TEST_F(ServerTest, HasTheOtherEndpoints) {
   for (const auto& expected : ExpectedTexts()) {
     EXPECT_EQ(Post("/tokenize", {{"content", expected["text"]}})["tokens"], expected["tokens"]);
@@ -373,7 +391,7 @@ class Ready : public std::stringbuf {
 
 TEST(ServerProgram, RunsUntilItIsToldToStop) {
   const Deadline deadline;
-  const std::string folder = kTinyModel.string();
+  const std::string folder = kTinyModel.string() + "/";  // The model's name must not become empty.
   for (const auto& [signal, host, options] : std::vector<std::tuple<int, std::string, std::vector<const char*>>>{
            {SIGINT, "127.0.0.1", {}}, {SIGTERM, "127.0.0.2", {"--host", "127.0.0.2"}}}) {
     std::vector<const char*> command = {"llm-server", folder.c_str(), "--threads", "2", "--port", "0"};

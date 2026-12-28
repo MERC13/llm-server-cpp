@@ -159,6 +159,24 @@ TEST(Model, StopsGeneratingWhenToldTo) {
   EXPECT_EQ(calls, 4);
 }
 
+TEST(Model, CanBeBrokenOffBetweenBlocks) {
+  const llm::Model model = llm::Model::Load(kTinyModel);
+  llm::Workers workers(1);
+  int blocks = 0, tokens = 0;
+  const auto count = [&](int, std::span<const float>) { return ++tokens < 100; };
+  const auto run = [&](int last) {
+    blocks = tokens = 0;
+    const auto stop = [&] {
+      if (++blocks == last) throw std::length_error("enough");
+    };
+    llm::Generate(model, std::vector<int>(50, 1), 10, {.workers = workers, .block = 10, .before_block = stop}, count);
+  };
+  EXPECT_THROW(run(5), std::length_error);
+  EXPECT_EQ(tokens, 0) << "the prompt has 5 blocks";
+  EXPECT_THROW(run(7), std::length_error);
+  EXPECT_EQ(tokens, 2);
+}
+
 // One token at a time on one thread is the reference. Every other split must match it bit for bit.
 TEST(Model, BlocksAndThreadsDoNotChangeTheAnswer) {
   const llm::Model model = llm::Model::Load(kTinyModel);

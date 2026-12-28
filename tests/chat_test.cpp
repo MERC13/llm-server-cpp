@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <ctime>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -82,7 +83,12 @@ TEST(ChatRequest, AcceptsOptionsThatChangeNothing) {
            {{"stop", nullptr}}, {{"stop", json::array()}}, {{"tools", json::array()}}, {{"max_tokens", nullptr}},
            {{"stream", nullptr}}, {{"stream_options", nullptr}}, {{"logprobs", false}}, {{"model", "any"}},
            {{"response_format", {{"type", "text"}}}}, {{"presence_penalty", 0}}, {{"frequency_penalty", 0}},
-           {{"logit_bias", json::object()}}, {{"functions", json::array()}}, {{"seed", 5}}}) {
+           {{"logit_bias", json::object()}}, {{"functions", json::array()}}, {{"seed", 5}}, {{"min_p", 0.1}},
+           {{"top_k", 5}}, {{"user", "x"}}, {{"metadata", {{"a", "b"}}}}, {{"store", true}}, {{"service_tier", "auto"}},
+           {{"parallel_tool_calls", true}}, {{"safety_identifier", "x"}}, {{"prompt_cache_key", "x"}},
+           {{"tool_choice", "none"}}, {{"tool_choice", "auto"}}, {{"top_logprobs", 0}}, {{"min_tokens", 0}},
+           {{"modalities", json::array({"text"})}}, {{"repetition_penalty", 1}}, {{"ignore_eos", false}},
+           {{"something_new", nullptr}}}) {
     EXPECT_NO_THROW(Parse(changes)) << changes;
   }
 }
@@ -96,7 +102,9 @@ TEST(ChatRequest, RejectsWhatItCannotDo) {
            {{"functions", json::array({tool})}}, {{"logprobs", true}}, {{"response_format", {{"type", "json_object"}}}},
            {{"presence_penalty", 1}}, {{"frequency_penalty", 0.1}}, {{"logit_bias", {{"5", 1}}}}, {{"max_tokens", 0}},
            {{"max_tokens", -1}}, {{"max_tokens", 1.5}}, {{"max_tokens", "5"}}, {{"max_completion_tokens", 0}},
-           {{"stream", 1}}, {{"stream", "true"}}, {{"stream_options", true}},
+           {{"tool_choice", "required"}}, {{"top_logprobs", 2}}, {{"min_tokens", 5}}, {{"ignore_eos", true}},
+           {{"modalities", json::array({"audio"})}}, {{"repetition_penalty", 1.1}}, {{"something_new", 1}},
+           {{"stream", 1}}, {{"stream", "true"}}, {{"stream_options", true}}, {{"stream_options", {{"other", 1}}}},
            {{"stream_options", {{"include_usage", 1}}}}, {{"messages", nullptr}}, {{"messages", "hi"}},
            {{"messages", json::array()}}, {{"messages", {{"role", "user"}, {"content", "x"}}}}}) {
     try {
@@ -116,10 +124,72 @@ TEST(ChatRequest, RejectsUnusableMessages) {
         R"({"role": "User", "content": "x"})", R"({"role": "user", "content": ["x"]})",
         R"({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]})",
         R"({"role": "user", "content": [{"type": "text"}]})",
+        R"({"role": "user", "content": [{"type": "text", "text": "x", "other": 1}]})",
+        R"({"role": "assistant", "content": "x", "tool_calls": [{"id": "1"}]})",
         R"({"role": "user", "content": [{"type": "text", "text": 5}]})"}) {
     EXPECT_THROW(Parse({{"messages", json::array({kHello[0], json::parse(message)})}}), std::invalid_argument)
         << message;
   }
+}
+
+// Clients send a whole answer back as the next request's history, with its empty parts.
+TEST(ChatRequest, AcceptsMessagesWithEmptyPartsAndNames) {
+  const json message = {{"role", "assistant"}, {"content", "x"},   {"refusal", nullptr},
+                        {"audio", nullptr},    {"name", "helper"}, {"tool_calls", json::array()}};
+  EXPECT_EQ(Parse({{"messages", json::array({message})}}).messages[0].content, "x");
+}
+
+// Copying a value that is nested this deeply would overflow the stack.
+TEST(ChatRequest, LimitsNesting) {
+  const auto nested = [](std::size_t levels) { return std::string(levels, '[') + std::string(levels, ']'); };
+  const std::string hello = R"({"messages": [{"role": "user", "content": "hello"}], )";
+  EXPECT_NO_THROW(llm::ParseChatRequest(hello + "\"metadata\": " + nested(99) + "}"));  // 100 with the request itself.
+  EXPECT_THROW(llm::ParseChatRequest(hello + "\"metadata\": " + nested(100) + "}"), std::invalid_argument);
+  for (const char* name : {"tools", "stream", "messages", "other"}) {
+    EXPECT_THROW(llm::ParseChatRequest(hello + "\"" + name + "\": " + nested(400000) + "}"), std::invalid_argument);
+  }
+  EXPECT_THROW(llm::ParseTokenizeRequest("{\"content\": " + nested(400000) + "}"), std::invalid_argument);
+}
+
+// Brackets in text aren't levels.
+TEST(ChatRequest, TellsNestingFromText) {
+  const std::string text = std::string(200, '[') + "\"" + std::string(200, '{') + "\\";
+  EXPECT_EQ(Parse({{"messages", {{{"role", "user"}, {"content", text}}}}}).messages[0].content, text);
+  std::string wide = "[[]";
+  for (int n = 0; n < 200; ++n) wide += ",[],{}";
+  EXPECT_NO_THROW(llm::ParseChatRequest(R"({"messages": [{"role": "user", "content": "x"}], "metadata": )" + wide + "]}"));
+}
+
+// A second look at the whole list for each message would take minutes.
+TEST(ChatRequest, ReadsManyMessagesQuickly) {
+  std::string body = R"({"messages": [{"role": "user", "content": ""})";
+  constexpr std::size_t kMany = 30000;
+  for (std::size_t n = 1; n < kMany; ++n) body += R"(,{"role":"user","content":""})";
+  const std::clock_t start = std::clock();  // Processor time, so a busy computer makes no difference.
+  EXPECT_EQ(llm::ParseChatRequest(body + "]}").messages.size(), kMany);
+  EXPECT_LT(static_cast<double>(std::clock() - start) / CLOCKS_PER_SEC, 5.0);
+}
+
+TEST(TokenizeRequest, NeedsText) {
+  EXPECT_EQ(llm::ParseTokenizeRequest(R"({"content": "a b"})"), "a b");
+  for (const char* body : {"", "[]", "{}", R"({"content": 5})", R"({"content": "a", "parse_special": true})"}) {
+    EXPECT_THROW(llm::ParseTokenizeRequest(body), std::invalid_argument) << body;
+  }
+}
+
+TEST(ChatRequest, SaysWhatShouldBeAnObject) {
+  const auto problem = [](const std::string& body) -> std::string {
+    try {
+      llm::ParseChatRequest(body);
+    } catch (const std::invalid_argument& error) {
+      return error.what();
+    }
+    return "";
+  };
+  EXPECT_EQ(problem("{\"messages\": "), "the request must be a JSON object");
+  EXPECT_EQ(problem(R"({"messages": ["hi"]})"), "messages must be objects with a role and content");
+  EXPECT_EQ(problem(R"({"messages": [{"role": "user", "content": "x"}], "stream_options": true})"),
+            "stream_options must be an object");
 }
 
 TEST(ChatRequest, RejectsWhatIsNotAnObject) {
