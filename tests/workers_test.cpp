@@ -1,9 +1,12 @@
 #include "kernels/workers.h"
 
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <ctime>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -53,6 +56,49 @@ TEST(Workers, FinishBeforeForEachReturns) {
     });
     ASSERT_EQ(std::ranges::count(values, round), 64);
   }
+}
+
+double ProcessorMilliseconds() {
+  timespec used{};
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
+  return static_cast<double>(used.tv_sec) * 1e3 + static_cast<double>(used.tv_nsec) / 1e6;
+}
+
+long TimesAsleep() {
+  rusage usage{};
+  getrusage(RUSAGE_SELF, &usage);
+  return usage.ru_nvcsw;
+}
+
+// Falling asleep and waking up takes longer than many steps of the model.
+TEST(Workers, StayAwakeBetweenStepsThatFollowClosely) {
+  constexpr int kSteps = 400;
+  llm::Workers workers(2);
+  const std::thread::id caller = std::this_thread::get_id();
+  // Whichever thread is done first has to wait for the other one.
+  for (const bool caller_is_busy : {true, false}) {
+    const long before = TimesAsleep();
+    for (int step = 0; step < kSteps; ++step) {
+      workers.ForEach(2, [&](std::size_t, std::size_t) {
+        if ((std::this_thread::get_id() == caller) != caller_is_busy) return;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+        while (std::chrono::steady_clock::now() < end) {
+        }
+      });
+    }
+    EXPECT_LT(TimesAsleep() - before, kSteps / 4) << (caller_is_busy ? "the worker" : "the caller") << " sleeps";
+  }
+}
+
+TEST(Workers, StopUsingTheProcessorAfterAMillisecond) {
+  constexpr int kPauses = 20;
+  llm::Workers workers(2);
+  const double before = ProcessorMilliseconds();
+  for (int pause = 0; pause < kPauses; ++pause) {
+    workers.ForEach(2, [](std::size_t, std::size_t) {});
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_LT(ProcessorMilliseconds() - before, 1.5 * kPauses);
 }
 
 TEST(Workers, NeedAtLeastOneThread) { EXPECT_THROW(llm::Workers(0), std::invalid_argument); }

@@ -17,8 +17,8 @@ struct Message {
 struct ChatRequest {
   std::vector<Message> messages;
   std::optional<std::size_t> max_tokens;
-  bool stream = false;
-  bool include_usage = false;  // Whether a stream ends with the token counts.
+  bool stream{};
+  bool include_usage{};  // Whether a stream ends with the token counts.
 };
 
 // Reads the body of a request in OpenAI's format. Throws std::invalid_argument, with a message for the

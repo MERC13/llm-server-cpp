@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PROGRAM, MODEL = "build/release/llm", "models/qwen2.5-0.5b-instruct"
 RUNS, MORE = 5, 16  # Measured runs of each version, after one warm-up, and tokens after the first.
 SHORT, LONG = 129, 1030
-MAX_FIRST_TOKEN = 5.0  # Seconds on the long prompt with everything switched on.
+MAX_FIRST_TOKEN, MIN_SPEED = 5.0, 16  # Seconds, then tokens/s, on the long prompt with everything switched on.
 # "plain" is ordinary C++. The compiler still turns parts of it into vector instructions.
 VERSIONS = {
     "plain, token by token": (SHORT, ["--threads", "1", "--kernel", "scalar", "--block", "1"]),
@@ -46,6 +46,15 @@ def run(prompt_tokens, options):
     return {"command": " ".join(command), **values}
 
 
+def first_token(run):
+    return run["first_token_seconds"]
+
+
+def later_speed(run):
+    """Tokens/s after the first."""
+    return (run["tokens"] - 1) / (run["last_token_seconds"] - first_token(run))
+
+
 def main():
     trial = "--trial" in sys.argv
     power = output("powershell.exe", "-NoProfile", "-Command",
@@ -68,14 +77,17 @@ def main():
     print(f"{'median (lowest to highest)':28} {'prompt tokens/s':>24} {'then tokens/s':>22} {'first token, s':>22}")
     for name, runs in results.items():
         columns = []
-        for values in ([r["prompt_tokens"] / r["first_token_seconds"] for r in runs],
-                       [(r["tokens"] - 1) / (r["last_token_seconds"] - r["first_token_seconds"]) for r in runs],
-                       [r["first_token_seconds"] for r in runs]):  # fmt: skip
+        for measure in (lambda r: r["prompt_tokens"] / first_token(r), later_speed, first_token):
+            values = [measure(r) for r in runs]
             columns.append(f"{statistics.median(values):.4g} ({min(values):.4g} to {max(values):.4g})")
         print(f"{name:28} {columns[0]:>24} {columns[1]:>22} {columns[2]:>22}")
-    first = statistics.median(r["first_token_seconds"] for r in results["all of it, long prompt"])
-    met = first < MAX_FIRST_TOKEN
-    print(f"\n{'pass' if met else 'FAIL'}  first token on {LONG:,} tokens in {first:.2f} s, target {MAX_FIRST_TOKEN} s")
+    everything = results["all of it, long prompt"]
+    first, speed = statistics.median(map(first_token, everything)), statistics.median(map(later_speed, everything))
+    met = {f"first token on {LONG:,} tokens in {first:.2f} s, target {MAX_FIRST_TOKEN} s": first < MAX_FIRST_TOKEN,
+           f"then {speed:.1f} tokens/s, target {MIN_SPEED}": speed >= MIN_SPEED}  # fmt: skip
+    print()
+    for text, good in met.items():
+        print(f"{'pass' if good else 'FAIL'}  {text}")
     print(f"power: {' '.join(power)}  ({time.time() - start:.0f}s)")
     if not trial:
         commit = output("git", "rev-parse", "HEAD")
@@ -84,7 +96,7 @@ def main():
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps({"commit": commit, "cpu": cpu, "power": power, "runs": results}, indent=1) + "\n")
         print(f"saved {path.relative_to(ROOT)}")
-    sys.exit(not met)
+    sys.exit(not all(met.values()))
 
 
 if __name__ == "__main__":

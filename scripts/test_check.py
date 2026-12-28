@@ -130,7 +130,7 @@ GROUPS = [
          | test("twice", "F(1, 2);") | {"tests/accepted_gaps.toml": GAP}, False, "1 accepted"),
         ("loader trusts a damaged file", [DAMAGED],
          [("src/model/safetensors.cpp", "if (entry.end > data.size()) Fail(", "if (false) Fail(")], {}, False,
-         "a damaged file crashed the loader"),
+         "one of the damaged files caused a crash"),
     ],
     [
         ("mapping leaks", [MEMORY], [(FILE, "if (!bytes_.empty()) ::munmap", "if (false) ::munmap")], {}, False,
@@ -151,6 +151,10 @@ GROUPS = [
          "changed since main: .clang-tidy"),
         ("new analysis settings", [MEMORY], [], {"src/.clang-tidy": "Checks: '-*,bugprone-assert*'\n"}, None,
          "changed since main: src/.clang-tidy"),
+        # The Rust part has no broken versions of its own, so this also checks that a change to it counts.
+        ("message pretends to be another", [DAMAGED],
+         [("src/server/tokenizer/src/lib.rs", "encode_special_tokens(true)", "encode_special_tokens(false)")], {},
+         False, "one of the damaged requests caused a crash"),
         ("sanitizers off", [MEMORY], [("CMakeLists.txt", "if(LLM_SANITIZE)", "if(FALSE)")], {}, False,
          "built without the sanitizers"),
     ],
@@ -181,8 +185,8 @@ def make_copy(folder):
         if (ROOT / name).exists():
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, folder / name)
-    for preset in ("debug", "tsan", "fuzz", "release"):
-        shutil.copytree(ROOT / "build" / preset, folder / "build" / preset, symlinks=True)
+    for build in ("debug", "tsan", "fuzz", "release", "cargo"):
+        shutil.copytree(ROOT / "build" / build, folder / "build" / build, symlinks=True)
     (folder / "build/this-is-a-copy").touch()
     result = sh("git init -qb main && git add -A && git -c user.name=t -c user.email=t@t commit -qm base", folder)
     if result.returncode:
