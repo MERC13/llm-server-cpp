@@ -9,6 +9,7 @@ import concurrent.futures as futures
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMEOUT = 300  # Seconds for one case. None should need half of this.
+TIMEOUT = 450  # Seconds for one case. None should need half of this.
 
 FILE, TEST = "src/model/mapped_file.cpp", "tests/mapped_file_test.cpp"
 PIPE_TEST = "TEST(MappedFile, PipeThrows) {"
@@ -168,7 +169,7 @@ REAL_CASE = ("server slow, leaking and blocking", [REAL],
              [("src/server/program.cpp", ".kernel = options.kernel", ".kernel = Kernel::kScalar"),
               ("src/server/server.cpp", "tokens = reader_.Run([&] {", "tokens = std::invoke([&] {"),
               ("src/server/server.cpp", "http_.set_keep_alive_parking(true);", ""),
-              ("src/server/server.cpp", "http_.new_task_queue = [", "std::ignore = ["),
+              ("src/server/server.cpp", "kMoreRequests = 128;", "kMoreRequests = 0;"),
               ("src/server/scheduler.cpp", "std::min(job->unread(), room)", "job->unread()")],
              {}, False, "FAIL  speed", "FAIL  peak memory", "FAIL  no pauses", "FAIL  health in a crowd")  # fmt: skip
 
@@ -189,9 +190,17 @@ def in_copy(command, folder, real_model):
             done
             mount --rbind "$1" "$2" && cd "$2" && test -e build/this-is-a-copy && exec setpriv \\
             --ambient-caps=-all --inh-caps=-all sh -c "$3"'''
-    return subprocess.run(["unshare", "--map-current-user", "--keep-caps", "--mount", "sh", "-c", show, "_",
-                           str(folder), str(ROOT), command, "models .venv" if real_model else ""], cwd="/", capture_output=True, text=True,
-                          timeout=TIMEOUT)  # fmt: skip
+    program = subprocess.Popen(["unshare", "--map-current-user", "--keep-caps", "--mount", "sh", "-c", show, "_",
+                                str(folder), str(ROOT), command, "models .venv" if real_model else ""], cwd="/",
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)  # fmt: skip
+    try:
+        output, errors = program.communicate(timeout=TIMEOUT)
+        return program.returncode, output, errors
+    finally:
+        # After a timeout, also everything that it started, such as a server that needs 2 GB of memory.
+        if program.returncode is None:
+            os.killpg(program.pid, signal.SIGKILL)
+            program.communicate()
 
 
 def make_copy(folder):
@@ -220,13 +229,17 @@ def try_case(folder, case):
     for path, text in files.items():
         (folder / path).write_text(text)
     only = " ".join(f"--only '{check}'" for check in checks)
-    result = in_copy(f"scripts/check.py {only}", folder, case is REAL_CASE)
-    sh("git checkout -q . && git clean -qfd", folder)
-    passed = result.returncode == 0
-    if all(text in result.stdout for text in expected) and should_pass in (None, passed):
+    try:
+        code, output, errors = in_copy(f"scripts/check.py {only}", folder, case is REAL_CASE)
+    except subprocess.TimeoutExpired:
+        return f"FAIL  {name}: check.py took longer than {TIMEOUT} s"
+    finally:
+        sh("git checkout -q . && git clean -qfd", folder)
+    passed = code == 0
+    if all(text in output for text in expected) and should_pass in (None, passed):
         return f"pass  {name}"
     return f"FAIL  {name}: check.py {'passed' if passed else 'failed'} without the expected output\n" + re.sub(
-        r"(?m)^", "      ", result.stdout + result.stderr[-1500:])  # fmt: skip
+        r"(?m)^", "      ", output + errors[-1500:])  # fmt: skip
 
 
 def timed(action, *args):
@@ -243,11 +256,13 @@ def work(n):
     os.sched_setaffinity(0, cores[n * share : (n + 1) * share])
     with tempfile.TemporaryDirectory(prefix="fool-check-") as folder:
         _, seconds = timed(make_copy, Path(folder))
-        lines = [f"      copy {n + 1} set up  [{seconds}]"]
+        print(f"      copy {n + 1} set up  [{seconds}]", flush=True)
+        lines = []
         for case in GROUPS[n]:
             line, seconds = timed(try_case, Path(folder), case)
             first, *rest = line.split("\n")
             lines.append("\n".join([f"{first}  [{seconds}]", *rest]))
+            print(lines[-1], flush=True)  # At once, so that a later problem can't lose it.
         return lines
 
 
@@ -284,9 +299,11 @@ def main():
     with futures.ProcessPoolExecutor(len(GROUPS) + 1) as pool:
         paused = pool.submit(paused_programs)
         results = [line for lines in pool.map(work, range(len(GROUPS))) for line in lines]
-        results += paused.result()
-    results.append(real_case())
-    print("\n".join(results))
+        more = paused.result()
+        print("\n".join(more), flush=True)
+    more.append(real_case())
+    print(more[-1])
+    results += more
     cases = sum(len(group) for group in GROUPS) + 3  # paused_programs has two, and real_case is one.
     good = sum(line.startswith("pass") for line in results)
     print(f"\n{good} of {cases} cases behave as expected")

@@ -4,6 +4,7 @@
   .venv/bin/python scripts/check_server.py
 """
 
+import contextlib
 import http.client
 import json
 import random
@@ -30,6 +31,7 @@ REPEATS = 3  # The fastest of these counts, because other programs can only slow
 RUNNING, WAITING = 16, 64  # How many requests the server takes.
 CLIENTS = 200  # Many more than that.
 MAX_HEALTH, MAX_REFUSAL = 0.1, 1.0  # Seconds, while all of the clients want an answer.
+PATIENCE = 15  # Seconds until a client in the crowd gives up, so that a blocked server fails instead of hanging.
 MAX_WAIT = 1.0  # Seconds until a short question gets its first token, right behind a prompt that takes over 10.
 MAX_PAUSE = 0.5  # Seconds that an answer may stop for a long new prompt. Reading that alone takes about 1.8.
 MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be about 2.
@@ -210,8 +212,8 @@ def overtake(port):
     return reading and waited < MAX_WAIT, f"waited {waited:.2f} s behind a long prompt{'' if reading else ', which was done'}"
 
 
-def start_stream(port, chat):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+def start_stream(port, chat, timeout=300):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     connection.request("POST", "/v1/chat/completions", json.dumps({"messages": messages(chat), "stream": True}).encode())
     return connection, connection.getresponse()
 
@@ -254,7 +256,10 @@ def survive_a_crowd(port):
 
     def ask(_):
         began = time.time()
-        connection, response = start_stream(port, CHATS["question"])
+        try:
+            connection, response = start_stream(port, CHATS["question"], PATIENCE)
+        except TimeoutError:
+            return  # Counts as neither accepted nor refused, which fails the check.
         connections.append(connection)
         statuses.append(response.status)
         if response.status == 503:
@@ -266,9 +271,10 @@ def survive_a_crowd(port):
         until = time.time() + 3
         while time.time() < until or not all(job.done() for job in crowd):
             began = time.time()
-            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=PATIENCE)
             connection.request("GET", "/health")
-            assert connection.getresponse().status == 200
+            with contextlib.suppress(TimeoutError):  # The time that has passed fails the check.
+                assert connection.getresponse().status == 200
             connection.close()
             slowest, looks = max(slowest, time.time() - began), looks + 1
             time.sleep(0.01)

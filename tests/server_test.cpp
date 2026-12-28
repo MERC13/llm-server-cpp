@@ -576,8 +576,11 @@ TEST_F(ServerTest, SaysWhenThePortIsTaken) {
   EXPECT_THROW(start("127.0.0.1", port_), std::runtime_error);
   EXPECT_THROW(start("not an address", 0), std::runtime_error);
   EXPECT_NE(start("127.0.0.1", 0), port_);
+  // Ready beforehand, so that it's there at the moment the port has to be free.
+  llm::Server next("next", model_, tokenizer_, {.workers = workers}, {});
+  EXPECT_TRUE(client_.Get("/health"));  // It closes the port differently if it hasn't accepted anyone yet.
   server_.Stop();
-  EXPECT_EQ(start("127.0.0.1", port_), port_);  // Free again.
+  EXPECT_EQ(next.Start("127.0.0.1", port_), port_);
 }
 
 // Hands over the text once it's flushed.
@@ -717,6 +720,16 @@ extern "C" ssize_t send(int socket, const void* data, size_t size, int flags) {
   // thread did before sending happened before what another does after receiving.
   static const auto next = reinterpret_cast<ssize_t (*)(int, const void*, size_t, int)>(dlsym(RTLD_NEXT, "send"));
   return next(socket, data, size, flags);
+}
+
+// Closing a port takes longer on a busy computer. Here it always does.
+extern "C" int shutdown(int socket, int how) noexcept {
+  int listening = 0;
+  socklen_t size = sizeof(listening);
+  getsockopt(socket, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size);
+  if (listening != 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  static const auto next = reinterpret_cast<int (*)(int, int)>(dlsym(RTLD_NEXT, "shutdown"));
+  return next(socket, how);
 }
 
 extern "C" int mallopt(int name, int value) noexcept {

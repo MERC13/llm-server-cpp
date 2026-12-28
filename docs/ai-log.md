@@ -50,6 +50,12 @@ It could not get a wrong answer, a race or a lost place in about 75,000 answers 
 
 **A false alarm from the race detector:** the test that steps in when the server sends the end of an answer replaced a system function, and with it the detector's own version. The detector then no longer knew that sending comes before receiving. The replacement now passes the call on, because it would have weakened the detector for every other test too.
 
+**Found by testing the checker:**
+
+1. A test of an older feature failed in some of the runs: opening a port again right after the server stopped. Claude first guessed that another program had taken the port and could not reproduce it in 1,168 runs. It failed in 16 of 46 when complete test runs went side by side. The cause was real and new: since idle connections no longer take a thread, the HTTP library closes the port on another thread, so stopping could return a moment too early. It now waits. Trying again in the test would have hidden this. The first two versions of the new test also passed without the fix and proved nothing.
+2. A planted problem, too few threads, did no harm any more, because refusals no longer hold up threads. A stronger one replaced it, and it made the check hang for minutes. A client in the crowd now gives up after 15 s, which counts as a failure.
+3. When a case took too long, all other results were lost and a server with 2.4 GB of memory kept running. Both are fixed.
+
 ## 5. Milestone 1 finished, and chats over HTTP (2026-12-27)
 
 **Goal:** send a chat over HTTP and watch the answer stream back. Also finish milestone 1 and speed up the tokens after the first.

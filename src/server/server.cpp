@@ -119,6 +119,7 @@ class Server::Implementation {
     stopping_ = true;
     scheduler_.Stop();
     http_.stop();
+    if (listener_.joinable()) listener_.join();  // Until then, the port may still be open.
   }
 
  private:
