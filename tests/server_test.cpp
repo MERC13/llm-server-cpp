@@ -1,7 +1,9 @@
 #include "server/server.h"
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 #include <httplib.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -18,17 +20,20 @@
 #include <ctime>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "deadline.h"
 #include "server/program.h"
 #include "tiny_model.h"
 
@@ -46,24 +51,54 @@ llm::ModelConfig Roomy() {
   return config;
 }
 
-// Ends the program if the server hangs, because the HTTP library would wait forever.
-struct Deadline {
-  Deadline() { alarm(60); }
-  ~Deadline() { alarm(0); }
-  Deadline(const Deadline&) = delete;
-  Deadline& operator=(const Deadline&) = delete;
-};
-
 // The options that were set on any connection, noted by standing in for the system's function below.
 std::mutex options_mutex;
 std::set<std::tuple<int, int, int>> socket_options;
+std::set<std::pair<int, int>> memory_options;  // The same for the C library's.
+// What to do once, on the server's thread, when it is about to send the end of an answer.
+std::function<void()> before_the_end;
+
+// A connection to the server that never reads.
+class Connection {
+ public:
+  Connection(int port, const std::string& text) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<std::uint16_t>(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(socket_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 || !Send(text)) {
+      throw std::runtime_error("cannot connect");
+    }
+  }
+  ~Connection() { close(socket_); }
+  Connection(const Connection&) = delete;
+  Connection& operator=(const Connection&) = delete;
+
+  // Returns false if the server has closed the connection.
+  bool Send(const std::string& text) const {
+    return send(socket_, text.data(), text.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(text.size());
+  }
+
+  // Waits for the start of the response, such as "HTTP/1.1 200".
+  std::string ReceiveStatus() const {
+    std::string status(12, ' ');
+    const ssize_t size = recv(socket_, status.data(), status.size(), MSG_WAITALL);
+    return status.substr(0, static_cast<std::size_t>(std::max<ssize_t>(size, 0)));
+  }
+
+ private:
+  int socket_ = socket(AF_INET, SOCK_STREAM, 0);
+};
 
 // A server for the tiny model and a client that is connected to it.
 class ServerTest : public testing::Test {
  protected:
   explicit ServerTest(const llm::ModelConfig& config = llm::ParseConfig(ReadFile(kTinyModel / "config.json")),
-                      std::string weights = ReadFile(kTinyModel / "model.safetensors"))
-      : weights_(std::move(weights)), model_(config, std::as_bytes(std::span(weights_))) {
+                      std::string weights = ReadFile(kTinyModel / "model.safetensors"),
+                      const llm::Server::Limits& limits = {})
+      : weights_(std::move(weights)),
+        model_(config, std::as_bytes(std::span(weights_))),
+        server_("tiny", model_, tokenizer_, {.workers = workers_}, limits) {
     client_.set_read_timeout(20);
   }
 
@@ -119,14 +154,15 @@ class ServerTest : public testing::Test {
   llm::Model model_;
   llm::Tokenizer tokenizer_{ReadFile(kTinyModel / "tokenizer.json")};
   llm::Workers workers_{2};
-  llm::Server server_{"tiny", model_, tokenizer_, {.workers = workers_}};
+  llm::Server server_;
   int port_ = server_.Start("127.0.0.1", 0);
   httplib::Client client_{"127.0.0.1", port_};
 };
 
 class RoomyServerTest : public ServerTest {
  protected:
-  RoomyServerTest() : ServerTest(Roomy()) {}
+  explicit RoomyServerTest(const llm::Server::Limits& limits = {})
+      : ServerTest(Roomy(), ReadFile(kTinyModel / "model.safetensors"), limits) {}
 
   // Asks for an answer that would take minutes and leaves after a few pieces of it.
   void StartAndLeave() {
@@ -142,6 +178,19 @@ class RoomyServerTest : public ServerTest {
   }
 
   json long_chat_ = ExpectedChats().back()["messages"];
+
+  // Connects clients that ask for a long answer, and returns once all of them have their place. A streamed
+  // response starts at that moment. Asking the server whether it's full instead would take a place for a
+  // moment, and one of these clients could be refused because of that.
+  std::vector<std::unique_ptr<Connection>> TakePlaces(std::size_t count) {
+    const std::string body = json{{"messages", long_chat_}, {"max_tokens", 9000}, {"stream", true}}.dump();
+    const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Length: " +
+                                std::to_string(body.size()) + "\r\n\r\n" + body;
+    std::vector<std::unique_ptr<Connection>> clients(count);
+    for (auto& client : clients) client = std::make_unique<Connection>(port_, request);
+    for (const auto& client : clients) EXPECT_EQ(client->ReceiveStatus(), "HTTP/1.1 200");
+    return clients;
+  }
 };
 
 TEST_F(ServerTest, AnswersLikeHuggingFace) {
@@ -216,6 +265,16 @@ TEST_F(ServerTest, StopsAtTheRequestedLength) {
             chat["text"]);
   const json error = Post(kChat, {{"messages", chat["messages"]}, {"max_tokens", tokens.size() + 1}}, 400);
   EXPECT_NE(error["error"]["message"].get<std::string>().find("64"), std::string::npos) << error;
+}
+
+TEST_F(ServerTest, UsesTheLastTokenThereIsRoomFor) {
+  const auto chat = [](std::size_t letters) {
+    return json{{"messages", {{{"role", "system"}, {"content", ""}}, {{"role", "user"}, {"content", std::string(letters, 'a')}}}}};
+  };
+  const std::size_t others = Post(kChat, chat(1))["usage"]["prompt_tokens"].get<std::size_t>() - 1;
+  EXPECT_EQ(Post(kChat, chat(63 - others))["usage"], (json{{"prompt_tokens", 63}, {"completion_tokens", 1}, {"total_tokens", 64}}));
+  const json error = Post(kChat, chat(64 - others), 400)["error"];
+  EXPECT_EQ(error["message"], "the model can handle 64 tokens, but the prompt has 64 and the answer may have 1");
 }
 
 TEST_F(ServerTest, ExplainsWhatIsWrong) {
@@ -325,16 +384,147 @@ TEST_F(RoomyServerTest, LimitsAnswersWhenTheClientDoesNot) {
 
 TEST_F(RoomyServerTest, SendsTextAsSoonAsItIsKnown) { StartAndLeave(); }
 
-TEST_F(RoomyServerTest, StopsWorkingWhenTheClientLeaves) {
-  StartAndLeave();
-  // Only one answer is made at a time, so this one has to wait for the abandoned one to end.
-  EXPECT_EQ(Post(kChat, {{"messages", long_chat_}, {"max_tokens", 1}})["usage"]["completion_tokens"], 1);
+// Has one place to run and one to wait, so an answer that nobody wants any more would soon be in the way.
+class SmallServerTest : public RoomyServerTest {
+ protected:
+  SmallServerTest() : RoomyServerTest({.scheduler = {.running = 1}, .waiting = 1}) {}
+};
 
-  httplib::Client impatient("127.0.0.1", port_);
-  impatient.set_read_timeout(std::chrono::milliseconds(200));
-  EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump(), kJson));
-  impatient.stop();
-  EXPECT_EQ(Post(kChat, {{"messages", long_chat_}, {"max_tokens", 1}})["usage"]["completion_tokens"], 1);
+TEST_F(SmallServerTest, StopsWorkingWhenTheClientLeaves) {
+  const json request = {{"messages", long_chat_}, {"max_tokens", 1}};
+  for (int n = 0; n < 3; ++n) {
+    StartAndLeave();
+    EXPECT_EQ(Post(kChat, request)["usage"]["completion_tokens"], 1);
+  }
+  for (int n = 0; n < 3; ++n) {
+    httplib::Client impatient("127.0.0.1", port_);
+    impatient.set_read_timeout(std::chrono::milliseconds(200));
+    EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump(), kJson));
+    impatient.stop();
+    EXPECT_EQ(Post(kChat, request)["usage"]["completion_tokens"], 1);
+  }
+}
+
+TEST_F(SmallServerTest, SaysRightAwayThatItIsBusy) {
+  std::vector<std::jthread> clients;
+  std::vector<std::promise<void>> accepted(2);
+  for (auto& promise : accepted) {
+    clients.emplace_back([this, &promise, first = true]() mutable {
+      RawStream({{"messages", long_chat_}, {"max_tokens", 9000}}, [&] {
+        if (std::exchange(first, false)) promise.set_value();
+      });
+    });
+    promise.get_future().wait();
+  }
+  for (const bool stream : {false, true}) {
+    const json request = {{"messages", long_chat_}, {"stream", stream}};
+    const httplib::Result result = client_.Post(kChat, request.dump(), kJson);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->status, 503);
+    EXPECT_EQ(result->get_header_value("Retry-After"), "1");
+    const json error = json::parse(result->body)["error"];
+    EXPECT_EQ(error["type"], "server_error");
+    EXPECT_NE(error["message"].get<std::string>().find("busy"), std::string::npos) << error;
+  }
+  Post(kChat, 5, 503);  // It doesn't even look at the request.
+  server_.Stop();
+}
+
+TEST_F(SmallServerTest, FreesPlacesOfRequestsThatAreWrong) {
+  for (int n = 0; n < 5; ++n) {
+    Post(kChat, 5, 400);
+    Post(kChat, {{"messages", long_chat_}, {"max_tokens", 99999}}, 400);
+  }
+}
+
+// Has a single place, so a client that comes back at once finds out whether it was already free.
+class SingleServerTest : public ServerTest {
+ protected:
+  SingleServerTest()
+      : ServerTest(llm::ParseConfig(ReadFile(kTinyModel / "config.json")), ReadFile(kTinyModel / "model.safetensors"),
+                   {.scheduler = {.running = 1}, .waiting = 0}) {}
+};
+
+TEST_F(SingleServerTest, FreesThePlaceBeforeTheAnswerIsComplete) {
+  json chat = {{"messages", ExpectedChats().back()["messages"]}, {"max_tokens", 2}};
+  for (const bool stream : {false, true}) {
+    bool came_back = false;
+    {
+      const std::lock_guard lock(options_mutex);
+      before_the_end = [&, again = chat] {
+        httplib::Client client("127.0.0.1", port_);
+        const httplib::Result result = client.Post(kChat, again.dump(), kJson);
+        came_back = result && result->status == 200;
+      };
+    }
+    chat["stream"] = stream;
+    EXPECT_TRUE(client_.Post(kChat, chat.dump(), kJson));
+    EXPECT_TRUE(came_back) << (stream ? "streamed" : "whole");
+  }
+}
+
+TEST(ServerLimits, AreTheOnesWeChose) { EXPECT_EQ(llm::Server::Limits{}.waiting, 64u); }
+
+// Has places for one that runs and two that wait. The last one leaves while the one before it still waits.
+class QueueServerTest : public RoomyServerTest {
+ protected:
+  QueueServerTest() : RoomyServerTest({.scheduler = {.running = 1}, .waiting = 2}) {}
+};
+
+TEST_F(QueueServerTest, FreesThePlaceOfAnyClientThatLeaves) {
+  std::vector<std::unique_ptr<Connection>> clients = TakePlaces(3);
+  Post(kChat, 5, 503);
+  clients.pop_back();
+  int status = 503;
+  while (status == 503) {
+    const httplib::Result result = client_.Post(kChat, "5", kJson);
+    ASSERT_TRUE(result);
+    status = result->status;
+  }
+  EXPECT_EQ(status, 400);  // For what is wrong with the request.
+}
+
+// A client that sends its request slowly takes a thread, and there are 128 more than requests that can be
+// accepted. That's a limit, so that clients can't make the server start any number of threads.
+TEST_F(SmallServerTest, HasThreadsForMoreThanTheAcceptedRequests) {
+  const std::string half = "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n";
+  std::vector<std::unique_ptr<Connection>> clients(129);
+  for (auto& client : clients) client = std::make_unique<Connection>(port_, half);
+  const auto healthy = [&](std::chrono::milliseconds patience) {
+    httplib::Client client("127.0.0.1", port_);
+    client.set_read_timeout(patience);
+    return static_cast<bool>(client.Get("/health"));
+  };
+  EXPECT_TRUE(healthy(std::chrono::seconds(4)));
+  clients.push_back(std::make_unique<Connection>(port_, half));
+  int answers = 0;  // The last connection may not have its thread yet.
+  while (answers < 20 && healthy(std::chrono::milliseconds(300))) ++answers;
+  EXPECT_LT(answers, 20);
+}
+
+// Would have room for all of these to wait, which is more than the HTTP library has threads for.
+class CrowdedServerTest : public RoomyServerTest {
+ protected:
+  CrowdedServerTest() : RoomyServerTest({.scheduler = {.running = 1}, .waiting = 199}) {}
+
+  // Fails if the server doesn't answer within 2 seconds. It lets connections stay idle for 5.
+  void ExpectHealthy() {
+    httplib::Client client("127.0.0.1", port_);
+    client.set_read_timeout(2);
+    EXPECT_TRUE(client.Get("/health"));
+  }
+};
+
+TEST_F(CrowdedServerTest, StaysReachableWhileManyClientsWait) {
+  const auto clients = TakePlaces(200);
+  Post(kChat, 5, 503);
+  ExpectHealthy();
+}
+
+TEST_F(CrowdedServerTest, StaysReachableWithManyIdleConnections) {
+  std::vector<std::unique_ptr<Connection>> clients(400);
+  for (auto& client : clients) client = std::make_unique<Connection>(port_, "GET /health HTTP/1.1\r\nHost: a\r\n\r\n");
+  ExpectHealthy();
 }
 
 TEST_F(RoomyServerTest, CanStopInTheMiddleOfAnAnswer) {
@@ -353,6 +543,20 @@ TEST_F(RoomyServerTest, CanStopInTheMiddleOfAnAnswer) {
   EXPECT_FALSE(client_.Get("/health"));
 }
 
+TEST_F(ServerTest, StopsAlthoughAClientIsStillSending) {
+  llm::Workers workers(1);
+  std::jthread client;
+  {
+    llm::Server server("second", model_, tokenizer_, {.workers = workers}, {});
+    const auto connection = std::make_shared<Connection>(
+        server.Start("127.0.0.1", 0), "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n{");
+    client = std::jthread([connection] {
+      while (connection->Send("x")) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }  // Waits until the server has stopped. If it doesn't, the deadline ends the test.
+}
+
 TEST_F(ServerTest, RefusesATokenizerWithMoreTokensThanTheModel) {
   json larger = json::parse(ReadFile(kTinyModel / "tokenizer.json"));
   json extra = larger["added_tokens"].back();
@@ -361,19 +565,22 @@ TEST_F(ServerTest, RefusesATokenizerWithMoreTokensThanTheModel) {
   larger["added_tokens"].push_back(extra);
   const llm::Tokenizer tokenizer(larger.dump());
   ASSERT_EQ(tokenizer.size(), 42u);
-  EXPECT_THROW(llm::Server("tiny", model_, tokenizer, {.workers = workers_}), std::runtime_error);
+  EXPECT_THROW(llm::Server("tiny", model_, tokenizer, {.workers = workers_}, {}), std::runtime_error);
 }
 
 TEST_F(ServerTest, SaysWhenThePortIsTaken) {
   llm::Workers workers(1);
   const auto start = [&](const std::string& host, int port) {
-    return llm::Server("second", model_, tokenizer_, {.workers = workers}).Start(host, port);
+    return llm::Server("second", model_, tokenizer_, {.workers = workers}, {}).Start(host, port);
   };
   EXPECT_THROW(start("127.0.0.1", port_), std::runtime_error);
   EXPECT_THROW(start("not an address", 0), std::runtime_error);
   EXPECT_NE(start("127.0.0.1", 0), port_);
+  // Ready beforehand, so that it's there at the moment the port has to be free.
+  llm::Server next("next", model_, tokenizer_, {.workers = workers}, {});
+  EXPECT_TRUE(client_.Get("/health"));  // It closes the port differently if it hasn't accepted anyone yet.
   server_.Stop();
-  EXPECT_EQ(start("127.0.0.1", port_), port_);  // Free again.
+  EXPECT_EQ(next.Start("127.0.0.1", port_), port_);
 }
 
 // Hands over the text once it's flushed.
@@ -413,6 +620,34 @@ TEST(ServerProgram, RunsUntilItIsToldToStop) {
     EXPECT_EQ(code, 0);
     EXPECT_EQ(error.str(), "");
   }
+  const std::lock_guard lock(options_mutex);
+  const std::set<std::pair<int, int>> fixed = {{M_MMAP_THRESHOLD, 262144}, {M_TRIM_THRESHOLD, 262144}};
+  EXPECT_EQ(memory_options, fixed);
+}
+
+// The request that never ends would keep the server from stopping for 5 seconds.
+TEST(ServerProgram, EndsAtOnceWhenItIsToldTwice) {
+  const auto tell_twice = [] {
+    const Deadline deadline;
+    const std::string folder = kTinyModel.string();
+    const std::vector<const char*> command = {"llm-server", folder.c_str(), "--threads", "1", "--port", "0"};
+    Ready ready;
+    std::ostream out(&ready);
+    std::ostringstream error;
+    auto text = ready.text();
+    std::thread program([&] { llm::RunServer(command, out, error); });
+    const std::string address = text.get();
+    const int port = std::stoi(address.substr(address.rfind(':') + 1));
+    const Connection unfinished(port, "POST /tokenize HTTP/1.1\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto tell = [&](int signal) { pthread_kill(program.native_handle(), signal); };
+    tell(SIGTERM);
+    while (httplib::Client("127.0.0.1", port).Get("/health")) continue;
+    tell(SIGTERM);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    _exit(0);
+  };
+  EXPECT_EXIT(tell_twice(), testing::KilledBySignal(SIGTERM), "");
 }
 
 TEST(ServerProgram, UsesPort8080UnlessToldOtherwise) {
@@ -470,4 +705,35 @@ extern "C" int setsockopt(int socket, int level, int name, const void* value, so
     socket_options.insert({level, name, *static_cast<const int*>(value)});
   }
   return static_cast<int>(syscall(SYS_setsockopt, socket, level, name, value, size));
+}
+
+extern "C" ssize_t send(int socket, const void* data, size_t size, int flags) {
+  if (std::string_view(static_cast<const char*>(data), size).find("\"finish_reason\":\"") != std::string_view::npos) {
+    std::function<void()> act;
+    {
+      const std::lock_guard lock(options_mutex);
+      act = std::exchange(before_the_end, nullptr);
+    }
+    if (act) act();
+  }
+  // Not a direct system call, because ThreadSanitizer has its own version. It learns from it that what one
+  // thread did before sending happened before what another does after receiving.
+  static const auto next = reinterpret_cast<ssize_t (*)(int, const void*, size_t, int)>(dlsym(RTLD_NEXT, "send"));
+  return next(socket, data, size, flags);
+}
+
+// Closing a port takes longer on a busy computer. Here it always does.
+extern "C" int shutdown(int socket, int how) noexcept {
+  int listening = 0;
+  socklen_t size = sizeof(listening);
+  getsockopt(socket, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size);
+  if (listening != 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  static const auto next = reinterpret_cast<int (*)(int, int)>(dlsym(RTLD_NEXT, "shutdown"));
+  return next(socket, how);
+}
+
+extern "C" int mallopt(int name, int value) noexcept {
+  const std::lock_guard lock(options_mutex);
+  memory_options.insert({name, value});
+  return 1;
 }

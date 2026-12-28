@@ -33,4 +33,13 @@ Say why I turned the first plan down in my own words.
 
 ## Weak spots
 
-None recorded yet. Milestone 1's questions go here.
+From the questions after each milestone.
+
+### Milestone 1
+
+**1. Why does your server read a prompt in blocks of tokens, and why doesn't the same trick speed up writing the answer for a single user?**
+
+- I said: because of SIMD, which parallelizes.
+- What was missing: SIMD is about 2x of the 29x, and it isn't the reason blocks help. Every token needs all 2 GB of weights, so a block shares one slow trip to memory. While writing, each token depends on the one before it, so a single user has nothing to share the trip with.
+- Practice this: "Prompt reading is limited by compute and generation by memory bandwidth, so I share each pass over the weights across as many tokens as I can."
+- Numbers behind it, on a 129-token prompt (`results/2026-12-27-2304-d96b343.json`): 23.2 tokens/s one at a time, 48.1 in blocks, 91.2 with AVX-512, 669 with 16 threads.

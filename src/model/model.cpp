@@ -88,62 +88,78 @@ Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file,
   if (weights_.size() != tensors.size()) throw std::runtime_error("the weight file has tensors this model does not use");
 }
 
-std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, const Compute& compute) const {
+void Model::CheckTokens(std::span<const int> tokens) const {
   if (tokens.empty()) throw std::invalid_argument("there are no tokens to add");
-  if (compute.block == 0) throw std::invalid_argument("a block needs at least one token, not 0");
   for (const int token : tokens) {
     if (token < 0 || static_cast<std::size_t>(token) >= config_.vocab_size) {
       throw std::invalid_argument("token " + std::to_string(token) + " is not in the vocabulary");
     }
   }
-  std::size_t position = cache.Append(tokens.size());
-  std::vector<float> x;
-  Scratch scratch;
-  while (!tokens.empty()) {
-    compute.before_block();
-    const std::span<const int> block = tokens.first(std::min(compute.block, tokens.size()));
-    x = RunLayers(block, position, cache, compute, scratch);
-    position += block.size();
-    tokens = tokens.subspan(block.size());
-  }
-
-  // Only the last token's scores are needed.
-  std::vector<float> normed(config_.hidden_size), logits(config_.vocab_size);
-  RmsNorm(final_norm_, config_.norm_epsilon, std::span(x).last(config_.hidden_size), normed);
-  // This model reuses its embeddings as the output layer.
-  MultiplyOnAllThreads(
-      compute, {.matrix = embeddings_, .inputs = normed, .outputs = logits, .columns = config_.hidden_size});
-  return logits;
 }
 
-std::vector<float> Model::RunLayers(std::span<const int> tokens, std::size_t position, KvCache& cache,
-                                    const Compute& compute, Scratch& scratch) const {
-  const std::size_t hidden = config_.hidden_size;
-  std::vector<Rotation> rotations;
-  std::vector<float> x;
-  for (const int token : tokens) {
-    rotations.push_back(RotationAt(position + rotations.size()));
-    const auto embedding = embeddings_.subspan(static_cast<std::size_t>(token) * hidden, hidden);
-    x.insert(x.end(), embedding.begin(), embedding.end());
+std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, const Compute& compute) const {
+  if (compute.block == 0) throw std::invalid_argument("a block needs at least one token, not 0");
+  CheckTokens(tokens);  // All of them, before any are added.
+  std::vector<float> scores;
+  for (;;) {
+    const std::size_t count = std::min(compute.block, tokens.size());
+    const Piece piece{.tokens = tokens.first(count), .cache = &cache, .wants_scores = count == tokens.size()};
+    Forward(std::span(&piece, 1), compute, scores);
+    if (piece.wants_scores) return scores;
+    tokens = tokens.subspan(count);
   }
+}
+
+void Model::Forward(std::span<const Piece> pieces, const Compute& compute, std::vector<float>& scores) const {
+  for (const Piece& piece : pieces) CheckTokens(piece.tokens);
+  const std::size_t hidden = config_.hidden_size;
+  std::vector<Place> places;
+  std::vector<float> x;
+  for (const Piece& piece : pieces) {
+    std::size_t position = piece.cache->Append(piece.tokens.size());
+    for (const int token : piece.tokens) {
+      places.push_back({.cache = piece.cache, .position = position, .rotation = RotationAt(position)});
+      ++position;
+      const auto embedding = embeddings_.subspan(static_cast<std::size_t>(token) * hidden, hidden);
+      x.insert(x.end(), embedding.begin(), embedding.end());
+    }
+  }
+  RunLayers(x, places, compute);
+
+  // The scores depend only on the last token of each piece.
+  std::vector<float> last;
+  std::size_t end = 0;
+  for (const Piece& piece : pieces) {
+    end += piece.tokens.size() * hidden;
+    if (!piece.wants_scores) continue;
+    last.resize(last.size() + hidden);
+    RmsNorm(final_norm_, config_.norm_epsilon, std::span(x).subspan(end - hidden, hidden), std::span(last).last(hidden));
+  }
+  scores.resize(last.size() / hidden * config_.vocab_size);
+  if (last.empty()) return;
+  // This model reuses its embeddings as the output layer.
+  MultiplyOnAllThreads(compute, {.matrix = embeddings_, .inputs = last, .outputs = scores, .columns = hidden});
+}
+
+void Model::RunLayers(std::span<float> x, std::span<const Place> places, const Compute& compute) const {
+  const std::size_t hidden = config_.hidden_size;
+  Scratch scratch;
   scratch.normed.resize(x.size());
   scratch.change.resize(x.size());
   const auto norm = [&](std::span<const float> weight) {
     for (std::size_t i = 0; i < x.size(); i += hidden) {
-      RmsNorm(weight, config_.norm_epsilon, std::span(x).subspan(i, hidden),
-              std::span(scratch.normed).subspan(i, hidden));
+      RmsNorm(weight, config_.norm_epsilon, x.subspan(i, hidden), std::span(scratch.normed).subspan(i, hidden));
     }
   };
 
   for (std::size_t n = 0; n < layers_.size(); ++n) {
     norm(layers_[n].attention_norm);
-    Attention(n, position, rotations, cache, compute, scratch);
+    Attention(n, places, compute, scratch);
     Add(scratch.change, x);
     norm(layers_[n].mlp_norm);
     Mlp(layers_[n], compute, scratch);
     Add(scratch.change, x);
   }
-  return x;
 }
 
 // Rotary position embedding: each pair of values in a query or key is rotated by an angle that
@@ -160,18 +176,18 @@ Model::Rotation Model::RotationAt(std::size_t position) const {
   return rotation;
 }
 
-void Model::Attention(std::size_t layer, std::size_t position, std::span<const Rotation> rotations,
-                      KvCache& cache, const Compute& compute, Scratch& scratch) const {
+void Model::Attention(std::size_t layer, std::span<const Place> places, const Compute& compute, Scratch& scratch) const {
   const Layer& weights = layers_[layer];
-  const std::size_t hidden = config_.hidden_size, size = config_.head_size, tokens = rotations.size();
-  const auto project = [&](std::span<const float> matrix, std::span<const float> bias, std::span<float> y) {
+  const std::size_t hidden = config_.hidden_size, size = config_.head_size, kv_size = config_.kv_size(), tokens = places.size();
+  const auto project = [&](std::span<const float> matrix, std::span<const float> bias, std::vector<float>& y) {
+    y.resize(tokens * bias.size());
     MultiplyOnAllThreads(compute, {.matrix = matrix, .inputs = scratch.normed, .outputs = y, .columns = hidden});
     AddToEach(bias, y);
   };
   const auto rotate = [&](std::span<float> heads) {
     const std::size_t per_token = heads.size() / tokens, pairs = size / 2;
     for (std::size_t start = 0; start < heads.size(); start += size) {
-      const Rotation& rotation = rotations[start / per_token];
+      const Rotation& rotation = places[start / per_token].rotation;
       float* head = &heads[start];
       for (std::size_t i = 0; i < pairs; ++i) {
         const float a = head[i], b = head[i + pairs];
@@ -181,28 +197,32 @@ void Model::Attention(std::size_t layer, std::size_t position, std::span<const R
     }
   };
 
-  std::vector<float>& queries = scratch.queries;
-  queries.resize(tokens * hidden);
-  project(weights.q, weights.q_bias, queries);
-  project(weights.k, weights.k_bias, cache.Keys(layer, position, tokens));
-  project(weights.v, weights.v_bias, cache.Values(layer, position, tokens));
-  rotate(queries);
-  rotate(cache.Keys(layer, position, tokens));
+  project(weights.q, weights.q_bias, scratch.queries);
+  project(weights.k, weights.k_bias, scratch.keys);
+  project(weights.v, weights.v_bias, scratch.values);
+  rotate(scratch.queries);
+  rotate(scratch.keys);
+  for (std::size_t token = 0; token < tokens; ++token) {
+    const Place& place = places[token];
+    std::ranges::copy(std::span(scratch.keys).subspan(token * kv_size, kv_size), place.cache->Keys(layer, place.position, 1).begin());
+    std::ranges::copy(std::span(scratch.values).subspan(token * kv_size, kv_size), place.cache->Values(layer, place.position, 1).begin());
+  }
 
   // Several query heads share each key and value head.
-  const std::size_t sharing = config_.heads / config_.kv_heads, kv_size = config_.kv_size();
+  const std::size_t sharing = config_.heads / config_.kv_heads;
   const float scale = 1.0f / std::sqrt(static_cast<float>(size));
-  const std::span<const float> keys = cache.Keys(layer, 0, position + tokens);
-  const std::span<const float> values = cache.Values(layer, 0, position + tokens);
   std::vector<float>& mixed = scratch.mixed;
   mixed.assign(tokens * hidden, 0.0f);
   compute.workers.ForEach(tokens * config_.heads, [&](std::size_t first, std::size_t last) {
     std::vector<float> scores;
     for (std::size_t item = first; item < last; ++item) {
-      const std::size_t token = item / config_.heads, kv_start = item % config_.heads / sharing * size;
+      const Place& place = places[item / config_.heads];
+      const std::size_t kv_start = item % config_.heads / sharing * size;
       // A token sees itself and the tokens before it, but not the later ones in its block.
-      scores.resize(position + token + 1);
-      const std::span<const float> query = std::span(queries).subspan(item * size, size);
+      const std::span<const float> keys = place.cache->Keys(layer, 0, place.position + 1);
+      const std::span<const float> values = place.cache->Values(layer, 0, place.position + 1);
+      const std::span<const float> query = std::span(scratch.queries).subspan(item * size, size);
+      scores.resize(place.position + 1);
       Multiply(compute.kernel,
                {.matrix = keys.subspan(kv_start), .inputs = query, .outputs = scores, .columns = size, .row_step = kv_size},
                0, scores.size());
@@ -233,21 +253,31 @@ void Model::Mlp(const Layer& layer, const Compute& compute, Scratch& scratch) co
   MultiplyOnAllThreads(compute, {.matrix = layer.mlp_out, .inputs = up, .outputs = scratch.change, .columns = size});
 }
 
+void CheckLength(const ModelConfig& config, std::size_t prompt, std::size_t count) {
+  const std::size_t limit = config.max_tokens;
+  if (prompt == 0) throw std::invalid_argument("there is no prompt to continue");
+  if (count == 0) throw std::invalid_argument("0 tokens to generate leaves nothing to do");
+  if (count > limit - std::min(prompt, limit)) {
+    throw std::invalid_argument("the model can handle " + std::to_string(limit) + " tokens, but the prompt has " +
+                                std::to_string(prompt) + " and the answer may have " + std::to_string(count));
+  }
+}
+
+int Likeliest(std::span<const float> scores) {
+  const auto best = std::max_element(scores.begin(), scores.end());
+  if (!std::isfinite(*best)) throw std::runtime_error("the model's scores are not finite numbers");
+  return static_cast<int>(best - scores.begin());
+}
+
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
               const std::function<bool(int token, std::span<const float> scores)>& on_token) {
-  const std::size_t limit = model.config().max_tokens;
-  if (count == 0) throw std::invalid_argument("0 tokens to generate leaves nothing to do");
-  if (count > limit - std::min(prompt.size(), limit)) {
-    throw std::invalid_argument("the prompt and answer together can have at most " + std::to_string(limit) + " tokens");
-  }
+  CheckLength(model.config(), prompt.size(), count);
   KvCache cache(model.config(), prompt.size() + count);
   int token{};
   std::span<const int> next = prompt;
   for (std::size_t n = 0; n < count; ++n) {
     const std::vector<float> scores = model.Forward(next, cache, compute);
-    const auto best = std::max_element(scores.begin(), scores.end());
-    if (!std::isfinite(*best)) throw std::runtime_error("the model's scores are not finite numbers");
-    token = static_cast<int>(best - scores.begin());
+    token = Likeliest(scores);
     if (!on_token(token, scores)) return;
     next = std::span(&token, 1);
   }

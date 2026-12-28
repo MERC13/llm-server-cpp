@@ -159,24 +159,6 @@ TEST(Model, StopsGeneratingWhenToldTo) {
   EXPECT_EQ(calls, 4);
 }
 
-TEST(Model, CanBeBrokenOffBetweenBlocks) {
-  const llm::Model model = llm::Model::Load(kTinyModel);
-  llm::Workers workers(1);
-  int blocks = 0, tokens = 0;
-  const auto count = [&](int, std::span<const float>) { return ++tokens < 100; };
-  const auto run = [&](int last) {
-    blocks = tokens = 0;
-    const auto stop = [&] {
-      if (++blocks == last) throw std::length_error("enough");
-    };
-    llm::Generate(model, std::vector<int>(50, 1), 10, {.workers = workers, .block = 10, .before_block = stop}, count);
-  };
-  EXPECT_THROW(run(5), std::length_error);
-  EXPECT_EQ(tokens, 0) << "the prompt has 5 blocks";
-  EXPECT_THROW(run(7), std::length_error);
-  EXPECT_EQ(tokens, 2);
-}
-
 // One token at a time on one thread is the reference. Every other split must match it bit for bit.
 TEST(Model, BlocksAndThreadsDoNotChangeTheAnswer) {
   const llm::Model model = llm::Model::Load(kTinyModel);
@@ -192,6 +174,36 @@ TEST(Model, BlocksAndThreadsDoNotChangeTheAnswer) {
             << name << ", " << threads << " threads, blocks of " << block;
       }
     }
+  }
+}
+
+// Sequences of different lengths that go through the model together must get the scores, bit for bit,
+// that each would get alone.
+TEST(Model, SequencesInOnePassDoNotAffectEachOther) {
+  const llm::Model model = llm::Model::Load(kTinyModel);
+  const std::vector<std::vector<int>> starts = {{5, 9, 2, 30, 7, 7}, {1}, {40, 0, 12}}, rest = {{3}, {8, 21, 4, 4}, {6, 6}};
+  llm::Workers workers(3);
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+    const llm::Compute compute{.workers = workers, .kernel = kernel};
+    std::vector<float> alone;
+    std::vector<llm::KvCache> caches;
+    for (std::size_t n = 0; n < starts.size(); ++n) {
+      llm::KvCache cache(model.config(), 10);
+      model.Forward(starts[n], cache, compute);
+      const std::vector<float> scores = model.Forward(rest[n], cache, compute);
+      if (n != 1) alone.insert(alone.end(), scores.begin(), scores.end());
+      caches.emplace_back(model.config(), 10);
+    }
+    std::vector<llm::Piece> first, second;
+    for (std::size_t n = 0; n < starts.size(); ++n) {
+      first.push_back({.tokens = starts[n], .cache = &caches[n], .wants_scores = false});
+      second.push_back({.tokens = rest[n], .cache = &caches[n], .wants_scores = n != 1});
+    }
+    std::vector<float> scores(5);
+    model.Forward(first, compute, scores);
+    EXPECT_TRUE(scores.empty());
+    model.Forward(second, compute, scores);
+    EXPECT_EQ(scores, alone) << name;  // Only for the pieces that want them.
   }
 }
 
@@ -220,6 +232,7 @@ TEST(Model, RejectsBadInput) {
   EXPECT_THROW(forward({-1}), std::invalid_argument);
   EXPECT_THROW(forward({1, 2, 41}), std::invalid_argument);
   // A rejected block must leave nothing behind, so the whole length is still free.
+  EXPECT_THROW(model.Forward(std::vector<int>{1, 2, 3, 41}, cache, {.workers = workers, .block = 2}), std::invalid_argument);
   EXPECT_NO_THROW(forward(std::vector<int>(62, 1)));
   EXPECT_NO_THROW(forward({0, 40}));
   EXPECT_THROW(forward({1}), std::length_error);

@@ -11,6 +11,57 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 3. The model runs | 1 | 8 | 6 | 3 |
 | 4. A fast first token | 0 | 3 | 6 | 3 |
 | 5. Chats over HTTP | 3 | 40 broken versions | 9 | 2 |
+| 6. Many agents at once | 0 | 30 broken versions | 12 | 3 |
+
+## 6. Many agents at once (2026-12-28)
+
+**Goal:** answer 16 users at the same time from one copy of the model, and tell the rest quickly that the server is busy.
+
+**I decided:** read a new prompt in pieces between the running answers' tokens, and set aside memory for a whole answer before it starts. I agreed to the targets.
+**Claude decided:** one thread runs the model and never waits for a client, and requests start strictly in the order they arrive. Prompts were read in that order too, until the reviewer showed what that costs. Idle connections no longer take a thread. For that, the server uses a feature that its HTTP library still calls experimental.
+
+**Result:** 261 tokens/s in total for 16 users on short chats, against 24 for one user and a target of 150. Memory peaked at 2.62 GB with 16 long answers. Medians of 5 runs, except for the long answers, which ran once: `results/2026-12-28-0501-load-95ce0a8.json`. In the final check, 16 of 16 answers were the same as one at a time and all 1,127 broken versions were caught. One user is as fast as before.
+
+**What the target didn't cover:** the 150 tokens/s didn't say for which prompts. When 16 agents with 1,033-token prompts arrive together, the total is 43 tokens/s and the last one waits 41 s for its first token, because the server reads the same instructions 16 times. Sharing them is the next slice.
+
+**Found in the saved load test:** with long answers, only 15 of the 16 ran at once. The memory limit was calculated for prompts of 1,030 tokens, and the test's prompts have 1,033. Left as it is.
+
+**A failed check that was a false alarm:** reading a prompt over HTTP looked 40% slower than on the command line. Claude had been building another version at the same time. Alone on the machine, both took about 1.5 s.
+
+**Found by measuring the worst case by hand:** the first version met every target in the checks, with a peak of 2.66 GB. With 16 users whose answers all ran to the full 1,024 tokens it reached 3.04 GB, over the target of 3, and it never gave that memory back. The C library was keeping it for later. The server now returns memory when an answer ends, and the same test peaks at 2.74 GB. Claude's first try at this measurement showed 2.39 GB and proved nothing, because the first answers had ended before the last prompts were read.
+
+**Found by breaking the code on purpose:** 21 of the first 338 broken versions got past the tests.
+
+1. The largest group was missing locks. A test hardly ever fails without one, so nothing would have noticed if Claude had forgotten any. Shared data can now only be reached through a small wrapper that always locks, and the wrapper has its own test.
+2. Several lines were second checks of something already checked elsewhere, such as the prompt's length. They are gone.
+3. A second round found 5 more. Four were about freeing a place before the client hears that its answer is done, because a client that comes straight back would be told that the server is busy.
+4. A third round, after the reviewer's findings were fixed, broke 359 versions. 232 were caught, 123 didn't compile and 4 got through. All 4 are caught now. One needed a test that steps in at the exact moment when the server sends the end of an answer, because the mistake would only show for a few microseconds.
+
+One number is written in a way that the checker doesn't change: how often a waiting request looks whether its client is still there (every 50 ms). One millisecond more or less makes no difference that a test could see.
+
+**Found by a reviewer that hadn't seen the reasoning,** although every test and every check of the real server passed:
+
+1. One long prompt held up everyone who came after it. A short question waited 12 s behind 4,023 tokens and 139 s behind 18,023. Half of the room in each pass now goes to the prompt with the least left to read, and the rest goes in order of arrival, so nobody waits forever.
+2. The check for "the same answers 16 at once" never had more than 11 at once, because short answers ended while long prompts were still being read. Two bugs planted for the 13th user got past everything. The check now uses 16 long answers and fails unless all of them overlap, a normal test covers 16 too, and one of the two bugs is now a permanent test of the checker.
+3. Refusing wasn't always quick. The server read and tokenized each request before it looked for a free place, so with 120 clients sending 1 MB each, a refusal took 64 s and memory reached 3.05 GB. A place is now taken before the request is read. In the same flood, all 56 refusals came at once and memory peaked at 2.70 GB. A small request that does get a place can still wait 30 s, because the large ones before it are read one at a time.
+4. A client that sent one byte per second kept the server from ever stopping. The server now drops such clients when it stops, and a second signal ends it at once.
+5. About 500 MB stayed behind after 400 broken 1 MB requests, because memory was only given back when an answer ended. The C library now gets fixed limits instead, which cover every kind of request.
+6. A client that leaves from the middle of the queue had no test. It has one now.
+7. No saved measurement covered the most memory the server can need. The load test now ends with 16 full-length answers.
+
+It could not get a wrong answer, a race or a lost place in about 75,000 answers with random arrivals and departures.
+
+**Found by the reviewer and not fixed:** a client that asks for a very long answer reserves memory for all of it, and others may have to wait until it ends. This follows from the decision to set memory aside. If a client sends extra bytes and then leaves without streaming, the server doesn't notice and finishes the answer. 208 clients that each send one byte per second can block everyone else. A client that closes only its sending side gets an error.
+
+**A mistake in a new test, found by running many copies at once:** the test for clients leaving the queue hung in 11 of 75 runs. To find out whether the server was full, it kept sending requests, and each of those took a place for a moment. If one of them had the last place when a real client arrived, that client was refused and the test waited forever. An older test had the same flaw. Both now wait until each client has its place, and 120 runs in a row passed.
+
+**A false alarm from the race detector:** the test that steps in when the server sends the end of an answer replaced a system function, and with it the detector's own version. The detector then no longer knew that sending comes before receiving. The replacement now passes the call on, because it would have weakened the detector for every other test too.
+
+**Found by testing the checker:**
+
+1. A test of an older feature failed in some of the runs: opening a port again right after the server stopped. Claude first guessed that another program had taken the port and could not reproduce it in 1,168 runs. It failed in 16 of 46 when complete test runs went side by side. The cause was real and new: since idle connections no longer take a thread, the HTTP library closes the port on another thread, so stopping could return a moment too early. It now waits. Trying again in the test would have hidden this. The first two versions of the new test also passed without the fix and proved nothing.
+2. A planted problem, too few threads, did no harm any more, because refusals no longer hold up threads. A stronger one replaced it, and it made the check hang for minutes. A client in the crowd now gives up after 15 s, which counts as a failure.
+3. When a case took too long, all other results were lost and a server with 2.4 GB of memory kept running. Both are fixed.
 
 ## 5. Milestone 1 finished, and chats over HTTP (2026-12-27)
 

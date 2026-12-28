@@ -23,7 +23,9 @@ curl -N localhost:8080/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "Say hi."}], "stream": true}'
 ```
 
-It always picks the likeliest token and answers one request at a time. Options it doesn't support, such as `tools` or a `temperature` above 0, give an error instead of being ignored.
+Up to 16 requests are answered at the same time, sharing every pass over the weights. Another 64 wait for their turn, and any more get a 503 right away. A new prompt is read in pieces between the others' tokens, which slows them down a little instead of stopping them.
+
+It always picks the likeliest token. Options it doesn't support, such as `tools` or a `temperature` above 0, give an error instead of being ignored.
 
 ## How it's checked
 
@@ -33,6 +35,7 @@ It always picks the likeliest token and answers one request at a time. Options i
 - Static analysis
 - Damaged weight files and requests, tried by the tens of thousands
 - The tests against versions of the code that were broken on purpose, to prove that the tests notice
-- The real model against Hugging Face: the same tokens for the same text, the same answers, and rounding error and memory within set limits
+- The real model against Hugging Face: the same tokens for the same text, the same answers one at a time and 16 at once, and rounding error and memory within set limits
+- 200 clients at once: who gets refused, and how fast the server still responds
 
-`scripts/benchmark.py` measures speed. Raw results are in [results/](results/).
+`scripts/benchmark.py` measures the speed for one user, and `scripts/load_test.py` for 1, 4 and 16. Raw results are in [results/](results/).

@@ -1,5 +1,6 @@
 #include "server/program.h"
 
+#include <malloc.h>
 #include <pthread.h>
 
 #include <csignal>
@@ -28,9 +29,11 @@ class EndSignals {
   EndSignals(const EndSignals&) = delete;
   EndSignals& operator=(const EndSignals&) = delete;
 
+  // Afterwards, another signal ends the program at once, in case something keeps it from stopping.
   void Wait() const {
     int signal{};
     sigwait(&signals_, &signal);
+    pthread_sigmask(SIG_SETMASK, &before_, nullptr);
   }
 
  private:
@@ -55,13 +58,18 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
     }
   }
 
+  // Without fixed limits, the C library keeps more and more freed memory for itself: 500 MB after 200 clients
+  // sent 1 MB each.
+  for (const int limit : {M_MMAP_THRESHOLD, M_TRIM_THRESHOLD}) {
+    mallopt(limit, 256 * 1024);  // NOLINT(concurrency-mt-unsafe): no other thread has started yet.
+  }
   const EndSignals end;
   const MappedFile file(folder / "tokenizer.json");
   const Tokenizer tokenizer({reinterpret_cast<const char*>(file.bytes().data()), file.bytes().size()});
   const Model model = Model::Load(folder);
   Workers workers(options.threads);
   Server server(folder.filename().string(), model, tokenizer,
-                {.workers = workers, .kernel = options.kernel, .block = options.block});
+                {.workers = workers, .kernel = options.kernel, .block = options.block}, {});
   const int bound = server.Start(host, static_cast<int>(port));
   out << "listening on http://" << host << ":" << bound << "\n" << std::flush;
   end.Wait();
