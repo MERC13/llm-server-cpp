@@ -1,0 +1,87 @@
+#include "server/program.h"
+
+#include <pthread.h>
+
+#include <csignal>
+#include <filesystem>
+#include <ostream>
+#include <stdexcept>
+#include <string>
+
+#include "model/mapped_file.h"
+#include "options.h"
+#include "server/server.h"
+
+namespace llm {
+namespace {
+
+// Holds back the signals that ask the program to end, also for every thread started from here on, so
+// that Wait can receive them.
+class EndSignals {
+ public:
+  EndSignals() {
+    sigemptyset(&signals_);
+    sigaddset(&signals_, SIGINT);
+    sigaddset(&signals_, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &signals_, &before_);
+  }
+  ~EndSignals() { pthread_sigmask(SIG_SETMASK, &before_, nullptr); }
+  EndSignals(const EndSignals&) = delete;
+  EndSignals& operator=(const EndSignals&) = delete;
+
+  void Wait() const {
+    int signal{};
+    sigwait(&signals_, &signal);
+  }
+
+ private:
+  sigset_t signals_{}, before_{};
+};
+
+void Run(std::span<const char* const> arguments, std::ostream& out) {
+  const std::filesystem::path folder = arguments[1];
+  std::string host = "127.0.0.1";  // Only this computer can connect.
+  std::size_t port = 8080;
+  ComputeOptions options;
+  for (std::size_t i = 2; i < arguments.size(); ++i) {
+    const std::string name = arguments[i];
+    const auto value = [&] { return OptionValue(arguments, i); };
+    if (name == "--host") {
+      host = value();
+    } else if (name == "--port") {
+      port = ParseBetween(value(), 0, 65535);
+    } else if (!ParseComputeOption(name, value, options)) {
+      throw std::invalid_argument("there is no option called '" + name + "'");
+    }
+  }
+
+  const EndSignals end;
+  const MappedFile file(folder / "tokenizer.json");
+  const Tokenizer tokenizer({reinterpret_cast<const char*>(file.bytes().data()), file.bytes().size()});
+  const Model model = Model::Load(folder);
+  Workers workers(options.threads);
+  Server server(folder.filename().string(), model, tokenizer,
+                {.workers = workers, .kernel = options.kernel, .block = options.block});
+  const int bound = server.Start(host, static_cast<int>(port));
+  out << "listening on http://" << host << ":" << bound << std::endl;
+  end.Wait();
+}
+
+}  // namespace
+
+int RunServer(std::span<const char* const> arguments, std::ostream& out, std::ostream& error) {
+  if (arguments.size() < 2) {
+    error << "usage: llm-server <model folder> [--host <address>] [--port <number>] [--threads <number>]\n"
+             "                  [--kernel scalar|avx512] [--block <tokens>]\n";
+    return 2;
+  }
+  try {
+    Run(arguments, out);
+    return 0;
+  } catch (const std::exception& problem) {
+    error << "error: " << problem.what() << "\n";
+    return 1;
+  }
+}
+
+}  // namespace llm

@@ -70,9 +70,10 @@ class Model {
   std::vector<Layer> layers_;
 };
 
-// Continues the prompt by `count` tokens, always taking the one with the highest score. Calls
-// `on_token` for each as soon as it's known, with the scores it was picked from.
+// Continues the prompt by up to `count` tokens, always taking the one with the highest score. Calls
+// `on_token` for each as soon as it's known, with the scores it was picked from, and ends early if that
+// returns false.
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
-              const std::function<void(int token, std::span<const float> scores)>& on_token);
+              const std::function<bool(int token, std::span<const float> scores)>& on_token);
 
 }  // namespace llm

@@ -121,6 +121,7 @@ Answer Generate(const llm::Model& model, const std::vector<int>& prompt, std::si
   llm::Generate(model, prompt, count, compute, [&](int token, std::span<const float> scores) {
     answer.tokens.push_back(token);
     answer.scores.insert(answer.scores.end(), scores.begin(), scores.end());
+    return true;
   });
   return answer;
 }
@@ -141,6 +142,15 @@ TEST(Model, GeneratesTheSameTokensAsHuggingFace) {
   ASSERT_EQ(answer.scores.size(), greedy.size() * 41);
   // The first token is picked from the scores after the whole prompt.
   EXPECT_NEAR(answer.scores[7], expected["logits"][prompt.size() - 1][7].get<double>(), 1e-5);
+}
+
+TEST(Model, StopsGeneratingWhenToldTo) {
+  const llm::Model model = llm::Model::Load(kTinyModel);
+  llm::Workers workers(1);
+  int calls = 0;
+  llm::Generate(model, std::vector<int>{1, 2, 3}, 20, {.workers = workers},
+                [&](int, std::span<const float>) { return ++calls < 4; });
+  EXPECT_EQ(calls, 4);
 }
 
 // One token at a time on one thread is the reference. Every other split must match it bit for bit.

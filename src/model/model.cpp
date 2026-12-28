@@ -229,7 +229,7 @@ void Model::Mlp(const Layer& layer, const Compute& compute, Scratch& scratch) co
 }
 
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
-              const std::function<void(int token, std::span<const float> scores)>& on_token) {
+              const std::function<bool(int token, std::span<const float> scores)>& on_token) {
   const std::size_t limit = model.config().max_tokens;
   if (count == 0) throw std::invalid_argument("0 tokens to generate leaves nothing to do");
   if (count > limit - std::min(prompt.size(), limit)) {
@@ -243,7 +243,7 @@ void Generate(const Model& model, std::span<const int> prompt, std::size_t count
     const auto best = std::max_element(scores.begin(), scores.end());
     if (!std::isfinite(*best)) throw std::runtime_error("the model's scores are not finite numbers");
     token = static_cast<int>(best - scores.begin());
-    on_token(token, scores);
+    if (!on_token(token, scores)) return;
     next = std::span(&token, 1);
   }
 }

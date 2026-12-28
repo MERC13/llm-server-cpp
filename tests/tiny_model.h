@@ -19,6 +19,11 @@ inline nlohmann::json ExpectedAnswers() {
   return nlohmann::json::parse(ReadFile(kTinyModel / "expected.json"));
 }
 
+// Hugging Face's tokens for some texts, and its answers to some chats. Some chats have no answer because
+// their prompt already fills all the space.
+inline nlohmann::json ExpectedTexts() { return nlohmann::json::parse(ReadFile(kTinyModel / "chats.json"))["texts"]; }
+inline nlohmann::json ExpectedChats() { return nlohmann::json::parse(ReadFile(kTinyModel / "chats.json"))["chats"]; }
+
 // Builds a safetensors file from a header and as many zero bytes of tensor data as asked for.
 inline std::string WeightFile(const std::string& header, std::size_t data_size) {
   const std::uint64_t size = header.size();

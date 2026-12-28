@@ -1,0 +1,127 @@
+{
+ "version": "1.0",
+ "truncation": null,
+ "padding": null,
+ "added_tokens": [
+  {
+   "id": 38,
+   "content": "<|im_end|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 39,
+   "content": "<|endoftext|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 40,
+   "content": "<|im_start|>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  }
+ ],
+ "normalizer": {
+  "type": "NFC"
+ },
+ "pre_tokenizer": {
+  "type": "Sequence",
+  "pretokenizers": [
+   {
+    "type": "Split",
+    "pattern": {
+     "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+    },
+    "behavior": "Isolated",
+    "invert": false
+   },
+   {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   }
+  ]
+ },
+ "post_processor": {
+  "type": "ByteLevel",
+  "add_prefix_space": false,
+  "trim_offsets": false,
+  "use_regex": false
+ },
+ "decoder": {
+  "type": "ByteLevel",
+  "add_prefix_space": false,
+  "trim_offsets": false,
+  "use_regex": false
+ },
+ "model": {
+  "type": "BPE",
+  "dropout": null,
+  "unk_token": null,
+  "continuing_subword_prefix": "",
+  "end_of_word_suffix": "",
+  "fuse_unk": false,
+  "byte_fallback": false,
+  "vocab": {
+   "r": 0,
+   "x": 1,
+   "i": 2,
+   "the": 3,
+   "th": 4,
+   "p": 5,
+   ",": 6,
+   "\u0122": 7,
+   "\u010a": 8,
+   ".": 9,
+   "k": 10,
+   "j": 11,
+   "\u00f0": 12,
+   "w": 13,
+   "g": 14,
+   "v": 15,
+   "l": 16,
+   "\u00c3": 17,
+   "y": 18,
+   "t": 19,
+   "f": 20,
+   "\u0120": 21,
+   "\u00a9": 22,
+   "h": 23,
+   "\u0141": 24,
+   "a": 25,
+   "o": 26,
+   "c": 27,
+   "e": 28,
+   "u": 29,
+   "m": 30,
+   "z": 31,
+   "d": 32,
+   "q": 33,
+   "n": 34,
+   "b": 35,
+   "s": 36,
+   "\u013a": 37
+  },
+  "merges": [
+   [
+    "t",
+    "h"
+   ],
+   [
+    "th",
+    "e"
+   ]
+  ]
+ }
+}

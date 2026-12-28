@@ -1,0 +1,15 @@
+[package]
+name = "llm_tokenizer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+# The same generation as the Python package that the reference answers come from.
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
+
+[profile.release]
+debug = false

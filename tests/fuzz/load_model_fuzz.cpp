@@ -27,7 +27,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   try {
     const llm::Model model(config, std::as_bytes(std::span(data, size)));
     static llm::Workers workers(1);
-    llm::Generate(model, std::vector<int>{1}, 1, {.workers = workers}, [](int, std::span<const float>) {});
+    llm::Generate(model, std::vector<int>{1}, 1, {.workers = workers}, [](int, std::span<const float>) { return true; });
   } catch (const std::runtime_error&) {
     // A clear error is the right answer for a damaged file.
   }
