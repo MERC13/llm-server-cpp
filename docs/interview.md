@@ -43,3 +43,11 @@ From the questions after each milestone.
 - What was missing: SIMD is about 2x of the 29x, and it isn't the reason blocks help. Every token needs all 2 GB of weights, so a block shares one slow trip to memory. While writing, each token depends on the one before it, so a single user has nothing to share the trip with.
 - Practice this: "Prompt reading is limited by compute and generation by memory bandwidth, so I share each pass over the weights across as many tokens as I can."
 - Numbers behind it, on a 129-token prompt (`results/2026-12-27-2304-d96b343.json`): 23.2 tokens/s one at a time, 48.1 in blocks, 91.2 with AVX-512, 669 with 16 threads.
+
+**2. How do you know your model's output is correct, and not just plausible-looking text?**
+
+- I said: compare the logits.
+- That is the core of it. What was missing: compared to what, how close they have to be, and why logits instead of text.
+- Practice this: "I compare the logits with Hugging Face's run in 64-bit. Mine have to be within twice the rounding error that Hugging Face itself makes in 32-bit. On 9 prompts I'm at 0.14 to 0.90 times that, and the 32 generated tokens are identical."
+- Why not only text: a small bug can shift every score and still pick the same words.
+- If they ask how I know the check itself works: `scripts/check.py` breaks the code on purpose and fails if the tests don't notice.
