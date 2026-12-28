@@ -1,6 +1,7 @@
 #include "kernels/workers.h"
 
 #include <gtest/gtest.h>
+#include <pthread.h>
 #include <sys/resource.h>
 
 #include <algorithm>
@@ -58,9 +59,9 @@ TEST(Workers, FinishBeforeForEachReturns) {
   }
 }
 
-double ProcessorMilliseconds() {
+double ProcessorMilliseconds(clockid_t clock) {
   timespec used{};
-  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
+  clock_gettime(clock, &used);
   return static_cast<double>(used.tv_sec) * 1e3 + static_cast<double>(used.tv_nsec) / 1e6;
 }
 
@@ -93,12 +94,17 @@ TEST(Workers, StayAwakeBetweenStepsThatFollowClosely) {
 TEST(Workers, StopUsingTheProcessorAfterAMillisecond) {
   constexpr int kPauses = 20;
   llm::Workers workers(2);
-  const double before = ProcessorMilliseconds();
+  clockid_t worker{};  // Counts only the time that the worker really runs, so a busy computer is no problem.
+  const std::thread::id caller = std::this_thread::get_id();
+  workers.ForEach(2, [&](std::size_t, std::size_t) {
+    if (std::this_thread::get_id() != caller) pthread_getcpuclockid(pthread_self(), &worker);
+  });
+  const double before = ProcessorMilliseconds(worker);
   for (int pause = 0; pause < kPauses; ++pause) {
     workers.ForEach(2, [](std::size_t, std::size_t) {});
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  EXPECT_LT(ProcessorMilliseconds() - before, 1.5 * kPauses);
+  EXPECT_LT(ProcessorMilliseconds(worker) - before, 1.5 * kPauses);
 }
 
 TEST(Workers, NeedAtLeastOneThread) { EXPECT_THROW(llm::Workers(0), std::invalid_argument); }

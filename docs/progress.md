@@ -40,14 +40,17 @@
 | 2026-12-27 | The server is for many AI agents that start with the same long prompt. We optimize for a fast first token and little memory for each extra agent. The alternatives were many unrelated users, or one person on a laptop. | Large, easy-to-explain gain: 16 agents sharing a 2,000-token prompt need 47 MiB of KV cache for it instead of 750 MiB (calculated) |
 | 2026-12-27 | Claude merges to `main` and pushes to the private repo when a slice passes every check | Less waiting on me |
 | 2026-12-27 | Process the prompt in blocks of tokens. The alternative was one token at a time with more threads. | Each token reads almost 2 GB of weights, so single tokens would soon wait on memory. Costs a second path through the model, checked against the first. |
+| 2026-12-27 | Feed the file loader damaged files for one hour to finish milestone 1. The alternative was overnight. | It runs in the background and doesn't tie up the laptop for a night |
+| 2026-12-27 | Use Hugging Face's own tokenizer library, which needs Rust to build. The alternative was a smaller C++ library or our own. | A tokenizer that is slightly wrong gives worse answers without any error. Costs a Rust toolchain and a small bridge that our strongest checks don't cover. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
 
 ## Open
 
-- Milestone 1 still needs a longer fuzzing run, for a time I set. Everything else on its list is done.
-- Generating tokens after the first got slightly slower (about 13 per second, 16 with the plain kernel on one thread).
+- Speed after the first token is now limited by memory: each token reads all 1.97 GB of weights. Going faster needs smaller weights (milestone 3) or several requests sharing one pass (2b).
+- The one-hour run was still finding new code near its end, slowly: the last 21 of 2,027 places took about 80% of the time. A longer run could still find something.
+- The server doesn't support tool calls yet, which many agents need. It answers with an error instead of ignoring them.
 - Attention takes a growing share of the time on longer prompts. The best layout for it depends on the shared cache blocks in 2c.
 - Folder layout, proposed by Claude: `src/model/` (weights, forward pass, cache), `src/kernels/` (dot product and other math), `src/server/` (HTTP, scheduler) and `src/main.cpp`. Kernels get their own folder so the SIMD files can have their own compiler flags.
 

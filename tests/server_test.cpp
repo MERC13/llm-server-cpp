@@ -14,6 +14,7 @@
 #include <csignal>
 #include <functional>
 #include <future>
+#include <iostream>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -400,7 +401,8 @@ TEST_F(ServerTest, ProgramUsesPort8080UnlessToldOtherwise) {
   llm::Server other("other", model_, tokenizer_, {.workers = workers});
   try {
     other.Start("127.0.0.1", 8080);
-  } catch (const std::runtime_error&) {
+  } catch (const std::runtime_error& problem) {
+    std::cout << "something else has the port: " << problem.what() << '\n';
   }
   const std::string folder = kTinyModel.string();
   std::ostringstream out, error;

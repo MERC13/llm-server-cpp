@@ -11,6 +11,32 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 3. The model runs | 1 | 8 | 6 | 3 |
 | 4. A fast first token | 0 | 3 | 6 | 3 |
 
+## 5. Milestone 1 finished, and chats over HTTP (2026-12-27)
+
+**Goal:** send a chat over HTTP and watch the answer stream back. Also finish milestone 1 and speed up the tokens after the first.
+
+**I decided:** feed the file loader damaged files for one hour, and use Hugging Face's own tokenizer library even though it needs Rust. I agreed to the targets.
+**Claude decided:** one answer at a time, an error for every option that would change the answer and isn't supported, all tokenizing on one thread, and special tokens inside a message count as plain text, so nobody can fake a message from someone else.
+
+RESULTS
+
+**Mistakes in the answer key:** Hugging Face's tokenizer quietly renumbered the special tokens of the tiny test tokenizer, so the letter `f` ended an answer. Claude noticed because "café" lost its `f`. The tiny model's answers were also too dull to prove much, so Claude searched 1,500 variations for one with better answers.
+
+**Found by the sanitizers:** two loops in the tests over data that was already gone, and a copy from a null pointer when there were no tokens.
+
+**Found by the check of the real server:**
+
+1. Peak memory was 3.02 GB, because the file and the converted weights were in memory together. The file's pages are now given back during loading, which cut the loading peak from 2.97 to 2.01 GB.
+2. About 100 MB stayed behind on every connection that sent a large text, up to 4.53 GB after 80 of them. The check only found this because it sends many large texts.
+
+**Found by breaking the code on purpose:** 35 broken versions got past the tests. Almost all were about how the server fails: whether a broken-off answer looks complete to the client, who gets blamed in an error message, and whether text leaves at once. Two lines that were there "just in case" turned out to do nothing and are gone.
+
+**A guess that was wrong:** Claude expected later tokens to be slow because of the order in which memory is read. Measured, that made almost no difference. The threads were falling asleep between the 170 or so steps of each token, and waking them took as long as the math. They now keep looking for work for a millisecond before they sleep.
+
+**A wrong sentence, caught before it was saved:** Claude wrote that the one-hour run had stopped finding new code long before its end. The logs said otherwise.
+
+REVIEW
+
 ## 4. A fast first token (2026-12-27)
 
 **Goal:** answer a 1,030-token prompt with the first token in under 5 s.
