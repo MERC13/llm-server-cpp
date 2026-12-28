@@ -32,9 +32,14 @@ std::optional<int> Answer::Next(const std::function<bool()>& wanted) {
   });
 }
 
-void Answer::Add(int token, bool is_last) {
+std::size_t Answer::known() {
+  return state_.Use([](const State& state) { return state.known; });
+}
+
+void Answer::Add(int token, bool is_last, std::size_t known) {
   state_.Use([&](State& state) {
     state.tokens.push(token);
+    state.known = known;
     state.ended = is_last;
   });
 }
@@ -104,23 +109,26 @@ void Scheduler::Admit() {
   waiting_.Use([&](Jobs& waiting) {
     std::erase_if(waiting, unwanted);
     while (!waiting.empty() && running_.size() < limits_.running) {
-      // From now on, nobody can forget the blocks it has in common with others.
-      store_.Continue(waiting.front().tokens, waiting.front().cache);
-      if (!HasMemoryFor(waiting.front())) break;
+      Job& next = waiting.front();
+      store_.Continue(next.tokens, next.cache);
+      if (!HasMemoryFor(next)) {
+        next.cache.Clear();  // Those that run may need this memory.
+        break;
+      }
       running_.splice(running_.end(), waiting, waiting.begin());
     }
   });
 }
 
-// Makes sure that the next request and those that run can get all the blocks they may still need.
-bool Scheduler::HasMemoryFor(const Job& next) {
+// Whether this request and those that run can all get the blocks they may still need.
+bool Scheduler::HasMemoryFor(const Job& next) const {
   // Full blocks are in the store, which counts those that several requests share only once.
   const auto missing = [&](const Job& job) {
     return job.needs - (limits_.sharing ? job.cache.length() / KvBlock::kTokens : 0);
   };
-  std::size_t needs = missing(next);
+  std::size_t needs = store_.in_use() + missing(next);
   for (const Job& job : running_) needs += missing(job);
-  return needs <= blocks_ && store_.ShrinkTo(blocks_ - needs);
+  return needs <= blocks_;
 }
 
 auto Scheduler::ReaderFor(Jobs::iterator job, std::span<const Jobs::iterator> prompts) const -> Jobs::iterator {
@@ -139,16 +147,20 @@ auto Scheduler::ReaderFor(Jobs::iterator job, std::span<const Jobs::iterator> pr
 void Scheduler::Pass() {
   std::vector<Piece> pieces;
   std::vector<Jobs::iterator> taking_part;
+  std::size_t outside = 0;  // Blocks that aren't in the store: those that aren't full yet and those this pass adds.
   const auto add = [&](Jobs::iterator job, std::size_t count) {
+    outside += BlocksFor(job->cache.length() + count) - job->cache.blocks().size();
     pieces.push_back({.tokens = std::span(job->tokens).subspan(job->cache.length(), count),
                       .cache = &job->cache,
                       .wants_scores = count == job->unread()});
+    job->read += count;
     taking_part.push_back(job);
   };
   // First the answers, which have one new token each. New prompts share the room that is left.
   std::vector<Jobs::iterator> prompts;
   for (auto job = running_.begin(); job != running_.end(); ++job) {
     store_.Continue(job->tokens, job->cache);  // Others may have read some of its text in the last pass.
+    outside += job->cache.blocks().size() - job->cache.length() / KvBlock::kTokens;
     if (job->unread() == 1) {
       add(job, 1);
     } else {
@@ -182,6 +194,8 @@ void Scheduler::Pass() {
   }
   if (pieces.empty()) return;
 
+  // Forget old text, but only as much as this pass needs the memory for.
+  store_.ShrinkTo(blocks_ - outside);
   model_.Forward(pieces, compute_, scores_);
   std::span<const float> scores = scores_;
   for (const auto job : taking_part) {
@@ -191,13 +205,14 @@ void Scheduler::Pass() {
     scores = scores.subspan(model_.config().vocab_size);
     const bool is_last = job->is_end(token) || job->left == 1;
     const std::shared_ptr<Answer> answer = job->answer.lock();
+    const std::size_t known = job->tokens.size() - job->read;
     if (is_last) {
       running_.erase(job);
     } else {
       --job->left;
       job->tokens.push_back(token);
     }
-    if (answer) answer->Add(token, is_last);
+    if (answer) answer->Add(token, is_last, known);
   }
 }
 

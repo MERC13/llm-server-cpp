@@ -3,8 +3,14 @@
 #include <algorithm>
 
 namespace llm {
+namespace {
 
 constexpr std::size_t kSize = KvBlock::kTokens;
+
+// The store itself holds each of its blocks once.
+bool IsInUse(const std::shared_ptr<KvBlock>& block) { return block.use_count() > 1; }
+
+}  // namespace
 
 BlockStore::Key BlockStore::KeyOf(std::span<const int> text, KvCache& cache, std::size_t block) {
   const std::span<const int> tokens = text.subspan(block * kSize, kSize);
@@ -32,19 +38,21 @@ void BlockStore::Keep(std::span<const int> text, KvCache& cache) {
   }
 }
 
-bool BlockStore::ShrinkTo(std::size_t most) {
-  if (blocks_.size() <= most) return true;
-  const std::size_t excess = blocks_.size() - most;
+std::size_t BlockStore::in_use() const {
+  return static_cast<std::size_t>(std::ranges::count_if(blocks_, [](const auto& entry) { return IsInUse(entry.second); }));
+}
+
+void BlockStore::ShrinkTo(std::size_t most) {
+  if (blocks_.size() <= most) return;
   std::vector<decltype(blocks_)::iterator> unused;
   for (auto entry = blocks_.begin(); entry != blocks_.end(); ++entry) {
-    if (entry->second.use_count() == 1) unused.push_back(entry);
+    if (!IsInUse(entry->second)) unused.push_back(entry);
   }
-  if (unused.size() < excess) return false;
   // Every use of a block also uses those before it. If they were last used at the same time, the later block
   // goes first. So no block stays behind that can't be found any more.
   std::ranges::sort(unused, {}, [](const auto entry) { return std::pair(entry->second->last_used, ~entry->second->id); });
-  for (const auto entry : std::span(unused).first(excess)) blocks_.erase(entry);
-  return true;
+  const std::size_t count = std::min(unused.size(), blocks_.size() - most);
+  for (const auto entry : std::span(unused).first(count)) blocks_.erase(entry);
 }
 
 }  // namespace llm

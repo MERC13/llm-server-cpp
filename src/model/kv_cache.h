@@ -53,6 +53,11 @@ class KvCache {
     blocks_.push_back(std::move(block));
   }
 
+  void Clear() {
+    blocks_.clear();
+    length_ = 0;
+  }
+
   // One head's keys or values for the token at this position and for those after it in its block.
   std::span<float> Keys(std::size_t layer, std::size_t head, std::size_t position) {
     return Rows(2 * layer * heads_ + head, position);

@@ -124,9 +124,12 @@ class Server::Implementation {
 
  private:
   struct Usage {
-    std::size_t prompt, answer;
+    std::size_t prompt, answer, known;
     json ToJson() const {
-      return {{"prompt_tokens", prompt}, {"completion_tokens", answer}, {"total_tokens", prompt + answer}};
+      return {{"prompt_tokens", prompt},
+              {"completion_tokens", answer},
+              {"total_tokens", prompt + answer},
+              {"prompt_tokens_details", {{"cached_tokens", known}}}};
     }
   };
   struct Outcome {
@@ -224,7 +227,7 @@ class Server::Implementation {
     base["choices"] = {{{"index", 0},
                         {"message", {{"role", "assistant"}, {"content", text}}},
                         {"finish_reason", outcome.finish_reason}}};
-    base["usage"] = Usage{prompt, outcome.tokens}.ToJson();
+    base["usage"] = Usage{prompt, outcome.tokens, answer->known()}.ToJson();
     Send(response, base);
   }
 
@@ -249,7 +252,7 @@ class Server::Implementation {
       if (include_usage) {
         json chunk = base;
         chunk["choices"] = json::array();
-        chunk["usage"] = Usage{prompt, outcome.tokens}.ToJson();
+        chunk["usage"] = Usage{prompt, outcome.tokens, answer.known()}.ToJson();
         send(chunk.dump());
       }
       send("[DONE]");

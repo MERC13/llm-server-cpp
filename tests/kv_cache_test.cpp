@@ -99,6 +99,10 @@ TEST(KvCache, HasALimitForSharedBlocksToo) {
   EXPECT_THROW(cache.Append(full.blocks()[1]), std::length_error);
   EXPECT_EQ(cache.length(), kSize);
   EXPECT_EQ(cache.Append(kSize - 1), kSize);
+  cache.Clear();
+  EXPECT_EQ(cache.length(), 0u);
+  EXPECT_EQ(cache.Append(1), 0u);
+  EXPECT_EQ(cache.blocks().size(), 1u);
 }
 
 TEST(KvCache, HasASeparatePlaceForEveryNumber) {
@@ -186,16 +190,16 @@ TEST(BlockStore, ForgetsWhatWasUsedLeastRecently) {
     texts.back()[0] = 90 + n;
     Known(store, texts.back());
   }
-  EXPECT_TRUE(store.ShrinkTo(6));
+  store.ShrinkTo(6);
   EXPECT_EQ(Known(store, texts[0]), 2 * kSize);  // Now the second one is the oldest.
-  EXPECT_TRUE(store.ShrinkTo(5));
+  store.ShrinkTo(5);
   EXPECT_EQ(store.size(), 5u);
   // Of its two blocks, the second one had to go, because it can't be found without the first.
   llm::KvCache cache(Config(), 64);
   store.Continue(texts[1], cache);
   EXPECT_EQ(cache.length(), kSize);
-  EXPECT_TRUE(store.ShrinkTo(2));
-  EXPECT_FALSE(store.ShrinkTo(0));  // `cache` still uses a block.
+  store.ShrinkTo(2);
+  EXPECT_EQ(store.size(), 2u);
 }
 
 TEST(BlockStore, NeverForgetsWhatIsInUse) {
@@ -207,19 +211,21 @@ TEST(BlockStore, NeverForgetsWhatIsInUse) {
     Known(store, text, cache);
     Known(store, other);  // Newer, but nobody uses its second and third block any more.
     EXPECT_EQ(store.size(), 5u);
-    EXPECT_FALSE(store.ShrinkTo(2));
-    EXPECT_EQ(store.size(), 5u);  // Forgetting some would not have helped.
-    EXPECT_TRUE(store.ShrinkTo(3));
+    EXPECT_EQ(store.in_use(), 3u);
+    store.ShrinkTo(4);
+    EXPECT_EQ(store.size(), 4u);
+    store.ShrinkTo(2);
+    EXPECT_EQ(store.size(), 3u);
     EXPECT_TRUE(IsRight(text, cache));
     EXPECT_EQ(Known(store, text), 2 * kSize);
   }
-  EXPECT_TRUE(store.ShrinkTo(0));
+  EXPECT_EQ(store.in_use(), 0u);
+  store.ShrinkTo(0);
   EXPECT_EQ(Known(store, text), 0u);
 }
 
-// Many texts that start alike, with a small store. A list of everything that was read since its blocks were
-// last forgotten isn't available from outside, so this checks what must always hold: the numbers belong to
-// the text, what a cache uses stays, and a block never outlives the one before it.
+// Many texts that start alike, with a small store. The numbers in a cache must always belong to its text, and
+// what a cache uses must stay.
 TEST(BlockStore, StaysRightInARandomOrder) {
   std::mt19937 random(1);
   const auto pick = [&](std::size_t count) { return std::uniform_int_distribution<std::size_t>(0, count - 1)(random); };
@@ -229,7 +235,7 @@ TEST(BlockStore, StaysRightInARandomOrder) {
     llm::KvCache cache{Config(), Config().max_tokens};
   };
   std::vector<Reader> readers;
-  std::size_t shared = 0, refused = 0;
+  std::size_t shared = 0, kept = 0;
   for (int step = 0; step < 20'000; ++step) {
     const std::size_t action = pick(10);
     if (action == 0 && readers.size() < 6) {
@@ -240,7 +246,10 @@ TEST(BlockStore, StaysRightInARandomOrder) {
     } else if (action == 1 && !readers.empty()) {
       readers.erase(readers.begin() + static_cast<std::ptrdiff_t>(pick(readers.size())));
     } else if (action == 2) {
-      refused += !store.ShrinkTo(pick(12));
+      const std::size_t most = pick(12), before = store.size(), in_use = store.in_use();
+      store.ShrinkTo(most);
+      ASSERT_EQ(store.size(), std::min(before, std::max(most, in_use)));
+      kept += in_use > most;
     } else if (!readers.empty()) {
       Reader& reader = readers[pick(readers.size())];
       const std::size_t before = reader.cache.length();
@@ -253,9 +262,7 @@ TEST(BlockStore, StaysRightInARandomOrder) {
     }
   }
   EXPECT_GT(shared, 10'000u);
-  EXPECT_GT(refused, 100u);
-  readers.clear();
-  EXPECT_TRUE(store.ShrinkTo(0));
+  EXPECT_GT(kept, 100u);
 }
 
 }  // namespace

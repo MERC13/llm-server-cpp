@@ -24,11 +24,12 @@ class BlockStore {
   // used. Where a block with the same text is known already, the cache uses that one from now on.
   void Keep(std::span<const int> text, KvCache& cache);
 
-  // Forgets the blocks that were used least recently until there are only `most`. If too many are still in
-  // use by a cache, it forgets none and returns false.
-  bool ShrinkTo(std::size_t most);
+  // Forgets the blocks that were used least recently until there are only `most`, or all that are left are in
+  // use by a cache.
+  void ShrinkTo(std::size_t most);
 
   std::size_t size() const { return blocks_.size(); }  // In blocks.
+  std::size_t in_use() const;                          // How many of them are used by a cache.
 
  private:
   // The block before it, which stands for all the text up to there, and the tokens of the block itself.

@@ -196,15 +196,31 @@ class RoomyServerTest : public ServerTest {
 TEST_F(ServerTest, AnswersLikeHuggingFace) {
   int answers = 0;
   const std::int64_t start = std::time(nullptr);
+  // The text of all requests so far. What a new one has in common with any of them is in memory, in blocks of 16.
+  std::vector<std::vector<int>> texts;
+  std::size_t most_known = 0;
+  const auto usage_of = [&](const json& expected, std::size_t tokens) {
+    const std::vector<int> prompt = expected["prompt"];
+    std::size_t known = 0;
+    for (const std::vector<int>& text : texts) {
+      const auto [ours, theirs] = std::ranges::mismatch(std::span(prompt).first(prompt.size() - 1), text);
+      known = std::max(known, static_cast<std::size_t>(theirs - text.begin()) / 16 * 16);
+    }
+    most_known = std::max(most_known, known);
+    texts.push_back(prompt);
+    for (const int token : expected["tokens"]) texts.back().push_back(token);
+    if (expected["finish_reason"] == "length") texts.back().pop_back();  // The model never read the last one.
+    return json{{"prompt_tokens", prompt.size()},
+                {"completion_tokens", tokens},
+                {"total_tokens", prompt.size() + tokens},
+                {"prompt_tokens_details", {{"cached_tokens", known}}}};
+  };
   for (const auto& expected : ExpectedChats()) {
     if (!expected.contains("tokens")) continue;
     const bool stops = expected["finish_reason"] == "stop";
     // The token that ends an answer is generated too, but it has no text.
     const std::size_t tokens = expected["tokens"].size() + (stops ? 1 : 0);
-    const json usage = {{"prompt_tokens", expected["prompt"].size()},
-                        {"completion_tokens", tokens},
-                        {"total_tokens", expected["prompt"].size() + tokens}};
-
+    json usage = usage_of(expected, tokens);
     const json answer = Post(kChat, {{"messages", expected["messages"]}});
     EXPECT_EQ(answer["object"], "chat.completion");
     EXPECT_GE(answer["created"], start);
@@ -216,6 +232,7 @@ TEST_F(ServerTest, AnswersLikeHuggingFace) {
     EXPECT_EQ(answer["choices"][0]["message"], (json{{"role", "assistant"}, {"content", expected["text"]}}));
     EXPECT_EQ(answer["choices"][0]["finish_reason"], expected["finish_reason"]);
 
+    usage = usage_of(expected, tokens);
     const auto events = Stream({{"messages", expected["messages"]}, {"stream_options", {{"include_usage", true}}}});
     ASSERT_GE(events.size(), 4u);
     std::string text;
@@ -249,6 +266,7 @@ TEST_F(ServerTest, AnswersLikeHuggingFace) {
     EXPECT_TRUE(answer["id"].get<std::string>().ends_with("-" + std::to_string(++answers))) << answer["id"];
     EXPECT_TRUE(events[0]["id"].get<std::string>().ends_with("-" + std::to_string(++answers))) << events[0]["id"];
   }
+  EXPECT_GE(most_known, 32u);
 }
 
 TEST_F(ServerTest, StopsAtTheRequestedLength) {
@@ -272,7 +290,10 @@ TEST_F(ServerTest, UsesTheLastTokenThereIsRoomFor) {
     return json{{"messages", {{{"role", "system"}, {"content", ""}}, {{"role", "user"}, {"content", std::string(letters, 'a')}}}}};
   };
   const std::size_t others = Post(kChat, chat(1))["usage"]["prompt_tokens"].get<std::size_t>() - 1;
-  EXPECT_EQ(Post(kChat, chat(63 - others))["usage"], (json{{"prompt_tokens", 63}, {"completion_tokens", 1}, {"total_tokens", 64}}));
+  const json usage = Post(kChat, chat(63 - others))["usage"];
+  EXPECT_EQ(usage["prompt_tokens"], 63);
+  EXPECT_EQ(usage["completion_tokens"], 1);
+  EXPECT_EQ(usage["total_tokens"], 64);
   const json error = Post(kChat, chat(64 - others), 400)["error"];
   EXPECT_EQ(error["message"], "the model can handle 64 tokens, but the prompt has 64 and the answer may have 1");
 }
@@ -380,6 +401,20 @@ TEST_F(ServerTest, ManyClientsGetTheirOwnAnswers) {
 
 TEST_F(RoomyServerTest, LimitsAnswersWhenTheClientDoesNot) {
   EXPECT_EQ(Post(kChat, {{"messages", long_chat_}})["usage"]["completion_tokens"], 1024);
+}
+
+// Has space for 10,000 tokens, but one request can only use some of it.
+class LimitedServerTest : public RoomyServerTest {
+ protected:
+  LimitedServerTest() : RoomyServerTest({.scheduler = {.each = 100}}) {}
+};
+
+TEST_F(LimitedServerTest, LimitsWhatOneRequestCanUse) {
+  EXPECT_EQ(Post(kChat, {{"messages", long_chat_}})["usage"]["total_tokens"], 100);
+  const std::size_t prompt = ExpectedChats().back()["prompt"].size();
+  EXPECT_EQ(Post(kChat, {{"messages", long_chat_}, {"max_tokens", 100 - prompt}})["usage"]["total_tokens"], 100);
+  const json error = Post(kChat, {{"messages", long_chat_}, {"max_tokens", 101 - prompt}}, 400)["error"];
+  EXPECT_EQ(error["message"].get<std::string>().substr(0, 30), "one request can use 100 tokens");
 }
 
 TEST_F(RoomyServerTest, SendsTextAsSoonAsItIsKnown) { StartAndLeave(); }
@@ -625,6 +660,32 @@ TEST(ServerProgram, RunsUntilItIsToldToStop) {
   EXPECT_EQ(memory_options, fixed);
 }
 
+TEST(ServerProgram, CanBeToldNotToShare) {
+  const Deadline deadline;
+  const std::string folder = kTinyModel.string();
+  const std::string chat = json{{"messages", ExpectedChats().back()["messages"]}, {"max_tokens", 1}}.dump();
+  for (const std::string sharing : {"", "on", "off"}) {
+    std::vector<const char*> command = {"llm-server", folder.c_str(), "--threads", "1", "--port", "0"};
+    if (!sharing.empty()) command.insert(command.end(), {"--sharing", sharing.c_str()});
+    Ready ready;
+    std::ostream out(&ready);
+    std::ostringstream error;
+    auto text = ready.text();
+    std::thread program([&] { llm::RunServer(command, out, error); });
+    const std::string address = text.get();
+    httplib::Client client("127.0.0.1", std::stoi(address.substr(address.rfind(':') + 1)));
+    client.Post(kChat, chat, kJson);
+    const httplib::Result second = client.Post(kChat, chat, kJson);
+    EXPECT_TRUE(second);
+    if (second) {
+      const json known = json::parse(second->body)["usage"]["prompt_tokens_details"]["cached_tokens"];
+      EXPECT_EQ(known > 0, sharing != "off") << sharing << ": " << known;
+    }
+    pthread_kill(program.native_handle(), SIGTERM);
+    program.join();
+  }
+}
+
 // The request that never ends would keep the server from stopping for 5 seconds.
 TEST(ServerProgram, EndsAtOnceWhenItIsToldTwice) {
   const auto tell_twice = [] {
@@ -667,6 +728,7 @@ TEST(ServerProgram, ExplainsWrongArguments) {
       {{folder.c_str(), "--threads", "0"}, "0 is not between 1 and 256"},
       {{folder.c_str(), "--stats", "1"}, "there is no option called '--stats'"},
       {{folder.c_str(), "--host", ""}, "--host needs a value"},
+      {{folder.c_str(), "--sharing", "yes"}, "--sharing is either on or off, not yes"},
       {{folder.c_str(), "--host", "not an address"}, "cannot listen on not an address:8080"},
       {{"/nowhere"}, "/nowhere"},
   };

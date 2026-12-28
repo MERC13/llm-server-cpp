@@ -2,13 +2,16 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <functional>
 #include <iterator>
 #include <list>
 #include <map>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -54,6 +57,22 @@ std::string Problem(llm::Answer& answer) {
   }
   return "";
 }
+
+// Every list of floats for the model's math is allocated with an alignment. The function at the end of this file
+// counts those that have the size of one memory block.
+std::atomic<std::size_t> block_bytes = 0, blocks_now = 0, blocks_most = 0;
+
+class CountBlocks {
+ public:
+  explicit CountBlocks(const llm::ModelConfig& config) {
+    blocks_now = blocks_most = 0;
+    block_bytes = config.layers * 2 * config.kv_size() * llm::KvBlock::kTokens * sizeof(float);
+  }
+  ~CountBlocks() { block_bytes = 0; }
+  CountBlocks(const CountBlocks&) = delete;
+  CountBlocks& operator=(const CountBlocks&) = delete;
+  std::size_t most() const { return blocks_most; }
+};
 
 class SchedulerTest : public testing::Test {
  protected:
@@ -459,6 +478,50 @@ TEST_F(SharingTest, ForgetsTheOldestTextWhenItNeedsTheMemory) {
   EXPECT_EQ(PassesFor(scheduler, Text(2, 31)), 11u);
 }
 
+// Memory for 4 blocks again. The second request sets aside all of them, but its answer is short.
+TEST_F(SharingTest, ForgetsNothingForMemoryThatIsOnlySetAside) {
+  llm::Scheduler scheduler(model_, compute_, {.tokens = 64});
+  EXPECT_EQ(PassesFor(scheduler, Text(1, 31)), 11u);
+  EXPECT_EQ(All(*scheduler.Start({5}, 63, [](int) { return true; })).size(), 1u);
+  EXPECT_EQ(PassesFor(scheduler, Text(1, 31)), 5u);
+}
+
+// Memory for 4 blocks. One holds text that c knows, but c has to wait, because b sets aside all of them. While b
+// fills them, c must not hold on to that text.
+TEST_F(SharingTest, WaitsWithoutHoldingOnToMemory) {
+  const CountBlocks blocks(model_.config());
+  llm::Scheduler scheduler(model_, compute_, {.tokens = 64});
+  All(*scheduler.Start(Text(1, 31), 1, never_ends));
+  const auto b = StartAndHold(scheduler, 'b', 63);
+  const auto c = Start(scheduler, 'c', Text(1, 31), 17);
+  go_on_.release();
+  for (const auto& answer : {b, c}) All(*answer);
+  EXPECT_EQ(order_, std::string(63, 'b') + std::string(17, 'c'));
+  EXPECT_EQ(blocks.most(), 4u);
+}
+
+// Whatever happens, there are never more blocks than fit in the memory, and all of it gets used.
+TEST_F(SharingTest, NeverTakesMoreMemoryThanItMay) {
+  for (const bool sharing : {true, false}) {
+    std::mt19937 random(5);
+    const auto pick = [&](std::size_t count) { return std::uniform_int_distribution<std::size_t>(0, count - 1)(random); };
+    const CountBlocks blocks(model_.config());
+    llm::Scheduler scheduler(model_, compute_, {.running = 6, .tokens = 160, .sharing = sharing});
+    std::list<std::shared_ptr<llm::Answer>> open;
+    for (int n = 0; n < 400; ++n) {
+      std::vector<int> prompt = Text(static_cast<int>(pick(4)), 1 + pick(36));
+      const std::size_t count = 1 + pick(63 - prompt.size());
+      open.push_back(scheduler.Start(std::move(prompt), count, never_ends));
+      if (pick(5) == 0) open.erase(std::next(open.begin(), static_cast<std::ptrdiff_t>(pick(open.size()))));
+      while (open.size() > pick(12)) {
+        All(*open.front());
+        open.pop_front();
+      }
+    }
+    EXPECT_EQ(blocks.most(), 10u) << sharing;
+  }
+}
+
 TEST_F(SharingTest, LimitsWhatOneRequestCanSetAside) {
   llm::Scheduler scheduler(model_, compute_, {.tokens = 0, .each = 40});
   EXPECT_EQ(All(*scheduler.Start(Text(1, 30), 10, never_ends)).size(), 10u);
@@ -468,6 +531,19 @@ TEST_F(SharingTest, LimitsWhatOneRequestCanSetAside) {
   } catch (const std::invalid_argument& problem) {
     EXPECT_STREQ(problem.what(), "one request can use 40 tokens, but the prompt has 30 and the answer may have 11");
   }
+}
+
+TEST_F(SharingTest, SaysHowMuchWasKnown) {
+  llm::Scheduler scheduler(model_, compute_, {});
+  const auto known = [&](const std::vector<int>& prompt) {
+    const auto answer = scheduler.Start(prompt, 5, never_ends);
+    All(*answer);
+    return answer->known();
+  };
+  EXPECT_EQ(known(Text(1, 33)), 0u);
+  EXPECT_EQ(known(Text(1, 33)), 32u);
+  EXPECT_EQ(known(Text(1, 32)), 16u);
+  EXPECT_EQ(known(Text(1, 10)), 0u);
 }
 
 // Requests with many starts in common arrive and leave at random, with so little memory that text is forgotten
@@ -500,3 +576,18 @@ TEST_F(SharingTest, NeverChangesAnAnswer) {
 }
 
 }  // namespace
+
+void* operator new(std::size_t size, std::align_val_t alignment) {
+  if (size == block_bytes) blocks_most = std::max<std::size_t>(blocks_most, ++blocks_now);
+  const auto step = static_cast<std::size_t>(alignment);
+  void* memory = std::aligned_alloc(step, (size + step - 1) / step * step);
+  if (memory == nullptr) throw std::bad_alloc();
+  return memory;
+}
+
+void operator delete(void* memory, std::size_t size, std::align_val_t /*alignment*/) noexcept {
+  if (size == block_bytes) --blocks_now;
+  std::free(memory);
+}
+
+void operator delete(void* memory, std::align_val_t /*alignment*/) noexcept { std::free(memory); }
