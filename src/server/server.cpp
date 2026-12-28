@@ -49,9 +49,10 @@ class Server::Implementation {
     http_.set_tcp_nodelay(true);  // Otherwise the system holds back small pieces of text.
     // By default, two servers could share one port, and each would get some of the requests.
     http_.set_socket_options([](socket_t socket) { httplib::set_socket_opt(socket, SOL_SOCKET, SO_REUSEADDR, 1); });
-    http_.Post("/v1/chat/completions", Reading([this](const auto& in, std::string body, auto& out) {
-      Chat(in, std::move(body), out);
-    }));
+    http_.Post("/v1/chat/completions",
+               Reading([this](const httplib::Request& in, std::string body, httplib::Response& out) {
+                 Chat(in, std::move(body), out);
+               }));
     http_.Post("/tokenize", Reading([this](const auto&, std::string body, auto& out) {
       const auto encode = [&] { return tokenizer_.Encode(ParseTokenizeRequest(std::exchange(body, {}))); };
       Send(out, {{"tokens", reader_.Run(encode)}});

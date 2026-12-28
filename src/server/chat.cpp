@@ -86,7 +86,7 @@ void CheckOptions(const json& request) {
 void AllowOnly(const std::set<std::string>& names, const json& object, const std::string& what) {
   for (const auto& [name, value] : object.items()) {
     if (!names.contains(name) && !value.empty()) {
-      throw std::invalid_argument("this server does not support " + what + " with " + name);
+      throw std::invalid_argument(std::string("this server does not support ").append(what + " with ").append(name));
     }
   }
 }

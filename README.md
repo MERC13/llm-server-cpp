@@ -23,7 +23,7 @@ curl -N localhost:8080/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "Say hi."}], "stream": true}'
 ```
 
-It always picks the likeliest token and answers one request at a time. Options that would change the answer, such as `temperature` or `tools`, give an error instead of being ignored.
+It always picks the likeliest token and answers one request at a time. Options it doesn't support, such as `tools` or a `temperature` above 0, give an error instead of being ignored.
 
 ## How it's checked
 
