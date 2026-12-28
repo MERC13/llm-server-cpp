@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -18,8 +19,13 @@ namespace {
 
 constexpr std::size_t kSize = llm::KvBlock::kTokens;
 
+// The tiny model, but for texts as long as one request to the server can have by default.
 const llm::ModelConfig& Config() {
-  static const llm::ModelConfig config = llm::ParseConfig(ReadFile(kTinyModel / "config.json"));
+  static const llm::ModelConfig config = [] {
+    llm::ModelConfig tiny = llm::ParseConfig(ReadFile(kTinyModel / "config.json"));
+    tiny.max_tokens = 8256;
+    return tiny;
+  }();
   return config;
 }
 
@@ -106,12 +112,13 @@ TEST(KvCache, HasALimitForSharedBlocksToo) {
 }
 
 TEST(KvCache, HasASeparatePlaceForEveryNumber) {
-  llm::KvCache cache(Config(), 40);
-  cache.Append(40);
+  const std::size_t length = Config().max_tokens - 5;
+  llm::KvCache cache(Config(), length);
+  cache.Append(length);
   const auto for_each = [&](const auto& use) {
-    float number = 0.0f;
+    float number = 0.0f;  // Up to about 260,000, which is exact in 32 bits.
     for (std::size_t layer = 0; layer < Config().layers; ++layer) {
-      for (std::size_t n = 0; n < 40 * Config().kv_heads; ++n) {
+      for (std::size_t n = 0; n < length * Config().kv_heads; ++n) {
         const std::size_t head = n % Config().kv_heads, position = n / Config().kv_heads;
         for (const std::span<float> all : {cache.Keys(layer, head, position), cache.Values(layer, head, position)}) {
           // Up to the end of the block, so that one head's part of a block can be used as a matrix.
@@ -133,11 +140,22 @@ TEST(BlockStore, FindsAsMuchAsItKnows) {
   EXPECT_EQ(Known(store, text), 3 * kSize);
   EXPECT_EQ(Known(store, Text(4 * kSize)), 3 * kSize);
   EXPECT_EQ(store.size(), 4u);
-  for (std::size_t n = 0; n < 3 * kSize; ++n) {
+}
+
+// The real model has 151,936 tokens, so any part of a number can be the one that differs. What comes after it is
+// the same, but doesn't mean the same any more.
+TEST(BlockStore, TellsAlmostEqualTextsApart) {
+  llm::BlockStore store;
+  const std::vector<int> text = Text(30 * kSize + 5);
+  Known(store, text);
+  for (std::size_t n = 0; n < 30 * kSize; n += 7) {
     std::vector<int> other = text;
-    other[n] = 99;
+    other[n] ^= std::array{0x400, 0x1'0000, 0x100'0000}[n % 3];
     EXPECT_EQ(Known(store, other), n / kSize * kSize) << n;
   }
+  EXPECT_GT(store.size(), 1000u);
+  store.ShrinkTo(900);
+  EXPECT_EQ(store.size(), 900u);
 }
 
 // The model has to read the last token to say what comes next.

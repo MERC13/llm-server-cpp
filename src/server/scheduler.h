@@ -92,8 +92,8 @@ class Scheduler {
   void Admit();
   bool HasMemoryFor(const Job& next) const;
   void Pass();
-  // Returns whichever of these prompts reads the next block of this one's text for all that need it.
-  Jobs::iterator ReaderFor(Jobs::iterator job, std::span<const Jobs::iterator> prompts) const;
+  // Returns whichever running request reads the next block of this one's text for all that need it.
+  Jobs::iterator ReaderFor(Jobs::iterator job);
 
   const Model& model_;
   const Compute compute_;

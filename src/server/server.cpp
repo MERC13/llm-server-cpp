@@ -8,10 +8,12 @@
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #include "server/chat.h"
@@ -23,11 +25,9 @@ namespace {
 using nlohmann::json;
 
 const char* const kJson = "application/json";
-// Several times as much as a text that fills the model's whole context.
-constexpr std::size_t kLargestBody = std::size_t{1} << 20;
-// The same for the most that one chat may use. Even with every letter escaped, such chats have about 160 kB.
-// Reading them is what takes the most memory next to the model and the text it knows.
-constexpr std::size_t kLargestChat = std::size_t{1} << 18;
+// In bytes. The longest chat that one request can have is about 55 kB of ordinary text, and about 160 kB if every
+// letter is escaped. A text of digits takes 240 times its size in memory while it's turned into tokens.
+constexpr std::size_t kLongestText = std::size_t{1} << 17, kLargestBody = std::size_t{1} << 18;
 // Used if the client sets no limit. Memory for the whole answer is set aside before it starts.
 constexpr std::size_t kDefaultAnswer = 1024;
 // Requests that can be received or refused while all the places are taken. Each one takes a thread.
@@ -63,6 +63,10 @@ class Place {
 
 void Send(httplib::Response& response, const json& body) { response.set_content(body.dump(), kJson); }
 
+void CheckText(std::size_t size) {
+  if (size > kLongestText) throw TooLarge("the request has more than " + std::to_string(kLongestText) + " bytes of text");
+}
+
 json Problem(const std::string& message, bool clients_fault) {
   return {{"error", {{"message", message}, {"type", clients_fault ? "invalid_request_error" : "server_error"}}}};
 }
@@ -94,12 +98,17 @@ class Server::Implementation {
     http_.set_keep_alive_parking(true);
     http_.new_task_queue = [threads = places_ + kMoreRequests] { return new httplib::ThreadPool(threads); };
     http_.Post("/v1/chat/completions",
-               Reading(kLargestChat, [this](const httplib::Request& in, std::string body, httplib::Response& out) {
+               Receiving([this](const httplib::Request& in, std::string body, httplib::Response& out) {
                  Chat(in, std::move(body), out);
                }));
-    http_.Post("/tokenize", Reading(kLargestBody, [this](const auto&, std::string body, auto& out) {
-      const auto encode = [&] { return tokenizer_.Encode(ParseTokenizeRequest(std::exchange(body, {}))); };
-      Send(out, {{"tokens", reader_.Run(encode)}});
+    http_.Post("/tokenize", Receiving([this](const auto&, std::string body, auto& out) {
+      const Place place(taken_, places_);
+      const auto encode = [&] {
+        const std::string text = ParseTokenizeRequest(std::exchange(body, {}));
+        CheckText(text.size());
+        return json{{"tokens", tokenizer_.Encode(text)}}.dump();
+      };
+      out.set_content(Read(encode), kJson);
     }));
     http_.Get("/v1/models", [this](const auto&, auto& out) {
       Send(out, {{"object", "list"}, {"data", {{{"id", name_}, {"object", "model"}, {"owned_by", "llm-server"}}}}});
@@ -107,7 +116,10 @@ class Server::Implementation {
     http_.Get("/health", [](const auto&, auto& out) { Send(out, {{"status", "ok"}}); });
     // For errors that the HTTP library finds, such as an unknown address.
     http_.set_error_handler([](const auto&, auto& out) {
-      if (out.body.empty()) Send(out, Problem(httplib::status_message(out.status), true));
+      if (!out.body.empty()) return;
+      const bool too_large = out.status == httplib::StatusCode::PayloadTooLarge_413;
+      Send(out, Problem(too_large ? "the request has more than " + std::to_string(kLargestBody) + " bytes"
+                                  : httplib::status_message(out.status), true));
     });
   }
 
@@ -147,14 +159,13 @@ class Server::Implementation {
 
   // Reads the body for `handler` and turns errors into an answer that says what's wrong. If the library
   // read the body, it would refuse long ones from clients that don't say they send JSON, such as curl.
-  httplib::Server::HandlerWithContentReader Reading(std::size_t most, Handler handler) {
-    return [this, most, handler = std::move(handler)](const httplib::Request& request, httplib::Response& response,
-                                          const httplib::ContentReader& read) {
+  httplib::Server::HandlerWithContentReader Receiving(Handler handler) {
+    return [this, handler = std::move(handler)](const httplib::Request& request, httplib::Response& response,
+                                                const httplib::ContentReader& read) {
       try {
         if (request.is_multipart_form_data()) throw std::invalid_argument("the request must be JSON, not a form");
         std::string body;
         const bool complete = read([&](const char* data, std::size_t size) {
-          if (size > most - body.size()) throw TooLarge("the request has more than " + std::to_string(most) + " bytes");
           body.append(data, size);
           return !stopping_;  // A slow client must not keep the server from stopping.
         });
@@ -174,6 +185,15 @@ class Server::Implementation {
         Send(response, Problem(problem.what(), false));
       }
     };
+  }
+
+  // Runs a job that turns a request into tokens, after those that came before it.
+  template <typename Job>
+  std::invoke_result_t<Job> Read(const Job& job) {
+    return reader_.Run([&] {
+      if (stopping_) throw std::runtime_error("the server is stopping");
+      return job();
+    });
   }
 
   // Passes on the answer's text piece by piece. Throws if the client leaves, the server stops, or `send`
@@ -205,8 +225,10 @@ class Server::Implementation {
     const auto place = std::make_shared<Place>(taken_, places_);
     ChatRequest chat;
     // Only the tokens stay in memory while the request waits for its turn.
-    std::vector<int> tokens = reader_.Run([&] {
+    std::vector<int> tokens = Read([&] {
       chat = ParseChatRequest(std::exchange(body, {}));
+      CheckText(std::transform_reduce(chat.messages.begin(), chat.messages.end(), std::size_t{0}, std::plus{},
+                                      [](const Message& message) { return message.content.size(); }));
       return format_.Prompt(std::exchange(chat.messages, {}));
     });
     const std::size_t prompt = tokens.size(), room = longest_ - std::min(longest_, prompt);
@@ -276,7 +298,7 @@ class Server::Implementation {
   const std::string name_;
   const Tokenizer& tokenizer_;
   const ChatFormat format_;
-  // Reading a large request and turning it into tokens takes over 100 MB for a moment, and leaves much
+  // Reading a large request and turning it into tokens takes up to 40 MB for a moment, and leaves much
   // of it behind on every thread that did it. So one thread does it for all requests.
   OneThread reader_;
   const std::size_t longest_;  // The most tokens for a prompt and its answer.

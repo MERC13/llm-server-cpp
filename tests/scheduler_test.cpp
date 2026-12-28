@@ -71,6 +71,7 @@ class CountBlocks {
   ~CountBlocks() {
     const std::lock_guard lock(mutex);
     size = 0;
+    until_failure.reset();
   }
   CountBlocks(const CountBlocks&) = delete;
   CountBlocks& operator=(const CountBlocks&) = delete;
@@ -79,11 +80,22 @@ class CountBlocks {
     const std::lock_guard lock(mutex);
     return most_blocks;
   }
-  static void Add(void* memory, std::size_t its_size) {
+  // Pretends once that there's no memory, after this many more blocks.
+  static void FailAfter(std::size_t count) {
     const std::lock_guard lock(mutex);
-    if (its_size != size) return;
+    until_failure = count;
+  }
+  // Returns whether this memory can be used.
+  static bool Add(void* memory, std::size_t its_size) {
+    const std::lock_guard lock(mutex);
+    if (its_size != size) return true;
+    if (until_failure && (*until_failure)-- == 0) {
+      until_failure.reset();
+      return false;
+    }
     blocks.insert(memory);
     most_blocks = std::max(most_blocks, blocks.size());
+    return true;
   }
   static void Remove(void* memory) {
     const std::lock_guard lock(mutex);
@@ -93,6 +105,7 @@ class CountBlocks {
  private:
   inline static std::mutex mutex;
   inline static std::size_t size = 0, most_blocks = 0;
+  inline static std::optional<std::size_t> until_failure;
   inline static std::set<void*> blocks;
 };
 
@@ -450,6 +463,32 @@ TEST_F(SharingTest, WaitsForAPromptThatEndsWithTheBlock) {
   EXPECT_EQ(order_, "a" "ab" "ac" "aa");
 }
 
+// Room for 47 tokens in each pass. After the first of them, b has just one left to read. c still leaves that to b,
+// so that nothing is read twice.
+TEST_F(SharingTest, WaitsForAPromptWithOneTokenLeft) {
+  compute_.block = 48;
+  llm::Scheduler scheduler(model_, compute_, {});
+  const auto a = StartAndHold(scheduler, 'a', 6);
+  const std::vector<int> text = Join(Text(1, 24), Text(3, 24));
+  const auto b = Start(scheduler, 'b', text, 1), c = Start(scheduler, 'c', Join(text, {5}), 1);
+  go_on_.release();
+  for (const auto& answer : {a, b, c}) All(*answer);
+  EXPECT_EQ(order_, "a" "a" "ab" "ac" "aa");
+  EXPECT_EQ(c->known(), 48u);
+}
+
+// Their second blocks are the same, but not their first ones, so neither can use what the other one reads. Each
+// pass reads one block of both.
+TEST_F(SharingTest, DoesNotWaitForSomeoneWithAnotherStart) {
+  compute_.block = 33;
+  llm::Scheduler scheduler(model_, compute_, {});
+  const auto a = StartAndHold(scheduler, 'a', 6);
+  const auto b = Start(scheduler, 'b', Join(Text(1, 16), Text(20, 18)), 1), c = Start(scheduler, 'c', Join(Text(2, 16), Text(20, 17)), 1);
+  go_on_.release();
+  for (const auto& answer : {a, b, c}) All(*answer);
+  EXPECT_EQ(order_, "a" "aa" "acb" "aa");
+}
+
 // c waits for b to read their common text. When b's client leaves, c has to read it.
 TEST_F(SharingTest, SomeoneElseGoesOnWhenTheReaderLeaves) {
   llm::Scheduler scheduler(model_, compute_, {.running = 3});
@@ -582,6 +621,22 @@ TEST_F(SharingTest, NeverTakesMoreMemoryThanItMay) {
   }
 }
 
+// b and c take part in the same pass. There's memory for b's 3 blocks but not for c's, so the pass breaks off
+// before anything is computed. Nobody may use what is in b's blocks.
+TEST_F(SharingTest, NobodyGetsTextFromAPassThatFailed) {
+  const CountBlocks blocks(model_.config());
+  compute_.block = 100;
+  llm::Scheduler scheduler(model_, compute_, {});
+  const auto a = StartAndHold(scheduler, 'a', 6);
+  const auto b = Start(scheduler, 'b', Text(1, 33), 1), c = Start(scheduler, 'c', Text(5, 33), 1);
+  CountBlocks::FailAfter(3);
+  go_on_.release();
+  for (const auto& answer : {a, b, c}) EXPECT_EQ(Problem(*answer), "std::bad_alloc");
+  const auto again = scheduler.Start(Text(1, 33), 20, never_ends);
+  EXPECT_EQ(All(*again), Alone(model_, Text(1, 33), 20, {.workers = alone_}));
+  EXPECT_EQ(again->known(), 0u);
+}
+
 TEST_F(SharingTest, LimitsWhatOneRequestCanSetAside) {
   llm::Scheduler scheduler(model_, compute_, {.tokens = 0, .each = 40});
   EXPECT_EQ(All(*scheduler.Start(Text(1, 30), 10, never_ends)).size(), 10u);
@@ -607,29 +662,37 @@ TEST_F(SharingTest, SaysHowMuchWasKnown) {
 }
 
 // Requests with many starts in common arrive and leave at random, with so little memory that text is forgotten
-// all the time. Every answer must be the one the model gives alone.
+// all the time. Every answer must be the one the model gives alone. Some texts are much longer than the tiny model
+// was made for, because a mistake can depend on how many blocks come before.
 TEST_F(SharingTest, NeverChangesAnAnswer) {
+  llm::ModelConfig config = model_.config();
+  config.max_tokens = 1000;
+  const std::string weights = ReadFile(kTinyModel / "model.safetensors");
+  const llm::Model model(config, std::as_bytes(std::span(weights)));
   std::mt19937 random(3);
   const auto pick = [&](std::size_t count) { return std::uniform_int_distribution<std::size_t>(0, count - 1)(random); };
-  for (const bool sharing : {true, false}) {
-    for (const std::size_t block : {3, 20, 48}) {
-      compute_.block = block;
-      llm::Scheduler scheduler(model_, compute_, {.running = 6, .tokens = 160, .sharing = sharing});
-      std::map<std::vector<int>, std::vector<int>> known;
-      std::list<std::tuple<std::vector<int>, std::size_t, std::shared_ptr<llm::Answer>>> open;
-      for (int n = 0; n < 150; ++n) {
-        std::vector<int> prompt = Text(static_cast<int>(pick(2)), 1 + pick(40));
-        if (pick(3) == 0) prompt[pick(prompt.size())] = static_cast<int>(pick(3));
-        const std::size_t count = 1 + pick(63 - prompt.size());
-        open.emplace_back(prompt, count, scheduler.Start(prompt, count, never_ends));
-        if (pick(5) == 0) open.erase(std::next(open.begin(), static_cast<std::ptrdiff_t>(pick(open.size()))));
-        while (open.size() > pick(12)) {
-          const auto& [text, size, answer] = open.front();
-          std::vector<int>& expected = known[text];
-          if (expected.empty()) expected = Alone(model_, text, 64 - text.size(), {.workers = alone_});
-          ASSERT_EQ(All(*answer), std::vector<int>(expected.begin(), expected.begin() + static_cast<std::ptrdiff_t>(size)));
-          open.pop_front();
-        }
+  struct Load {
+    std::size_t longest, block, requests;
+    bool sharing;
+  };
+  for (const Load& load : {Load{40, 3, 150, true}, {40, 20, 150, true}, {40, 48, 150, true}, {250, 48, 50, true}, {40, 20, 150, false}}) {
+    compute_.block = load.block;
+    llm::Scheduler scheduler(model, compute_, {.running = 6, .tokens = 4 * load.longest, .each = 500, .sharing = load.sharing});
+    std::map<std::vector<int>, std::vector<int>> known;
+    std::list<std::tuple<std::vector<int>, std::size_t, std::shared_ptr<llm::Answer>>> open;
+    for (std::size_t n = 0; n < load.requests; ++n) {
+      std::vector<int> prompt = Text(static_cast<int>(pick(2)), 1 + pick(load.longest));
+      for (int& token : prompt) token %= 41;
+      if (pick(3) == 0) prompt[pick(prompt.size())] = static_cast<int>(pick(3));
+      const std::size_t count = 1 + pick(24);
+      open.emplace_back(prompt, count, scheduler.Start(prompt, count, never_ends));
+      if (pick(5) == 0) open.erase(std::next(open.begin(), static_cast<std::ptrdiff_t>(pick(open.size()))));
+      while (open.size() > pick(12)) {
+        const auto& [text, size, answer] = open.front();
+        std::vector<int>& expected = known[text];
+        if (expected.empty()) expected = Alone(model, text, 24, {.workers = alone_});
+        ASSERT_EQ(All(*answer), std::vector<int>(expected.begin(), expected.begin() + static_cast<std::ptrdiff_t>(size)));
+        open.pop_front();
       }
     }
   }
@@ -641,7 +704,10 @@ void* operator new(std::size_t size, std::align_val_t alignment) {
   const auto step = static_cast<std::size_t>(alignment);
   void* memory = std::aligned_alloc(step, (size + step - 1) / step * step);
   if (memory == nullptr) throw std::bad_alloc();
-  CountBlocks::Add(memory, size);
+  if (!CountBlocks::Add(memory, size)) {
+    std::free(memory);
+    throw std::bad_alloc();
+  }
   return memory;
 }
 

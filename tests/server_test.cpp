@@ -20,6 +20,7 @@
 #include <ctime>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -348,26 +349,38 @@ TEST_F(ServerTest, SetsUpItsConnections) {
   for (const auto& [level, name, value] : socket_options) EXPECT_FALSE(level == SOL_SOCKET && name == SO_REUSEPORT);
 }
 
+// Reading a request takes many times its size in memory, so nobody may send more than any real chat needs.
 TEST_F(ServerTest, LimitsTheSizeOfRequests) {
-  const std::size_t limit = 1048576, rest = json{{"content", ""}}.dump().size();
-  EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest, '!')}})["tokens"], json::array());
-  EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest + 1, '!')}}, 413)["error"]["type"],
-            "invalid_request_error");
-
-  // A chat can't use as many tokens, so it can't be as long either.
-  const auto chat = [](std::size_t size) {
-    json body = {{"messages", {{{"role", "user"}, {"content", ""}}}}};
-    body["messages"][0]["content"] = std::string(size - body.dump().size(), 'a');
-    return body;
+  const std::size_t most_text = 131072, most_bytes = 262144;
+  const auto refusal = [&](const char* path, const std::string& body) {
+    const httplib::Result result = client_.Post(path, body, kJson);
+    if (!result) throw std::runtime_error("no answer: " + to_string(result.error()));
+    const json answer = json::parse(result->body);
+    if (result->status == 200) return std::string("none");
+    EXPECT_EQ(answer["error"]["type"], "invalid_request_error");
+    return std::to_string(result->status) + " " + answer["error"]["message"].get<std::string>();
   };
-  EXPECT_NE(Post(kChat, chat(262144), 400)["error"]["message"].get<std::string>().find("tokens"), std::string::npos);
-  const json error = Post(kChat, chat(262145), 413)["error"];
-  EXPECT_EQ(error["message"], "the request has more than 262144 bytes");
-  EXPECT_EQ(error["type"], "invalid_request_error");
+  const auto padded = [](const std::string& body, std::size_t size) { return body + std::string(size - body.size(), ' '); };
+  const std::string long_text = "413 the request has more than 131072 bytes of text", long_body = "413 the request has more than 262144 bytes";
+
+  const auto text = [](std::size_t size) { return json{{"content", std::string(size, '!')}}.dump(); };
+  EXPECT_EQ(refusal("/tokenize", text(most_text)), "none");
+  EXPECT_EQ(refusal("/tokenize", text(most_text + 1)), long_text);
+  EXPECT_EQ(refusal("/tokenize", padded(text(1), most_bytes)), "none");
+  EXPECT_EQ(refusal("/tokenize", padded(text(1), most_bytes + 1)), long_body);
+
+  // The text of all messages counts. Even this much is far too long for the model.
+  const auto chat = [](std::size_t size) {
+    const json half = {{"role", "user"}, {"content", std::string(size / 2, 'a')}};
+    const json rest = {{"role", "assistant"}, {"content", std::string(size - size / 2, 'a')}};
+    return json{{"messages", {half, rest}}}.dump();
+  };
+  EXPECT_NE(refusal(kChat, chat(most_text)).find("400 the model can handle 64 tokens"), std::string::npos) << refusal(kChat, chat(most_text));
+  EXPECT_EQ(refusal(kChat, chat(most_text + 1)), long_text);
+  EXPECT_EQ(refusal(kChat, padded(json{{"messages", ExpectedChats().back()["messages"]}}.dump(), most_bytes)), "none");
+  EXPECT_EQ(refusal(kChat, padded(chat(2), most_bytes + 1)), long_body);
   Post("/tokenize", {{"content", "!"}});  // What was left of the last request isn't taken for a new one.
 }
-
-// Without being told otherwise, curl says that it sends a form. The HTTP library limits those to 8 KB.
 TEST_F(ServerTest, DoesNotNeedToBeToldThatItGetsJson) {
   const std::string body = json{{"content", std::string(20000, 'a')}}.dump();
   const httplib::Result form = client_.Post("/tokenize", body, "application/x-www-form-urlencoded");
@@ -474,6 +487,7 @@ TEST_F(SmallServerTest, SaysRightAwayThatItIsBusy) {
     EXPECT_NE(error["message"].get<std::string>().find("busy"), std::string::npos) << error;
   }
   Post(kChat, 5, 503);  // It doesn't even look at the request.
+  Post("/tokenize", {{"content", "a"}}, 503);  // This takes as much memory as reading a chat.
   server_.Stop();
 }
 
@@ -596,12 +610,27 @@ TEST_F(ServerTest, StopsAlthoughAClientIsStillSending) {
   {
     llm::Server server("second", model_, tokenizer_, {.workers = workers}, {});
     const auto connection = std::make_shared<Connection>(
-        server.Start("127.0.0.1", 0), "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n{");
+        server.Start("127.0.0.1", 0), "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: 200000\r\n\r\n{");
     client = std::jthread([connection] {
       while (connection->Send("x")) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }  // Waits until the server has stopped. If it doesn't, the deadline ends the test.
+}
+
+// The server reads one of these after the other, and each takes a while. The tiny tokenizer has no digits, so the
+// answers are short.
+TEST_F(ServerTest, DropsWhatItHasNotReadYetWhenItStops) {
+  const std::string body = json{{"content", std::string(40000, '1')}}.dump();
+  const std::string request =
+      "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  std::vector<std::unique_ptr<Connection>> clients(12);
+  for (auto& client : clients) client = std::make_unique<Connection>(port_, request);
+  EXPECT_EQ(clients.front()->ReceiveStatus(), "HTTP/1.1 200");
+  server_.Stop();
+  std::map<std::string, int> found;
+  for (std::size_t n = 1; n < clients.size(); ++n) ++found[clients[n]->ReceiveStatus()];
+  EXPECT_GT(found["HTTP/1.1 500"], 0) << json(found);
 }
 
 TEST_F(ServerTest, RefusesATokenizerWithMoreTokensThanTheModel) {
@@ -668,7 +697,7 @@ TEST(ServerProgram, RunsUntilItIsToldToStop) {
     EXPECT_EQ(error.str(), "");
   }
   const std::lock_guard lock(options_mutex);
-  const std::set<std::pair<int, int>> fixed = {{M_MMAP_THRESHOLD, 262144}, {M_TRIM_THRESHOLD, 262144}};
+  const std::set<std::pair<int, int>> fixed = {{M_MMAP_THRESHOLD, 262144}, {M_TRIM_THRESHOLD, 262144}, {M_ARENA_MAX, 1}};
   EXPECT_EQ(memory_options, fixed);
 }
 

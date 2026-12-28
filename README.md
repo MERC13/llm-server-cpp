@@ -25,6 +25,8 @@ curl -N localhost:8080/v1/chat/completions \
 
 Up to 16 requests are answered at the same time, sharing every pass over the weights. Another 64 wait for their turn, and any more get a 503 right away. A new prompt is read in pieces between the others' tokens, which slows them down a little instead of stopping them.
 
+Requests that start with the same text share the memory for it, and only the first one has to read it. The text stays in memory after an answer is done, so an agent that comes back gets its next answer quickly. When space runs out, the text that wasn't used for the longest time goes first. Answers are exactly the same as without sharing, which `--sharing off` turns off. One request can use up to 8,256 tokens for its prompt and answer together, a quarter of the memory.
+
 It always picks the likeliest token. Options it doesn't support, such as `tools` or a `temperature` above 0, give an error instead of being ignored.
 
 ## How it's checked
@@ -35,7 +37,7 @@ It always picks the likeliest token. Options it doesn't support, such as `tools`
 - Static analysis
 - Damaged weight files and requests, tried by the tens of thousands
 - The tests against versions of the code that were broken on purpose, to prove that the tests notice
-- The real model against Hugging Face: the same tokens for the same text, the same answers one at a time and 16 at once, and rounding error and memory within set limits
+- The real model against Hugging Face: the same tokens for the same text, the same answers one at a time, 16 at once and with shared memory, and rounding error and memory within set limits
 - 200 clients at once: who gets refused, and how fast the server still responds
 
-`scripts/benchmark.py` measures the speed for one user, and `scripts/load_test.py` for 1, 4 and 16. Raw results are in [results/](results/).
+`scripts/benchmark.py` measures the speed for one user, and `scripts/load_test.py` for 1, 4 and 16, with sharing on and off. Raw results are in [results/](results/).

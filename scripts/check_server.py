@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare the server with Hugging Face and the command line on the real model. Exits 1 if they differ.
 
-  .venv/bin/python scripts/check_server.py
+  .venv/bin/python scripts/check_server.py                 any options go to the server
 """
 
 import contextlib
@@ -27,17 +27,18 @@ MODEL = ROOT / "models/qwen2.5-0.5b-instruct"
 COUNT = 32  # Tokens for each answer.
 MAX_MEMORY = 3e9
 MIN_CHARACTERS = 5_000_000  # Less text than this means that some of it wasn't found.
-PIECE = 200_000  # Characters in one request. Each uses a new connection, so memory that stays behind adds up.
+PIECE = 30_000  # Characters in one request, which is close to the most bytes if each one takes four.
 REPEATS = 3  # The fastest of these counts, because other programs can only slow one down.
 RUNNING, WAITING = 16, 64  # How many requests the server takes.
 CLIENTS = 200  # Many more than that.
 MAX_HEALTH, MAX_REFUSAL = 0.1, 1.0  # Seconds, while all of the clients want an answer.
-MOST_BYTES = 2**18  # For one chat.
+MOST_TEXT = 2**17  # Bytes in one request.
 PATIENCE = 15  # Seconds until a client in the crowd gives up, so that a blocked server fails instead of hanging.
 MAX_WAIT = 1.0  # Seconds until a short question gets its first token, right behind a prompt that takes over 10.
 MAX_PAUSE = 0.5  # Seconds that an answer may stop for a long new prompt. Reading that alone takes about 1.8.
 MAX_LAST, MAX_KNOWN = 5.0, 0.5  # Seconds until the last of many new agents has a token, and until a known one has.
-MAX_AGENTS_MEMORY = 60e6  # For the prompts and answers of all of them. Without sharing, the prompts alone take 400 MB.
+MAX_AGENTS_MEMORY = 60e6  # For all of them when the last one has its first token. Without sharing it's over 400 MB.
+FULL_STEP, FULL_STEPS = 10e6, 8  # Memory is full when 8 more long chats take less than this. It fits about 35 of them.
 MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be about 2.
 STDLIB = Path(json.__file__).parent.parent
 LICENSE = Path("/usr/share/common-licenses/Apache-2.0")
@@ -156,25 +157,40 @@ def messages(chat):
     return [{"role": role, "content": content} for role, content in chat]
 
 
-def refuse_large_chats(port):
-    """Sends many requests that take a lot of memory to read, each on a new connection."""
-    text = "".join(random.Random(1).choices("abc ABC 123 é你😀.\n", k=720_000))
-    # The first two are a little smaller than the server allows for chats, so it has to read them.
-    expected = {json.dumps({"messages": [{}] * 65_000}).encode(): 400,
-                json.dumps({"messages": messages([("user", text[:170_000])])}, ensure_ascii=False).encode(): 400,
-                json.dumps({"messages": messages([("user", text)])}, ensure_ascii=False).encode(): 413}  # fmt: skip
-    assert [len(body) > MOST_BYTES * 0.9 for body in expected] == [True] * 3, [len(body) for body in expected]
+def fill_memory(port, pid):
+    """Sends long chats that have nothing in common until the server has no more room to remember them."""
+    used = memory(pid)
+    for step in range(1, FULL_STEPS + 1):
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda _: seconds_for(Client(port), unseen("long")), range(8)))
+        before, used = used, memory(pid)
+        if used - before < FULL_STEP:
+            return True, f"{used / 1e9:.2f} GB, full after {8 * step} more long chats"
+    return False, f"{used / 1e9:.2f} GB after {8 * FULL_STEPS} long chats, and still growing"
 
-    def refused(request):
-        body, status = request
+
+def send_large_requests(port):
+    """Sends many requests at once that take a lot of memory to read. Digits are the worst, because each is a token."""
+    def body(content, chat):
+        return json.dumps({"messages": messages([("user", content)])} if chat else {"content": content}).encode()
+
+    digits = "7" * MOST_TEXT  # As much as the server reads, and far too long for a chat.
+    kinds = [("/v1/chat/completions", body(digits, True), 400), ("/tokenize", body(digits, False), 200),
+             ("/v1/chat/completions", json.dumps({"messages": [{}] * 65_000}).encode(), 400),
+             ("/v1/chat/completions", body(digits + "7", True), 413), ("/tokenize", body(digits * 8, False), 413)]  # fmt: skip
+
+    def right(kind):
+        path, content, status = kind
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):  # It may answer before it has all of it.
-            connection.request("POST", "/v1/chat/completions", body)
-        return connection.getresponse().status == status
+            connection.request("POST", path, content)
+        response = connection.getresponse()
+        return response.status == status and len(response.read()) > 0
 
-    with ThreadPoolExecutor(12) as pool:
-        good = list(pool.map(refused, [*expected.items()] * 30))
-    return all(good), f"{sum(good)} of {len(good)}"
+    # As many as the server takes at once.
+    with ThreadPoolExecutor(RUNNING + WAITING) as pool:
+        good = list(pool.map(right, kinds * 40))
+    return all(good), f"{sum(good)} of {len(good)} read or refused"
 
 
 def seconds_for(client, chat):
@@ -189,14 +205,19 @@ def compare_speed(client, command_line):
 
 
 def leave_early(port, prompt_seconds):
-    """Three clients ask for a long answer and leave, and the next one shouldn't have to wait for them."""
-    for _ in range(3):
-        gone = http.client.HTTPConnection("127.0.0.1", port)
-        gone.request("POST", "/v1/chat/completions", json.dumps({"messages": messages(unseen("long"))}).encode())
-        time.sleep(0.1)
-        gone.close()
-    waited = seconds_for(Client(port), unseen("question"))
-    return waited < prompt_seconds, f"the next client waited {waited:.2f} s"
+    """As many clients as the server takes ask for long answers and leave. The next one shouldn't notice."""
+    gone = [http.client.HTTPConnection("127.0.0.1", port) for _ in range(RUNNING + WAITING)]
+    for connection in gone:
+        connection.request("POST", "/v1/chat/completions", json.dumps({"messages": messages(unseen("long"))}).encode())
+    time.sleep(1)
+    for connection in gone:
+        connection.close()
+    time.sleep(0.2)
+    try:
+        waited = seconds_for(Client(port), unseen("question"))
+    except RuntimeError as problem:
+        return False, str(problem)
+    return waited < prompt_seconds, f"after {len(gone)} of them, the next client waited {waited:.2f} s"
 
 
 def without_details(usage):
@@ -204,18 +225,24 @@ def without_details(usage):
     return {name: value for name, value in usage.items() if name != "prompt_tokens_details"}, usage["prompt_tokens_details"]["cached_tokens"]
 
 
-def answer_together(port, chats, expected):
+def answer_together(port, chats, expected, pid=None):
     """Asks for as many answers as can run at once and compares them with the ones made one at a time. Returns
-    whether all are the same, for how long all were being answered, the seconds until each got its first text, and
-    how many tokens of each prompt were in memory."""
+    whether all are the same, for how long all were being answered, the seconds until each got its first text, how
+    many tokens of each prompt were in memory, and how much memory the server used when each got its first text."""
     assert len(chats) == RUNNING
+    used = []
     began = time.time()
 
     def ask(chat):
         body = {"messages": messages(chat), "max_tokens": COUNT, "stream": True, "stream_options": {"include_usage": True}}
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
         connection.request("POST", "/v1/chat/completions", json.dumps(body))
-        events = [(time.time(), json.loads(line[6:])) for line in connection.getresponse() if line.startswith(b"data: {")]
+        events = []
+        for line in connection.getresponse():
+            if line.startswith(b"data: {"):
+                events.append((time.time(), json.loads(line[6:])))
+                if len(events) == 2 and pid:  # The first one has no text yet.
+                    used.append(memory(pid))
         times = [at for at, event in events if event["choices"] and event["choices"][0]["delta"].get("content")]
         text = "".join(event["choices"][0]["delta"].get("content", "") for _, event in events[:-1])
         usage, known = without_details(events[-1][1]["usage"])
@@ -226,7 +253,7 @@ def answer_together(port, chats, expected):
     good = sum(answer == wanted for answer, wanted in zip(answers, expected, strict=True))
     overlap = min(lasts) - max(firsts)
     same = good == RUNNING and len({text for text, *_ in answers}) == RUNNING
-    return same, f"{good} of {RUNNING} are the same as one at a time", overlap, [first - began for first in firsts], known
+    return same, f"{good} of {RUNNING} are the same as one at a time", overlap, [first - began for first in firsts], known, used
 
 
 def compare_stories(port, expected):
@@ -237,8 +264,8 @@ def compare_stories(port, expected):
 def share_instructions(port, pid, expected, follow_up, wanted):
     """Many agents start with the same instructions, which the server doesn't know yet. Then one goes on."""
     before = memory(pid)
-    same, detail, _, firsts, known = answer_together(port, AGENTS, expected)
-    used = memory(pid) - before
+    same, detail, _, firsts, known, used = answer_together(port, AGENTS, expected, pid)
+    used = max(used) - before
     began = time.time()
     connection, response = start_stream(port, follow_up, max_tokens=COUNT)
     waited, text = None, ""
@@ -250,7 +277,7 @@ def share_instructions(port, pid, expected, follow_up, wanted):
     connection.close()
     return [("agents together", same and sorted(known)[1] > 900, f"{detail}, {min(known)} to {max(known)} tokens known"),
             ("the last agent", max(firsts) < MAX_LAST, f"got its first token after {max(firsts):.2f} s"),
-            ("agents' memory", 0 < used < MAX_AGENTS_MEMORY, f"{used / 1e6:.0f} MB for {len(AGENTS)} prompts and answers"),
+            ("agents' memory", 0 < used < MAX_AGENTS_MEMORY, f"{used / 1e6:.0f} MB for {len(AGENTS)} of them"),
             ("an agent goes on", waited < MAX_KNOWN and text == wanted[0],
              f"first token after {waited:.2f} s, {'the same answer' if text == wanted[0] else f'{text} is not {wanted[0]}'}")]  # fmt: skip
 
@@ -367,7 +394,9 @@ def main():
     stories, agents, expected = expected[:RUNNING], expected[RUNNING : 2 * RUNNING], expected[2 * RUNNING :]
     follow_up = [*AGENTS[0], ("assistant", agents[0][0]), ("user", "Go on, but make it funny.")]
     (wanted_next,), _ = expected_answers([follow_up])
-    server = subprocess.Popen([ROOT / "build/release/llm-server", MODEL, "--port", "0"], stdout=subprocess.PIPE, text=True)
+    # Options such as --sharing off show whether these checks notice.
+    command = [ROOT / "build/release/llm-server", MODEL, "--port", "0", *sys.argv[1:]]
+    server = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
     results = []
     try:
         address = re.fullmatch(r"listening on http://127\.0\.0\.1:(\d+)\n", server.stdout.readline())
@@ -377,7 +406,6 @@ def main():
         client = Client(port)
         seconds_for(Client(port), CHATS["agent"])  # The first pass takes some memory that stays.
         results += share_instructions(port, server.pid, agents, follow_up, wanted_next)
-        results.append(("tokens", *compare_tokens(port)))
         for (name, chat), wanted in zip(CHATS.items(), expected, strict=True):
             request = {"messages": messages(chat), "max_tokens": COUNT, "temperature": 0}
             for way, ask in {"whole": whole, "streamed": streamed}.items():
@@ -389,8 +417,11 @@ def main():
         results.append(("short question", *overtake(port)))
         results.append(("clients that leave", *leave_early(port, command_line)))
         results.append(("no pauses", *keep_moving(port)))
+        # From here on, memory is as full as it gets.
+        results.append(("full of text", *fill_memory(port, server.pid)))
+        results.append(("tokens", *compare_tokens(port)))
         results += survive_a_crowd(port)
-        results.append(("large chats refused", *refuse_large_chats(port)))
+        results.append(("large requests", *send_large_requests(port)))
         peak = int(re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{server.pid}/status").read_text())[1]) * 1024
         results.append(("peak memory", peak < MAX_MEMORY, f"{peak / 1e9:.2f} GB"))
     finally:

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <iterator>
 #include <utility>
 
 namespace llm {
@@ -132,15 +131,17 @@ bool Scheduler::HasMemoryFor(const Job& next) const {
   return needs <= blocks_;
 }
 
-auto Scheduler::ReaderFor(Jobs::iterator job, std::span<const Jobs::iterator> prompts) const -> Jobs::iterator {
+auto Scheduler::ReaderFor(Jobs::iterator job) -> Jobs::iterator {
   const std::size_t block = job->cache.length() / KvBlock::kTokens, end = (block + 1) * KvBlock::kTokens;
   // It has to read the last token itself, and the rest of a block that it has started.
   if (!limits_.sharing || job->cache.length() % KvBlock::kTokens != 0 || end >= job->tokens.size()) return job;
   std::vector<Jobs::iterator> same;
-  std::ranges::copy_if(prompts, std::back_inserter(same), [&](const auto other) {
-    return other->cache.length() / KvBlock::kTokens == block && other->tokens.size() >= end &&
-           std::ranges::equal(std::span(other->tokens).first(end), std::span(job->tokens).first(end));
-  });
+  for (auto other = running_.begin(); other != running_.end(); ++other) {
+    if (other->cache.length() / KvBlock::kTokens == block && other->tokens.size() >= end &&
+        std::ranges::equal(std::span(other->tokens).first(end), std::span(job->tokens).first(end))) {
+      same.push_back(other);
+    }
+  }
   // Whoever has read the most of it, or the first of them if they are equally far.
   return *std::ranges::max_element(same, {}, [](const auto other) { return other->cache.length(); });
 }
@@ -168,10 +169,12 @@ void Scheduler::Pass() {
       prompts.push_back(job);
     }
   }
+  // If someone reads the last token of a block in this pass, those that need the block wait for the next one.
+  std::erase_if(prompts, [&](const auto job) { return ReaderFor(job)->unread() == 1; });
   // Prompts that continue with the same text leave it to one of them, which takes their turns.
   std::vector<Jobs::iterator> readers;
   for (const auto job : prompts) {
-    const auto reader = ReaderFor(job, prompts);
+    const auto reader = ReaderFor(job);
     if (std::ranges::find(readers, reader) == readers.end()) readers.push_back(reader);
   }
   std::size_t room = std::max(compute_.block, pieces.size() + 2) - pieces.size();
@@ -179,7 +182,7 @@ void Scheduler::Pass() {
   // wait for a long prompt. The rest is used in the order they arrived, so that none waits forever.
   if (!readers.empty()) {
     const auto shortest = *std::ranges::min_element(prompts, {}, [](const auto job) { return job->unread(); });
-    const auto first = std::ranges::find(readers, ReaderFor(shortest, prompts));
+    const auto first = std::ranges::find(readers, ReaderFor(shortest));
     if (first != readers.begin()) {
       const std::size_t count = std::min((*first)->unread(), room / 2);
       add(*first, count);
