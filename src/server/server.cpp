@@ -72,9 +72,9 @@ class Server::Implementation {
   Implementation(std::string name, const Model& model, const Tokenizer& tokenizer, const Compute& compute,
                  const Limits& limits)
       : name_(std::move(name)),
-        model_(model),
         tokenizer_(tokenizer),
         format_(tokenizer),
+        longest_(std::min(limits.scheduler.each, model.config().max_tokens)),
         places_(limits.scheduler.running + limits.waiting),
         scheduler_(model, compute, limits.scheduler) {
     if (tokenizer.size() > model.config().vocab_size) {
@@ -196,7 +196,7 @@ class Server::Implementation {
       chat = ParseChatRequest(std::exchange(body, {}));
       return format_.Prompt(std::exchange(chat.messages, {}));
     });
-    const std::size_t prompt = tokens.size(), limit = model_.config().max_tokens, room = limit - std::min(limit, prompt);
+    const std::size_t prompt = tokens.size(), room = longest_ - std::min(longest_, prompt);
     // At least one token, so that a prompt that leaves no room is refused.
     const std::size_t count = chat.max_tokens.value_or(std::clamp(room, std::size_t{1}, kDefaultAnswer));
     const auto is_end = [this](int token) { return format_.EndsAnswer(token); };
@@ -261,12 +261,12 @@ class Server::Implementation {
   }
 
   const std::string name_;
-  const Model& model_;
   const Tokenizer& tokenizer_;
   const ChatFormat format_;
   // Reading a large request and turning it into tokens takes over 100 MB for a moment, and leaves much
   // of it behind on every thread that did it. So one thread does it for all requests.
   OneThread reader_;
+  const std::size_t longest_;  // The most tokens for a prompt and its answer.
   const std::size_t places_;
   std::atomic<std::size_t> taken_ = 0;
   std::atomic<bool> stopping_ = false;

@@ -169,7 +169,7 @@ class RoomyServerTest : public ServerTest {
     httplib::Request request;
     request.method = "POST";
     request.path = kChat;
-    request.body = json{{"messages", long_chat_}, {"max_tokens", 9000}, {"stream", true}}.dump();
+    request.body = json{{"messages", long_chat_}, {"max_tokens", 8000}, {"stream", true}}.dump();
     int pieces = 0;
     request.content_receiver = [&](const char*, std::size_t, std::size_t, std::size_t) { return ++pieces < 5; };
     httplib::Client client("127.0.0.1", port_);
@@ -183,7 +183,7 @@ class RoomyServerTest : public ServerTest {
   // response starts at that moment. Asking the server whether it's full instead would take a place for a
   // moment, and one of these clients could be refused because of that.
   std::vector<std::unique_ptr<Connection>> TakePlaces(std::size_t count) {
-    const std::string body = json{{"messages", long_chat_}, {"max_tokens", 9000}, {"stream", true}}.dump();
+    const std::string body = json{{"messages", long_chat_}, {"max_tokens", 8000}, {"stream", true}}.dump();
     const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Length: " +
                                 std::to_string(body.size()) + "\r\n\r\n" + body;
     std::vector<std::unique_ptr<Connection>> clients(count);
@@ -399,7 +399,7 @@ TEST_F(SmallServerTest, StopsWorkingWhenTheClientLeaves) {
   for (int n = 0; n < 3; ++n) {
     httplib::Client impatient("127.0.0.1", port_);
     impatient.set_read_timeout(std::chrono::milliseconds(200));
-    EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump(), kJson));
+    EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 8000}}.dump(), kJson));
     impatient.stop();
     EXPECT_EQ(Post(kChat, request)["usage"]["completion_tokens"], 1);
   }
@@ -410,7 +410,7 @@ TEST_F(SmallServerTest, SaysRightAwayThatItIsBusy) {
   std::vector<std::promise<void>> accepted(2);
   for (auto& promise : accepted) {
     clients.emplace_back([this, &promise, first = true]() mutable {
-      RawStream({{"messages", long_chat_}, {"max_tokens", 9000}}, [&] {
+      RawStream({{"messages", long_chat_}, {"max_tokens", 8000}}, [&] {
         if (std::exchange(first, false)) promise.set_value();
       });
     });
@@ -530,7 +530,7 @@ TEST_F(CrowdedServerTest, StaysReachableWithManyIdleConnections) {
 TEST_F(RoomyServerTest, CanStopInTheMiddleOfAnAnswer) {
   std::promise<void> started;
   std::jthread reader([&, first = true]() mutable {
-    const auto [text, complete] = RawStream({{"messages", long_chat_}, {"max_tokens", 9000}}, [&] {
+    const auto [text, complete] = RawStream({{"messages", long_chat_}, {"max_tokens", 8000}}, [&] {
       if (std::exchange(first, false)) started.set_value();
     });
     EXPECT_NE(text.find("broken off"), std::string::npos) << text.substr(text.size() - 300);

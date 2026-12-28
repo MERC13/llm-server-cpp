@@ -13,6 +13,8 @@ using namespace std::chrono_literals;
 constexpr std::chrono::milliseconds kPatience = 50ms;
 const char* const kBrokenOff = "the answer was broken off";
 
+std::size_t BlocksFor(std::size_t tokens) { return (tokens + KvBlock::kTokens - 1) / KvBlock::kTokens; }
+
 }  // namespace
 
 std::optional<int> Answer::Next(const std::function<bool()>& wanted) {
@@ -47,18 +49,27 @@ void Answer::Fail(const std::string& problem) {
 Scheduler::Scheduler(const Model& model, const Compute& compute, const SchedulerLimits& limits)
     : model_(model),
       compute_(compute),
-      limits_{limits.running, std::max(limits.tokens, model.config().max_tokens)},
+      limits_(limits),
+      blocks_(BlocksFor(std::max(limits.tokens, std::min(limits.each, model.config().max_tokens)))),
       thread_([this](const std::stop_token& stop) { Run(stop); }) {}
 
 std::shared_ptr<Answer> Scheduler::Start(std::vector<int> prompt, std::size_t count, std::function<bool(int)> is_end) {
   CheckLength(model_.config(), prompt.size(), count);
+  const std::size_t length = prompt.size() + count;
+  if (length > limits_.each) {
+    throw std::invalid_argument("one request can use " + std::to_string(limits_.each) + " tokens, but the prompt has " +
+                                std::to_string(prompt.size()) + " and the answer may have " + std::to_string(count));
+  }
   auto answer = std::make_shared<Answer>();
-  const std::size_t needs = prompt.size() + count;
-  waiting_.Use([&](std::list<Job>& waiting) {
+  waiting_.Use([&](Jobs& waiting) {
     // With the lock held, so that a request can't arrive after the last look at who is waiting.
     if (thread_.get_stop_token().stop_requested()) throw std::runtime_error(kBrokenOff);
-    waiting.push_back(
-        {.answer = answer, .tokens = std::move(prompt), .left = count, .is_end = std::move(is_end), .needs = needs});
+    waiting.push_back({.answer = answer,
+                       .tokens = std::move(prompt),
+                       .left = count,
+                       .is_end = std::move(is_end),
+                       .needs = BlocksFor(length),
+                       .cache = KvCache(model_.config(), length)});
   });
   return answer;
 }
@@ -66,13 +77,13 @@ std::shared_ptr<Answer> Scheduler::Start(std::vector<int> prompt, std::size_t co
 void Scheduler::Stop() { thread_.request_stop(); }
 
 void Scheduler::Run(const std::stop_token& stop) {
-  const auto fail = [](const std::list<Job>& jobs, const std::string& problem) {
+  const auto fail = [](const Jobs& jobs, const std::string& problem) {
     for (const Job& job : jobs) {
       if (const auto answer = job.answer.lock()) answer->Fail(problem);
     }
   };
   for (;;) {
-    if (running_.empty()) waiting_.Wait(stop, [](const std::list<Job>& waiting) { return !waiting.empty(); });
+    if (running_.empty()) waiting_.Wait(stop, [](const Jobs& waiting) { return !waiting.empty(); });
     if (stop.stop_requested()) break;
     Admit();
     try {
@@ -83,56 +94,87 @@ void Scheduler::Run(const std::stop_token& stop) {
     }
   }
   fail(running_, kBrokenOff);
-  waiting_.Use([&](const std::list<Job>& waiting) { fail(waiting, kBrokenOff); });
+  waiting_.Use([&](const Jobs& waiting) { fail(waiting, kBrokenOff); });
 }
 
 // Decides who takes part in the next pass.
 void Scheduler::Admit() {
   const auto unwanted = [](const Job& job) { return job.answer.expired(); };
   std::erase_if(running_, unwanted);
-  std::size_t needs = 0;
-  for (const Job& job : running_) needs += job.needs;
-  waiting_.Use([&](std::list<Job>& waiting) {
+  waiting_.Use([&](Jobs& waiting) {
     std::erase_if(waiting, unwanted);
     while (!waiting.empty() && running_.size() < limits_.running) {
-      needs += waiting.front().needs;
-      if (needs > limits_.tokens) break;
+      // From now on, nobody can forget the blocks it has in common with others.
+      store_.Continue(waiting.front().tokens, waiting.front().cache);
+      if (!HasMemoryFor(waiting.front())) break;
       running_.splice(running_.end(), waiting, waiting.begin());
     }
   });
 }
 
+// Makes sure that the next request and those that run can get all the blocks they may still need.
+bool Scheduler::HasMemoryFor(const Job& next) {
+  // Full blocks are in the store, which counts those that several requests share only once.
+  const auto missing = [&](const Job& job) {
+    return job.needs - (limits_.sharing ? job.cache.length() / KvBlock::kTokens : 0);
+  };
+  std::size_t needs = missing(next);
+  for (const Job& job : running_) needs += missing(job);
+  return needs <= blocks_ && store_.ShrinkTo(blocks_ - needs);
+}
+
+auto Scheduler::ReaderFor(Jobs::iterator job, std::span<const Jobs::iterator> prompts) const -> Jobs::iterator {
+  const std::size_t start = job->cache.length(), end = start + KvBlock::kTokens;
+  // It has to read the last token itself, and the rest of a block that it has started.
+  if (!limits_.sharing || start % KvBlock::kTokens != 0 || end >= job->tokens.size()) return job;
+  const auto progress = [&](Jobs::iterator other) -> std::size_t {
+    const std::size_t length = other->cache.length();
+    const bool same = length >= start && length < end && other->tokens.size() >= end &&
+                      std::ranges::equal(std::span(other->tokens).first(end), std::span(job->tokens).first(end));
+    return same ? length + 1 : 0;
+  };
+  return *std::ranges::max_element(prompts, {}, progress);  // The first of them if they are equally far.
+}
+
 void Scheduler::Pass() {
   std::vector<Piece> pieces;
-  std::vector<std::list<Job>::iterator> finished_reading;
-  const auto add = [&](std::list<Job>::iterator job, std::size_t count) {
-    if (!job->cache) job->cache.emplace(model_.config(), job->needs);
-    const std::span<const int> tokens = std::span(job->tokens).subspan(job->read, count);
-    job->read += count;
-    const bool finished = job->unread() == 0;
-    pieces.push_back({.tokens = tokens, .cache = &*job->cache, .wants_scores = finished});
-    if (finished) finished_reading.push_back(job);
+  std::vector<Jobs::iterator> taking_part;
+  const auto add = [&](Jobs::iterator job, std::size_t count) {
+    pieces.push_back({.tokens = std::span(job->tokens).subspan(job->cache.length(), count),
+                      .cache = &job->cache,
+                      .wants_scores = count == job->unread()});
+    taking_part.push_back(job);
   };
-  // First the answers, which have one new token each. New prompts share what is left of the block.
-  std::vector<std::list<Job>::iterator> prompts;
+  // First the answers, which have one new token each. New prompts share the room that is left.
+  std::vector<Jobs::iterator> prompts;
   for (auto job = running_.begin(); job != running_.end(); ++job) {
+    store_.Continue(job->tokens, job->cache);  // Others may have read some of its text in the last pass.
     if (job->unread() == 1) {
       add(job, 1);
     } else {
       prompts.push_back(job);
     }
   }
+  // Prompts that continue with the same text leave it to one of them, which takes their turns.
+  std::vector<Jobs::iterator> readers;
+  for (const auto job : prompts) {
+    const auto reader = ReaderFor(job, prompts);
+    if (std::ranges::find(readers, reader) == readers.end()) readers.push_back(reader);
+  }
   std::size_t room = std::max(compute_.block, pieces.size() + 2) - pieces.size();
   // Half of the room is for the prompt with the least left to read, so that a short question hardly has to
   // wait for a long prompt. The rest is used in the order they arrived, so that none waits forever.
-  const auto shortest = std::ranges::min_element(prompts, {}, [](const auto job) { return job->unread(); });
-  if (shortest != prompts.begin()) {
-    const std::size_t count = std::min((*shortest)->unread(), room / 2);
-    add(*shortest, count);
-    room -= count;
-    prompts.erase(shortest);
+  if (readers.size() > 1) {
+    const auto shortest = *std::ranges::min_element(prompts, {}, [](const auto job) { return job->unread(); });
+    const auto first = std::ranges::find(readers, ReaderFor(shortest, prompts));
+    if (first != readers.begin()) {
+      const std::size_t count = std::min((*first)->unread(), room / 2);
+      add(*first, count);
+      room -= count;
+      readers.erase(first);
+    }
   }
-  for (const auto job : prompts) {
+  for (const auto job : readers) {
     const std::size_t count = std::min(job->unread(), room);
     if (count == 0) break;
     add(job, count);
@@ -141,18 +183,19 @@ void Scheduler::Pass() {
   if (pieces.empty()) return;
 
   model_.Forward(pieces, compute_, scores_);
-  const std::size_t each = model_.config().vocab_size;
-  for (std::size_t n = 0; n < finished_reading.size(); ++n) {
-    const auto job = finished_reading[n];
-    const int token = Likeliest(std::span(scores_).subspan(n * each, each));
+  std::span<const float> scores = scores_;
+  for (const auto job : taking_part) {
+    if (limits_.sharing) store_.Keep(job->tokens, job->cache);
+    if (job->unread() != 0) continue;
+    const int token = Likeliest(scores.first(model_.config().vocab_size));
+    scores = scores.subspan(model_.config().vocab_size);
     const bool is_last = job->is_end(token) || job->left == 1;
     const std::shared_ptr<Answer> answer = job->answer.lock();
     if (is_last) {
       running_.erase(job);
     } else {
       --job->left;
-      job->tokens.assign(1, token);
-      job->read = 0;
+      job->tokens.push_back(token);
     }
     if (answer) answer->Add(token, is_last);
   }

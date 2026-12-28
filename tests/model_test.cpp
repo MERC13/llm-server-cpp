@@ -263,18 +263,6 @@ TEST(Model, StopsAtTheLongestSequenceItAllows) {
   EXPECT_THROW(llm::KvCache(model.config(), 65), std::length_error);
 }
 
-// Memory for each extra agent is what this server is about, so the cache must not take more than it needs.
-TEST(KvCache, SetsAsideAllItsMemoryAtOnce) {
-  const llm::Model model = llm::Model::Load(kTinyModel);
-  llm::KvCache cache(model.config(), 64);
-  cache.Append(1);
-  const float *key = cache.Keys(1, 0, 1).data(), *value = cache.Values(1, 0, 1).data();
-  cache.Append(63);
-  // Growing would have moved them.
-  EXPECT_EQ(cache.Keys(1, 0, 1).data(), key);
-  EXPECT_EQ(cache.Values(1, 0, 1).data(), value);
-}
-
 // Changes the tiny model's header or its data, then returns the error from loading and using it, or "".
 std::string LoadError(const std::function<void(json&)>& damage,
                       const std::function<void(std::span<char>)>& damage_data = [](std::span<char>) {}) {

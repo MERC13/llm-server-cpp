@@ -58,7 +58,7 @@ Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file,
     if (found == tensors.end()) throw std::runtime_error("the weight file has no " + name);
     const FileTensor& tensor = found->second;
     if (tensor.shape != shape) throw std::runtime_error(name + " does not have the shape config.json needs");
-    std::vector<float>& weights = weights_.emplace_back(tensor.bytes.size() / 2);
+    Floats& weights = weights_.emplace_back(tensor.bytes.size() / 2);
     WidenBf16(tensor.bytes, weights);
     CheckValues(name, weights);
     if (done_with) done_with(tensor.bytes);
@@ -114,7 +114,7 @@ void Model::Forward(std::span<const Piece> pieces, const Compute& compute, std::
   for (const Piece& piece : pieces) CheckTokens(piece.tokens);
   const std::size_t hidden = config_.hidden_size;
   std::vector<Place> places;
-  std::vector<float> x;
+  Floats x;
   for (const Piece& piece : pieces) {
     std::size_t position = piece.cache->Append(piece.tokens.size());
     for (const int token : piece.tokens) {
@@ -127,7 +127,7 @@ void Model::Forward(std::span<const Piece> pieces, const Compute& compute, std::
   RunLayers(x, places, compute);
 
   // The scores depend only on the last token of each piece.
-  std::vector<float> last;
+  Floats last;
   std::size_t end = 0;
   for (const Piece& piece : pieces) {
     end += piece.tokens.size() * hidden;
@@ -178,8 +178,8 @@ Model::Rotation Model::RotationAt(std::size_t position) const {
 
 void Model::Attention(std::size_t layer, std::span<const Place> places, const Compute& compute, Scratch& scratch) const {
   const Layer& weights = layers_[layer];
-  const std::size_t hidden = config_.hidden_size, size = config_.head_size, kv_size = config_.kv_size(), tokens = places.size();
-  const auto project = [&](std::span<const float> matrix, std::span<const float> bias, std::vector<float>& y) {
+  const std::size_t hidden = config_.hidden_size, size = config_.head_size, tokens = places.size();
+  const auto project = [&](std::span<const float> matrix, std::span<const float> bias, Floats& y) {
     y.resize(tokens * bias.size());
     MultiplyOnAllThreads(compute, {.matrix = matrix, .inputs = scratch.normed, .outputs = y, .columns = hidden});
     AddToEach(bias, y);
@@ -202,35 +202,46 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
   project(weights.v, weights.v_bias, scratch.values);
   rotate(scratch.queries);
   rotate(scratch.keys);
-  for (std::size_t token = 0; token < tokens; ++token) {
-    const Place& place = places[token];
-    std::ranges::copy(std::span(scratch.keys).subspan(token * kv_size, kv_size), place.cache->Keys(layer, place.position, 1).begin());
-    std::ranges::copy(std::span(scratch.values).subspan(token * kv_size, kv_size), place.cache->Values(layer, place.position, 1).begin());
+  for (std::size_t n = 0; n < tokens * config_.kv_heads; ++n) {
+    const Place& place = places[n / config_.kv_heads];
+    const std::size_t head = n % config_.kv_heads;
+    std::ranges::copy(std::span(scratch.keys).subspan(n * size, size), place.cache->Keys(layer, head, place.position).begin());
+    std::ranges::copy(std::span(scratch.values).subspan(n * size, size), place.cache->Values(layer, head, place.position).begin());
   }
 
-  // Several query heads share each key and value head.
+  // Several query heads share each key and value head, so they use each block of them together.
   const std::size_t sharing = config_.heads / config_.kv_heads;
   const float scale = 1.0f / std::sqrt(static_cast<float>(size));
-  std::vector<float>& mixed = scratch.mixed;
+  Floats& mixed = scratch.mixed;
   mixed.assign(tokens * hidden, 0.0f);
   compute.workers.ForEach(tokens * config_.heads, [&](std::size_t first, std::size_t last) {
     std::vector<float> scores;
-    for (std::size_t item = first; item < last; ++item) {
+    for (std::size_t item = first, together = 0; item < last; item += together) {
+      together = std::min(last - item, sharing - item % sharing);
       const Place& place = places[item / config_.heads];
-      const std::size_t kv_start = item % config_.heads / sharing * size;
-      // A token sees itself and the tokens before it, but not the later ones in its block.
-      const std::span<const float> keys = place.cache->Keys(layer, 0, place.position + 1);
-      const std::span<const float> values = place.cache->Values(layer, 0, place.position + 1);
-      const std::span<const float> query = std::span(scratch.queries).subspan(item * size, size);
-      scores.resize(place.position + 1);
-      Multiply(compute.kernel,
-               {.matrix = keys.subspan(kv_start), .inputs = query, .outputs = scores, .columns = size, .row_step = kv_size},
-               0, scores.size());
+      const std::size_t head = item % config_.heads / sharing;
+      // A token sees itself and the tokens before it, but not the later ones that go through with it.
+      const std::size_t length = place.position + 1;
+      scores.resize(together * length);
+      const std::span<const float> queries = std::span(scratch.queries).subspan(item * size, together * size);
+      for (std::size_t start = 0; start < length; start += KvBlock::kTokens) {
+        Multiply(compute.kernel,
+                 {.matrix = place.cache->Keys(layer, head, start),
+                  .inputs = queries,
+                  .outputs = std::span(scores).subspan(start),
+                  .columns = size,
+                  .output_step = length},
+                 0, std::min(KvBlock::kTokens, length - start));
+      }
       for (float& score : scores) score *= scale;
-      Softmax(scores);
-      for (std::size_t p = 0; p < scores.size(); ++p) {
-        const float* value = &values[p * kv_size + kv_start];
-        for (std::size_t i = 0; i < size; ++i) mixed[item * size + i] += scores[p] * value[i];
+      for (std::size_t n = 0; n < together; ++n) Softmax(std::span(scores).subspan(n * length, length));
+      for (std::size_t p = 0; p < length; ++p) {
+        const float* value = place.cache->Values(layer, head, p).data();
+        for (std::size_t n = 0; n < together; ++n) {
+          float* out = &mixed[(item + n) * size];
+          const float score = scores[n * length + p];
+          for (std::size_t i = 0; i < size; ++i) out[i] += score * value[i];
+        }
       }
     }
   });
@@ -241,7 +252,7 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
 void Model::Mlp(const Layer& layer, const Compute& compute, Scratch& scratch) const {
   const std::size_t hidden = config_.hidden_size, size = config_.intermediate_size;
   const std::span<const float> x = scratch.normed;
-  std::vector<float>&gate = scratch.gate, &up = scratch.up;
+  Floats &gate = scratch.gate, &up = scratch.up;
   gate.resize(x.size() / hidden * size);
   up.resize(gate.size());
   MultiplyOnAllThreads(compute, {.matrix = layer.gate, .inputs = x, .outputs = gate, .columns = hidden});

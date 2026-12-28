@@ -70,7 +70,7 @@ class Model {
   };
   // Space for one block's intermediate results, kept because allocating it for every layer is slow.
   struct Scratch {
-    std::vector<float> normed, change, queries, keys, values, mixed, gate, up;
+    Floats normed, change, queries, keys, values, mixed, gate, up;
   };
 
   void CheckTokens(std::span<const int> tokens) const;
@@ -84,7 +84,7 @@ class Model {
   ModelConfig config_;
   // Owns every weight, one list per tensor. All the spans here point into these lists, so a copy's
   // spans would point into the original.
-  std::vector<std::vector<float>> weights_;
+  std::vector<Floats> weights_;
   std::span<const float> embeddings_, final_norm_;
   std::vector<Layer> layers_;
 };
