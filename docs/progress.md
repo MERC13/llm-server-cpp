@@ -2,11 +2,17 @@
 
 ## Now
 
-- Milestone: 2 (server). Milestone 1 is done. Its five interview questions come next.
-- Next slice: 2b, several answers at the same time. The brief is in the last report.
+- Milestone: 2 (server). Milestone 1 is done. The second of its five interview questions is open.
+- Next slice: 2c, requests that start with the same text share its memory. The brief is in the last report.
 
 ## Done
 
+- 2026-12-28: many agents at once (2b). `scripts/load_test.py` measures 1, 4 and 16 users. Targets and results, in `results/2026-12-28-0501-load-95ce0a8.json` unless noted:
+  - Answers: the same 16 at once as one at a time. Met, 16 of 16 on the real model, with all of them overlapping (`scripts/check_server.py`).
+  - Speed: at least 150 tokens/s in total with 16 users. Met on short chats, 261 against 24 for one user. With 1,033-token prompts that arrive together it is 43, because everyone's instructions are read separately, and the last user waits 41 s for the first token.
+  - Memory: under 3 GB with 16 users on 1,030-token prompts. Met, 2.62 GB with answers of up to 1,024 tokens.
+  - Health check: within 0.1 s while 200 clients arrive. Met, about 0.03 s (`scripts/check_server.py`).
+  - Load tests saved at 1, 4 and 16 users. Met.
 - 2026-12-27: chats over HTTP (2a), and milestone 1 finished. `scripts/check_server.py` compares the server with Hugging Face and the command line. Targets and results:
   - Damaged files: one hour without a crash. Met, 55,209,035 files on the loader at `0607dba`: `results/2026-12-27-2058-fuzz-0607dba.json`. Since then the loader also gives memory back while loading, which only the shorter runs cover.
   - Tokens: the same as Hugging Face on a large mixed text. Met, 6.8 million tokens for 8.7 million characters.
@@ -55,9 +61,14 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 
 ## Open
 
-- Speed after the first token is now limited by memory: each token reads all 1.97 GB of weights. Going faster needs smaller weights (milestone 3) or several requests sharing one pass (2b).
+- Speed after the first token is limited by memory for a single user: each token reads all 1.97 GB of weights. Going faster needs smaller weights (milestone 3). Several users share each read since 2b.
+- A request that asks for a very long answer sets aside memory for all of it. One that fills the context takes all of it, and everyone else waits until it ends. Part of the 2c brief.
+- The memory limit fits 16 prompts of exactly 1,030 tokens with answers of 1,024. With 1,033 tokens, 15 run and the 16th waits.
 - The one-hour run was still finding new code near its end, slowly: the last 21 of 2,027 places took about 80% of the time. A longer run could still find something.
-- With about 130 connections, new ones wait, even for `/health`. Needs the queue limit in 2b.
+- While many clients send 1 MB each, a small request can wait up to 30 s, because requests are read one at a time.
+- A client that sends extra bytes and then leaves without streaming isn't noticed, and its answer is finished for nobody. A client that closes only its sending side gets an error.
+- 208 clients that each send one byte per second block everyone else.
+- Idle connections rely on a feature that the HTTP library still calls experimental.
 - The server doesn't support tool calls yet, which many agents need. It answers with an error instead of ignoring them.
 - Attention takes a growing share of the time on longer prompts. The best layout for it depends on the shared cache blocks in 2c.
 - Folder layout, proposed by Claude: `src/model/` (weights, forward pass, cache), `src/kernels/` (dot product and other math), `src/server/` (HTTP, scheduler) and `src/main.cpp`. Kernels get their own folder so the SIMD files can have their own compiler flags.

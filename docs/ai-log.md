@@ -11,6 +11,7 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 3. The model runs | 1 | 8 | 6 | 3 |
 | 4. A fast first token | 0 | 3 | 6 | 3 |
 | 5. Chats over HTTP | 3 | 40 broken versions | 9 | 2 |
+| 6. Many agents at once | 0 | 30 broken versions | 12 | 3 |
 
 ## 6. Many agents at once (2026-12-28)
 
@@ -18,6 +19,12 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 
 **I decided:** read a new prompt in pieces between the running answers' tokens, and set aside memory for a whole answer before it starts. I agreed to the targets.
 **Claude decided:** one thread runs the model and never waits for a client, and requests start strictly in the order they arrive. Prompts were read in that order too, until the reviewer showed what that costs. Idle connections no longer take a thread. For that, the server uses a feature that its HTTP library still calls experimental.
+
+**Result:** 261 tokens/s in total for 16 users on short chats, against 24 for one user and a target of 150. Memory peaked at 2.62 GB with 16 long answers. Medians of 5 runs, except for the long answers, which ran once: `results/2026-12-28-0501-load-95ce0a8.json`. In the final check, 16 of 16 answers were the same as one at a time and all 1,127 broken versions were caught. One user is as fast as before.
+
+**What the target didn't cover:** the 150 tokens/s didn't say for which prompts. When 16 agents with 1,033-token prompts arrive together, the total is 43 tokens/s and the last one waits 41 s for its first token, because the server reads the same instructions 16 times. Sharing them is the next slice.
+
+**Found in the saved load test:** with long answers, only 15 of the 16 ran at once. The memory limit was calculated for prompts of 1,030 tokens, and the test's prompts have 1,033. Left as it is.
 
 **A failed check that was a false alarm:** reading a prompt over HTTP looked 40% slower than on the command line. Claude had been building another version at the same time. Alone on the machine, both took about 1.5 s.
 
