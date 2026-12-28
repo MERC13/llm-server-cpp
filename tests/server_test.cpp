@@ -1,5 +1,6 @@
 #include "server/server.h"
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 #include <httplib.h>
 #include <malloc.h>
@@ -712,7 +713,10 @@ extern "C" ssize_t send(int socket, const void* data, size_t size, int flags) {
     }
     if (act) act();
   }
-  return syscall(SYS_sendto, socket, data, size, flags, nullptr, 0);
+  // Not a direct system call, because ThreadSanitizer has its own version. It learns from it that what one
+  // thread did before sending happened before what another does after receiving.
+  static const auto next = reinterpret_cast<ssize_t (*)(int, const void*, size_t, int)>(dlsym(RTLD_NEXT, "send"));
+  return next(socket, data, size, flags);
 }
 
 extern "C" int mallopt(int name, int value) noexcept {

@@ -48,6 +48,8 @@ It could not get a wrong answer, a race or a lost place in about 75,000 answers 
 
 **A mistake in a new test, found by running many copies at once:** the test for clients leaving the queue hung in 11 of 75 runs. To find out whether the server was full, it kept sending requests, and each of those took a place for a moment. If one of them had the last place when a real client arrived, that client was refused and the test waited forever. An older test had the same flaw. Both now wait until each client has its place, and 120 runs in a row passed.
 
+**A false alarm from the race detector:** the test that steps in when the server sends the end of an answer replaced a system function, and with it the detector's own version. The detector then no longer knew that sending comes before receiving. The replacement now passes the call on, because it would have weakened the detector for every other test too.
+
 ## 5. Milestone 1 finished, and chats over HTTP (2026-12-27)
 
 **Goal:** send a chat over HTTP and watch the answer stream back. Also finish milestone 1 and speed up the tokens after the first.
