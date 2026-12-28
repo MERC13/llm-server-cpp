@@ -23,6 +23,14 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 
 **Found by measuring the worst case by hand:** the first version met every target in the checks, with a peak of 2.66 GB. With 16 users whose answers all ran to the full 1,024 tokens it reached 3.04 GB, over the target of 3, and it never gave that memory back. The C library was keeping it for later. The server now returns memory when an answer ends, and the same test peaks at 2.74 GB. Claude's first try at this measurement showed 2.39 GB and proved nothing, because the first answers had ended before the last prompts were read.
 
+**Found by breaking the code on purpose:** 21 of the first 338 broken versions got past the tests.
+
+1. The largest group was missing locks. A test hardly ever fails without one, so nothing would have noticed if Claude had forgotten any. Shared data can now only be reached through a small wrapper that always locks, and the wrapper has its own test.
+2. Several lines were second checks of something already checked elsewhere, such as the prompt's length. They are gone.
+3. A second round found 5 more. Four were about freeing a place before the client hears that its answer is done, because a client that comes straight back would be told that the server is busy.
+
+One number is written in a way that the checker doesn't change: how often a waiting request looks whether its client is still there (every 50 ms). One millisecond more or less makes no difference that a test could see.
+
 ## 5. Milestone 1 finished, and chats over HTTP (2026-12-27)
 
 **Goal:** send a chat over HTTP and watch the answer stream back. Also finish milestone 1 and speed up the tokens after the first.
