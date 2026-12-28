@@ -54,6 +54,9 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${httplib_SOURCE_DIR}/split.py"
 add_library(httplib STATIC "${HTTPLIB_SPLIT}/httplib.cc")
 target_include_directories(httplib SYSTEM PUBLIC "${HTTPLIB_SPLIT}")
 target_link_libraries(httplib PUBLIC Threads::Threads)
+# How many new connections wait until the server accepts them. When there are more, the system ignores their
+# clients for a second or longer. This is the most that Linux allows by default.
+target_compile_definitions(httplib PUBLIC CPPHTTPLIB_LISTEN_BACKLOG=4096)
 find_program(CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
 get_filename_component(CARGO_BIN "${CARGO}" DIRECTORY)
 set(TOKENIZER_CRATE "${PROJECT_SOURCE_DIR}/src/server/tokenizer")

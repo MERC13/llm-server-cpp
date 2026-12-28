@@ -125,7 +125,8 @@ GROUPS = [
          source("wait", WAITS) | test("wait", "EXPECT_EQ(F(1, 2), 3);"), True, "PARTIAL RUN"),
         ("broken header next to the file that uses it", [BROKEN], [], BESIDE, True, "PARTIAL RUN"),
         ("tests that break each other", [BROKEN], [],
-         source("clash", RANGE) | test("clash", CLASH_BODY, CLASH), False, "unbroken code fails"),
+         source("clash", RANGE) | test("clash", CLASH_BODY, CLASH), False, "unbroken code fails",
+         "[  FAILED  ] New.Test"),
         ("one accepted gap for two lines", [BROKEN], [],
          source("twice", "int F(int a, int b) {\n  a += b;\n  a += b;\n  return a;\n}\n")
          | test("twice", "F(1, 2);") | {"tests/accepted_gaps.toml": GAP}, False, "1 accepted"),

@@ -56,6 +56,7 @@ llm::ModelConfig Roomy() {
 std::mutex options_mutex;
 std::set<std::tuple<int, int, int>> socket_options;
 std::set<std::pair<int, int>> memory_options;  // The same for the C library's.
+int connection_queue = 0;  // How many connections the server asked the system to hold until it accepts them.
 // What to do once, on the server's thread, when it is about to send the end of an answer.
 std::function<void()> before_the_end;
 
@@ -340,12 +341,14 @@ TEST_F(BrokenModelTest, SaysThatItIsTheServersFault) {
   EXPECT_FALSE(complete) << "a failed answer looks complete";
 }
 
-// Small pieces of text have to leave at once, and a port that was just in use has to be free again.
+// Small pieces of text have to leave at once, and a port that was just in use has to be free again. If the queue is
+// full, the system ignores new clients. They try again after 1, 3, 7, 15 and more seconds, so it has to be long.
 TEST_F(ServerTest, SetsUpItsConnections) {
   Post("/tokenize", {{"content", "a"}});
   const std::lock_guard lock(options_mutex);
   EXPECT_TRUE(socket_options.contains({IPPROTO_TCP, TCP_NODELAY, 1}));
   EXPECT_TRUE(socket_options.contains({SOL_SOCKET, SO_REUSEADDR, 1}));
+  EXPECT_EQ(connection_queue, 4096);
   for (const auto& [level, name, value] : socket_options) EXPECT_FALSE(level == SOL_SOCKET && name == SO_REUSEPORT);
 }
 
@@ -619,17 +622,22 @@ TEST_F(ServerTest, StopsAlthoughAClientIsStillSending) {
 }
 
 // The server reads one of these after the other, and each takes a while. The tiny tokenizer has no digits, so the
-// answers are short.
+// answers are short. On a busy computer, the server can be done with all of them before this thread gets to stop
+// it. So try again until some were still waiting. A server that never drops any fails every time.
 TEST_F(ServerTest, DropsWhatItHasNotReadYetWhenItStops) {
   const std::string body = json{{"content", std::string(40000, '1')}}.dump();
   const std::string request =
       "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-  std::vector<std::unique_ptr<Connection>> clients(12);
-  for (auto& client : clients) client = std::make_unique<Connection>(port_, request);
-  EXPECT_EQ(clients.front()->ReceiveStatus(), "HTTP/1.1 200");
-  server_.Stop();
   std::map<std::string, int> found;
-  for (std::size_t n = 1; n < clients.size(); ++n) ++found[clients[n]->ReceiveStatus()];
+  for (int attempt = 0; attempt < 10 && found["HTTP/1.1 500"] == 0; ++attempt) {
+    llm::Server server("second", model_, tokenizer_, {.workers = workers_}, {});
+    const int port = server.Start("127.0.0.1", 0);
+    std::vector<std::unique_ptr<Connection>> clients(12);
+    for (auto& client : clients) client = std::make_unique<Connection>(port, request);
+    EXPECT_EQ(clients.front()->ReceiveStatus(), "HTTP/1.1 200");
+    server.Stop();
+    for (std::size_t n = 1; n < clients.size(); ++n) ++found[clients[n]->ReceiveStatus()];
+  }
   EXPECT_GT(found["HTTP/1.1 500"], 0) << json(found);
 }
 
@@ -800,6 +808,14 @@ extern "C" int bind(int socket, const sockaddr* address, socklen_t size) noexcep
     }
   }
   return static_cast<int>(syscall(SYS_bind, socket, address, size));
+}
+
+extern "C" int listen(int socket, int queue) noexcept {
+  {
+    const std::lock_guard lock(options_mutex);
+    connection_queue = queue;
+  }
+  return static_cast<int>(syscall(SYS_listen, socket, queue));
 }
 
 extern "C" int setsockopt(int socket, int level, int name, const void* value, socklen_t size) noexcept {

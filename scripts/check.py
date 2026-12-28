@@ -334,6 +334,7 @@ class DebugBuild:
         self.uses = dependencies("debug")
         self.memory = Memory(max(LARGEST_COMPILE, available_memory() - SPARE_MEMORY))
         self.needs = {}  # The megabytes that compiling each object file took so far.
+        self.unbroken_failures = []  # What the tests printed when nothing was broken but they still failed.
         _, commands = run(["ninja", "-t", "commands", "llm_tests"], cwd=DEBUG)
         self.compile, self.link = {}, None
         for command in re.split(r"\n| && ", commands):
@@ -404,7 +405,10 @@ class DebugBuild:
                        f"--cpu={cpu_seconds}:{cpu_seconds + 5}", f"{folder}/tests",
                        "--gtest_fail_fast"]  # fmt: skip
             with self.memory.reserve(TEST_MEMORY):
-                code = run_unless_stuck(limited, DEBUG / "tests", timeout)
+                code = run_unless_stuck(limited, DEBUG / "tests", timeout, f"{folder}/output")
+            if code and text == path.read_text():
+                printed = Path(f"{folder}/output").read_text(errors="replace")
+                self.unbroken_failures.append(f"ended with {code}:\n{tail(printed)}")
             if code in ("stuck", "timeout"):
                 return {"stuck": "caught"}.get(code, code)
             if code == -9:
@@ -412,14 +416,15 @@ class DebugBuild:
             return "caught" if code else "survived"
 
 
-def run_unless_stuck(command, cwd, timeout):
+def run_unless_stuck(command, cwd, timeout, output=os.devnull):
     """Returns the exit code, "timeout", or "stuck" if the program waits for something that never comes.
 
     A busy computer can slow a program down, but one that still has work to do gets some processor
     time. One that gets none for STUCK_SECONDS is waiting, and its tests would never finish. Time is
     counted in looks at the program, so a laptop that slept or a paused program isn't called stuck.
     """
-    process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(output, "w") as file:
+        process = subprocess.Popen(command, cwd=cwd, stdout=file, stderr=file)
     pause, looks, idle, used = 0.2, 0, 0, None
     try:
         while True:
@@ -477,7 +482,8 @@ def check_broken_versions(everything):
         files = sorted({path for path, *_ in versions})
         unbroken = list(pool.map(lambda p: build.test(p, p.read_text(), clock, cpu), files))
         if bad := [p.name for p, result in zip(files, unbroken) if result != "survived"]:
-            return False, f"unbroken code fails here, so results mean nothing: {', '.join(bad)}", ""
+            why = "\n\n".join(build.unbroken_failures)
+            return False, f"unbroken code fails here, so results mean nothing: {', '.join(bad)}", why
         # A test that fails for another reason, such as sharing a file with other runs, would make broken
         # versions look caught. So hide unbroken copies among them, and trust nothing if one fails.
         smallest = min((p for p in source_files() if p.suffix == ".cpp" and p.name != "main.cpp"), key=lambda p: p.stat().st_size)
@@ -488,7 +494,8 @@ def check_broken_versions(everything):
         mixed += [copy] * (MINIMUM_CONTROLS - mixed.count(copy))
         mixed = list(zip(mixed, pool.map(lambda v: build.test(v[0], v[4], clock, cpu), mixed)))
         if any(result == "caught" for version, result in mixed if version is copy):
-            return False, "unbroken code fails when tests run at the same time, so results mean nothing", ""
+            why = "\n\n".join(build.unbroken_failures)
+            return False, "unbroken code fails when tests run at the same time, so results mean nothing", why
         results = [result for version, result in mixed if version is not copy]
     # Running many at once can use up the memory or the time, so rerun those alone.
     for n, result in enumerate(results):
