@@ -2,12 +2,18 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -258,6 +264,30 @@ std::string LoadError(const std::function<void(json&)>& damage,
   return "";
 }
 
+TEST(Model, SaysWhichPartsOfTheFileItIsDoneWith) {
+  const std::string weights = ReadFile(kTinyModel / "model.safetensors");
+  const auto file = std::as_bytes(std::span(weights));
+  std::set<std::size_t> starts;
+  std::size_t total = 0;
+  const llm::Model model(llm::ParseConfig(ReadFile(kTinyModel / "config.json")), file, [&](auto part) {
+    starts.insert(static_cast<std::size_t>(part.data() - file.data()));
+    total += part.size();
+  });
+  const std::size_t header = 8 + static_cast<unsigned char>(weights[0]) + 256u * static_cast<unsigned char>(weights[1]);
+  EXPECT_EQ(starts.size(), 26u);
+  EXPECT_EQ(*starts.begin(), header);
+  EXPECT_EQ(total, file.size() - header);
+}
+
+// Counts how much memory the program gives back, by standing in for the system's function.
+std::atomic<std::size_t> given_back = 0;
+
+TEST(Model, GivesBackTheMemoryOfTheFileWhileLoading) {
+  given_back = 0;
+  llm::Model::Load(kTinyModel);
+  EXPECT_GE(given_back, 20000u);
+}
+
 TEST(Model, RejectsWeightsThatDoNotFitTheConfig) {
   EXPECT_EQ(LoadError([](json&) {}), "");
   EXPECT_NE(LoadError([](json& header) {
@@ -295,3 +325,8 @@ TEST(Model, RejectsUnusableWeights) {
 }
 
 }  // namespace
+
+extern "C" int madvise(void* address, std::size_t size, int advice) noexcept {
+  if (advice == MADV_DONTNEED) given_back += size;
+  return static_cast<int>(syscall(SYS_madvise, address, size, advice));
+}

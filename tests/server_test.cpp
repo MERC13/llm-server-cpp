@@ -181,7 +181,7 @@ TEST_F(ServerTest, ExplainsWhatIsWrong) {
 }
 
 TEST_F(ServerTest, LimitsTheSizeOfRequests) {
-  const std::size_t limit = 4 * 1024 * 1024, rest = json{{"content", ""}}.dump().size();
+  const std::size_t limit = 1024 * 1024, rest = json{{"content", ""}}.dump().size();
   EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest, '!')}})["tokens"], json::array());
   EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest + 1, '!')}}, 413)["error"]["type"],
             "invalid_request_error");

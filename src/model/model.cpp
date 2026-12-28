@@ -45,10 +45,13 @@ Model Model::Load(const std::filesystem::path& folder) {
   const MappedFile config(folder / "config.json");
   const MappedFile weights(folder / "model.safetensors");
   const std::string_view text(reinterpret_cast<const char*>(config.bytes().data()), config.bytes().size());
-  return {ParseConfig(text), weights.bytes()};
+  // Without this, the whole file would be in memory next to the floats made from it.
+  return {ParseConfig(text), weights.bytes(), [&](std::span<const std::byte> part) { weights.Forget(part); }};
 }
 
-Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file) : config_(config) {
+Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file,
+             const std::function<void(std::span<const std::byte>)>& done_with)
+    : config_(config) {
   const std::map<std::string, FileTensor> tensors = ParseSafetensors(weight_file);
   const auto take = [&](const std::string& name, const std::vector<std::size_t>& shape) {
     const auto found = tensors.find(name);
@@ -58,6 +61,7 @@ Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file) 
     std::vector<float>& weights = weights_.emplace_back(tensor.bytes.size() / 2);
     WidenBf16(tensor.bytes, weights);
     CheckValues(name, weights);
+    if (done_with) done_with(tensor.bytes);
     return std::span<const float>(weights);
   };
 

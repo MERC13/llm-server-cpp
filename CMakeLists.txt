@@ -37,17 +37,6 @@ target_include_directories(llm PUBLIC src)
 target_compile_options(llm PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
 target_link_libraries(llm PUBLIC Threads::Threads PRIVATE nlohmann_json::nlohmann_json)
 
-if(LLM_FUZZ)
-  add_executable(load_model_fuzz tests/fuzz/load_model_fuzz.cpp)
-  target_link_libraries(load_model_fuzz PRIVATE llm)
-  target_link_options(load_model_fuzz PRIVATE -fsanitize=fuzzer)
-  return()
-endif()
-
-add_executable(llm_program src/main.cpp)
-set_target_properties(llm_program PROPERTIES OUTPUT_NAME llm)
-target_link_libraries(llm_program PRIVATE llm)
-
 # The server also needs an HTTP library and Hugging Face's tokenizer, which is written in Rust.
 FetchContent_Declare(
   httplib
@@ -77,6 +66,19 @@ target_include_directories(llm_server SYSTEM PUBLIC "${httplib_SOURCE_DIR}")
 target_compile_options(llm_server PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
 target_link_libraries(llm_server PUBLIC llm "${TOKENIZER_LIBRARY}" ${CMAKE_DL_LIBS} PRIVATE nlohmann_json::nlohmann_json)
 
+if(LLM_FUZZ)
+  foreach(target load_model_fuzz chat_request_fuzz)
+    add_executable(${target} tests/fuzz/${target}.cpp)
+    target_link_libraries(${target} PRIVATE llm_server)
+    target_link_options(${target} PRIVATE -fsanitize=fuzzer)
+    target_compile_definitions(${target} PRIVATE LLM_TEST_DATA="${PROJECT_SOURCE_DIR}/tests/data")
+  endforeach()
+  return()
+endif()
+
+add_executable(llm_program src/main.cpp)
+set_target_properties(llm_program PROPERTIES OUTPUT_NAME llm)
+target_link_libraries(llm_program PRIVATE llm)
 add_executable(server_program src/server/main.cpp)
 set_target_properties(server_program PROPERTIES OUTPUT_NAME llm-server)
 target_link_libraries(server_program PRIVATE llm_server)

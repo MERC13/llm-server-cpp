@@ -32,7 +32,10 @@ GAPS = ROOT / "tests/accepted_gaps.toml"
 SAMPLE = 150  # The most broken versions to test without --all.
 CONTROLS_PER_TEN, MINIMUM_CONTROLS = 1, 10  # Unbroken copies to hide among the broken versions.
 FUZZ_SECONDS, FUZZ_JOBS = 10, 4
-FUZZ_MINIMUM = 10_000  # Far fewer damaged files than usual means the fuzzer is hardly running.
+FUZZ_MINIMUM = 10_000  # Far fewer tries than usual means the fuzzer is hardly running.
+# Options for the example requests, so the fuzzer starts from some that use them.
+REQUESTS = [{}, {"max_tokens": 5}, {"stream": True, "stream_options": {"include_usage": True}},
+            {"temperature": 0, "n": 1, "stop": None}]  # fmt: skip
 STUCK_SECONDS = 10  # No test waits this long without using the processor.
 COMPILE_TIMEOUT = 120  # Broken code can keep a compiler busy almost forever.
 CODE_SUFFIXES = (".cpp", ".h", ".hpp")
@@ -144,29 +147,42 @@ def check_static_analysis():
 
 
 def check_damaged_files():
-    """Loads thousands of randomly damaged copies of the tiny model's weights and config."""
+    """Tries thousands of randomly damaged copies of the tiny model's weights and config, and of requests."""
     code, output = run(["cmake", "--build", "--preset", "fuzz"])
     if code:
         return False, "does not build", tail(output)
-    # The example goes in a new folder, because the fuzzer saves files it finds interesting there.
-    with tempfile.TemporaryDirectory(prefix="fuzz-") as folder:
-        example = (ROOT / "tests/data/tiny/model.safetensors").read_bytes()
-        (Path(folder) / "weights").write_bytes(example)
-        shutil.copy(ROOT / "tests/data/tiny/config.json", folder)
-        command = [str(ROOT / "build/fuzz/load_model_fuzz"), folder, f"-max_total_time={FUZZ_SECONDS}",
-                   f"-max_len={len(example) + 64}", "-print_final_stats=1",
-                   "-print_funcs=0"]  # fmt: skip
-        dictionary = ROOT / "tests/fuzz/safetensors.dict"
-        with futures.ThreadPoolExecutor(FUZZ_JOBS) as pool:
-            jobs = [pool.submit(run, [*command, f"-dict={dictionary}"], folder) for _ in range(FUZZ_JOBS)]
-            results = [job.result() for job in jobs]
-    files = sum(int(n) for _, text in results for n in re.findall(r"number_of_executed_units: (\d+)", text))
-    for code, text in results:
-        if code:
-            return False, "a damaged file crashed the loader", tail(text, 40)
-    if files < FUZZ_MINIMUM:
-        return False, f"tried only {files:,} damaged files, not {FUZZ_MINIMUM:,}", ""
-    return True, f"{files:,} damaged files, no crash", ""
+    tiny = ROOT / "tests/data/tiny"
+    chats = json.loads((tiny / "chats.json").read_text())["chats"]
+    requests = [json.dumps({"messages": chat["messages"], **extra}).encode() for chat, extra in zip(chats, REQUESTS)]
+    kinds = {
+        "load_model_fuzz": ("files", [tiny / "model.safetensors", tiny / "config.json"], "safetensors.dict"),
+        "chat_request_fuzz": ("requests", requests, "chat_request.dict"),
+    }
+
+    def fuzz(program, examples, dictionary):
+        # The examples go in a new folder, because the fuzzer saves inputs it finds interesting there.
+        with tempfile.TemporaryDirectory(prefix="fuzz-") as folder:
+            examples = [e if isinstance(e, bytes) else e.read_bytes() for e in examples]
+            for n, example in enumerate(examples):
+                (Path(folder) / f"example{n}").write_bytes(example)
+            command = [str(ROOT / "build/fuzz" / program), folder, f"-max_total_time={FUZZ_SECONDS}",
+                       f"-max_len={max(map(len, examples)) + 64}", "-print_final_stats=1", "-print_funcs=0",
+                       f"-dict={ROOT / 'tests/fuzz' / dictionary}"]  # fmt: skip
+            with futures.ThreadPoolExecutor(FUZZ_JOBS) as pool:
+                return [job.result() for job in [pool.submit(run, command, folder) for _ in range(FUZZ_JOBS)]]
+
+    with futures.ThreadPoolExecutor() as pool:
+        jobs = {kind: pool.submit(fuzz, program, *rest) for program, (kind, *rest) in kinds.items()}
+    counts = []
+    for kind, job in jobs.items():
+        tried = sum(int(n) for _, text in job.result() for n in re.findall(r"number_of_executed_units: (\d+)", text))
+        for code, text in job.result():
+            if code:
+                return False, f"one of the damaged {kind} caused a crash", tail(text, 40)
+        if tried < FUZZ_MINIMUM:
+            return False, f"tried only {tried:,} damaged {kind}, not {FUZZ_MINIMUM:,}", ""
+        counts.append(f"{tried:,} {kind}")
+    return True, f"{' and '.join(counts)}, no crash", ""
 
 
 def check_real_model():
@@ -176,9 +192,12 @@ def check_real_model():
     code, output = run(["cmake", "--build", "--preset", "release"])
     if code:
         return False, "does not build", tail(output)
-    code, output = run([str(python), "scripts/check_model.py"])
+    # One after the other, because each needs 3 GB of memory.
+    results = [run([str(python), f"scripts/{name}.py"]) for name in ("check_model", "check_server")]
+    output = "\n".join(text for _, text in results)
     passed = len(re.findall(r"^pass ", output, re.M))
-    return code == 0, f"{passed} of {len(re.findall('^(?:pass|FAIL) ', output, re.M))} targets met", output
+    detail = f"{passed} of {len(re.findall('^(?:pass|FAIL) ', output, re.M))} targets met"
+    return not any(code for code, _ in results), detail, output
 
 
 # --- Breaking the code on purpose ---

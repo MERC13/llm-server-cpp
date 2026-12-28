@@ -217,4 +217,37 @@ TEST(MappedFile, EmptyFileHasNoBytes) {
   EXPECT_FALSE(IsOpen(path.get())) << "the file descriptor was never closed";
 }
 
+// How much of the file's mapping is in memory, in bytes.
+std::size_t InMemory(const fs::path& path) {
+  std::ifstream maps("/proc/self/smaps");
+  bool found = false;
+  for (std::string line; std::getline(maps, line);) {
+    if (line.find(path.string()) != std::string::npos) found = true;
+    if (found && line.starts_with("Rss:")) return std::stoul(line.substr(4)) * 1024;
+  }
+  return 0;
+}
+
+TEST(MappedFile, GivesBackMemoryButCanStillBeRead) {
+  const TempPath path("forget");
+  std::string contents;
+  for (int n = 0; n < 40; ++n) contents += MakeContents(n);
+  path.Write(contents);
+  const llm::MappedFile file(path.get());
+  ASSERT_EQ(ToString(file.bytes()), contents);
+  const std::size_t all = InMemory(path.get());
+  ASSERT_GE(all, contents.size());
+
+  // Starts and ends in the middle of a page. The system may bring in neighbouring pages when one is
+  // read, so nothing is read before measuring.
+  file.Forget(file.bytes().subspan(50000, 100000));
+  const std::size_t less = InMemory(path.get());
+  EXPECT_LE(less, all - 100000);
+  EXPECT_GT(less, contents.size() - 100000 - 2 * 4096);
+  EXPECT_EQ(ToString(file.bytes()), contents);
+
+  file.Forget(file.bytes());
+  EXPECT_EQ(InMemory(path.get()), 0u);
+}
+
 }  // namespace

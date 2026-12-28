@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "server/chat.h"
+#include "server/one_thread.h"
 
 namespace llm {
 namespace {
@@ -20,7 +21,8 @@ namespace {
 using nlohmann::json;
 
 const char* const kJson = "application/json";
-constexpr std::size_t kLargestBody = 4 * 1024 * 1024;
+// Several times as much as a text that fills the model's whole context.
+constexpr std::size_t kLargestBody = 1024 * 1024;
 // Used if the client sets no limit. Memory for the whole answer is set aside before it starts.
 constexpr std::size_t kDefaultAnswer = 1024;
 
@@ -127,7 +129,7 @@ class Server::Implementation {
 
   void Chat(const httplib::Request& request, httplib::Response& response) {
     const ChatRequest chat = ParseChatRequest(request.body);
-    std::vector<int> prompt = format_.Prompt(chat.messages);
+    std::vector<int> prompt = encoder_.Run([&] { return format_.Prompt(chat.messages); });
     const std::size_t limit = model_.config().max_tokens, room = limit - std::min(limit, prompt.size());
     const std::size_t count = chat.max_tokens.value_or(std::min(kDefaultAnswer, room));
     if (room == 0 || count > room) {
@@ -194,12 +196,13 @@ class Server::Implementation {
     return true;
   }
 
-  void Tokenize(const httplib::Request& request, httplib::Response& response) const {
+  void Tokenize(const httplib::Request& request, httplib::Response& response) {
     const json body = json::parse(request.body, nullptr, false);
     if (!body.is_object() || !body.contains("content") || !body["content"].is_string()) {
       throw std::invalid_argument("the request must be a JSON object with text called 'content'");
     }
-    Send(response, {{"tokens", tokenizer_.Encode(body["content"].get<std::string>())}});
+    const auto text = body["content"].get<std::string>();
+    Send(response, {{"tokens", encoder_.Run([&] { return tokenizer_.Encode(text); })}});
   }
 
   const std::string name_;
@@ -207,6 +210,8 @@ class Server::Implementation {
   const Tokenizer& tokenizer_;
   const Compute compute_;
   const ChatFormat format_;
+  // Turning a large text into tokens leaves about 100 MB behind on every thread that did it.
+  OneThread encoder_;
   std::mutex turn_;  // Held while an answer is made.
   std::atomic<bool> stopping_ = false;
   std::atomic<std::size_t> answers_ = 0;

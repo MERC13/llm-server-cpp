@@ -31,7 +31,9 @@ class Model {
   // Loads config.json and model.safetensors. Throws std::runtime_error if either is unusable.
   static Model Load(const std::filesystem::path& folder);
 
-  Model(const ModelConfig& config, std::span<const std::byte> weight_file);
+  // Calls `done_with` for each part of the file once it's no longer needed.
+  Model(const ModelConfig& config, std::span<const std::byte> weight_file,
+        const std::function<void(std::span<const std::byte>)>& done_with = {});
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
