@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
@@ -11,6 +10,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <optional>
@@ -58,20 +58,42 @@ std::string Problem(llm::Answer& answer) {
   return "";
 }
 
-// Every list of floats for the model's math is allocated with an alignment. The function at the end of this file
-// counts those that have the size of one memory block.
-std::atomic<std::size_t> block_bytes = 0, blocks_now = 0, blocks_most = 0;
-
+// Counts the memory blocks that exist. Every list of floats for the model's math is allocated with an alignment,
+// and the functions at the end of this file note those that have the size of a block.
 class CountBlocks {
  public:
   explicit CountBlocks(const llm::ModelConfig& config) {
-    blocks_now = blocks_most = 0;
-    block_bytes = config.layers * 2 * config.kv_size() * llm::KvBlock::kTokens * sizeof(float);
+    const std::lock_guard lock(mutex);
+    size = config.layers * 2 * config.kv_size() * llm::KvBlock::kTokens * sizeof(float);
+    blocks.clear();
+    most_blocks = 0;
   }
-  ~CountBlocks() { block_bytes = 0; }
+  ~CountBlocks() {
+    const std::lock_guard lock(mutex);
+    size = 0;
+  }
   CountBlocks(const CountBlocks&) = delete;
   CountBlocks& operator=(const CountBlocks&) = delete;
-  std::size_t most() const { return blocks_most; }
+
+  static std::size_t most() {
+    const std::lock_guard lock(mutex);
+    return most_blocks;
+  }
+  static void Add(void* memory, std::size_t its_size) {
+    const std::lock_guard lock(mutex);
+    if (its_size != size) return;
+    blocks.insert(memory);
+    most_blocks = std::max(most_blocks, blocks.size());
+  }
+  static void Remove(void* memory) {
+    const std::lock_guard lock(mutex);
+    blocks.erase(memory);
+  }
+
+ private:
+  inline static std::mutex mutex;
+  inline static std::size_t size = 0, most_blocks = 0;
+  inline static std::set<void*> blocks;
 };
 
 class SchedulerTest : public testing::Test {
@@ -578,16 +600,14 @@ TEST_F(SharingTest, NeverChangesAnAnswer) {
 }  // namespace
 
 void* operator new(std::size_t size, std::align_val_t alignment) {
-  if (size == block_bytes) blocks_most = std::max<std::size_t>(blocks_most, ++blocks_now);
   const auto step = static_cast<std::size_t>(alignment);
   void* memory = std::aligned_alloc(step, (size + step - 1) / step * step);
   if (memory == nullptr) throw std::bad_alloc();
+  CountBlocks::Add(memory, size);
   return memory;
 }
 
-void operator delete(void* memory, std::size_t size, std::align_val_t /*alignment*/) noexcept {
-  if (size == block_bytes) --blocks_now;
+void operator delete(void* memory, std::align_val_t /*alignment*/) noexcept {
+  CountBlocks::Remove(memory);
   std::free(memory);
 }
-
-void operator delete(void* memory, std::align_val_t /*alignment*/) noexcept { std::free(memory); }

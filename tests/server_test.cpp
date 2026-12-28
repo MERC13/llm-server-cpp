@@ -693,7 +693,7 @@ TEST(ServerProgram, CanBeToldNotToShare) {
       const json known = json::parse(second->body)["usage"]["prompt_tokens_details"]["cached_tokens"];
       EXPECT_EQ(known > 0, sharing != "off") << sharing << ": " << known;
     }
-    pthread_kill(program.native_handle(), SIGTERM);
+    pthread_kill(program.native_handle(), SIGINT);
     program.join();
   }
 }

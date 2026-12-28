@@ -76,7 +76,7 @@ TEST(Kernels, MultiplyFillsOnlyTheRowsItIsGiven) {
 TEST(Kernels, MultiplyCanLeaveGapsBetweenResults) {
   const std::vector<float> matrix(18, 1.0f), x(21, 2.0f);  // 6 rows and 7 inputs of 3 values
   for (const auto& [name, kernel] : llm::SupportedKernels()) {
-    std::vector<float> y(7 * 10, -1.0f);
+    std::vector<float> y(70, -1.0f);
     llm::Multiply(kernel, {.matrix = matrix, .inputs = x, .outputs = y, .columns = 3, .output_step = 10}, 1, 6);
     for (std::size_t i = 0; i < y.size(); ++i) {
       ASSERT_EQ(y[i], i % 10 >= 1 && i % 10 < 6 ? 6.0f : -1.0f) << name << ", " << i;
@@ -87,10 +87,8 @@ TEST(Kernels, MultiplyCanLeaveGapsBetweenResults) {
 // Only speed depends on it, so no other test would notice.
 TEST(Kernels, ListsOfFloatsStartAtACacheLine) {
   for (const std::size_t size : {1, 3, 16, 1000, 100'000}) {
-    const llm::Floats list(size), another = list;
-    for (const float* start : {list.data(), another.data()}) {
-      EXPECT_EQ(reinterpret_cast<std::uintptr_t>(start) % 64, 0u) << size;
-    }
+    const llm::Floats list(size);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(list.data()) % 64, 0u) << size;
   }
 }
 

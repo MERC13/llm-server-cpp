@@ -22,7 +22,7 @@ struct CacheAligned {
   template <typename Other>
   explicit CacheAligned(const CacheAligned<Other>& /*other*/) {}
   T* allocate(std::size_t count) { return static_cast<T*>(::operator new(count * sizeof(T), kAlignment)); }
-  void deallocate(T* list, std::size_t count) { ::operator delete(list, count * sizeof(T), kAlignment); }
+  void deallocate(T* list, std::size_t /*count*/) { ::operator delete(list, kAlignment); }
   bool operator==(const CacheAligned&) const = default;
 };
 using Floats = std::vector<float, CacheAligned<float>>;  // For everything that goes into a multiplication.
