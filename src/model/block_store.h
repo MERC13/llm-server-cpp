@@ -37,8 +37,7 @@ class BlockStore {
   static Key KeyOf(std::span<const int> text, KvCache& cache, std::size_t block);
 
   std::map<Key, std::shared_ptr<KvBlock>> blocks_;
-  std::uint64_t last_id_ = 1;  // 0 is for blocks that aren't in the store, and 1 for the start of a text.
-  std::uint64_t now_ = 0;      // Counts the calls of Keep.
+  std::uint64_t now_{};  // Grows with every block that is used.
 };
 
 }  // namespace llm

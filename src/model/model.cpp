@@ -216,8 +216,8 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
   mixed.assign(tokens * hidden, 0.0f);
   compute.workers.ForEach(tokens * config_.heads, [&](std::size_t first, std::size_t last) {
     std::vector<float> scores;
-    for (std::size_t item = first, together = 0; item < last; item += together) {
-      together = std::min(last - item, sharing - item % sharing);
+    for (std::size_t item = first; item < last;) {
+      const std::size_t together = std::min(last - item, sharing - item % sharing);
       const Place& place = places[item / config_.heads];
       const std::size_t head = item % config_.heads / sharing;
       // A token sees itself and the tokens before it, but not the later ones that go through with it.
@@ -243,6 +243,7 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
           for (std::size_t i = 0; i < size; ++i) out[i] += score * value[i];
         }
       }
+      item += together;
     }
   });
   MultiplyOnAllThreads(compute,

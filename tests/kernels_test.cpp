@@ -86,6 +86,7 @@ TEST(Kernels, MultiplyCanLeaveGapsBetweenResults) {
 
 // Only speed depends on it, so no other test would notice.
 TEST(Kernels, ListsOfFloatsStartAtACacheLine) {
+  EXPECT_EQ(llm::CacheAligned<float>(), llm::CacheAligned<float>());  // C++ demands that they can be compared.
   for (const std::size_t size : {1, 3, 16, 1000, 100'000}) {
     const llm::Floats list(size);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(list.data()) % 64, 0u) << size;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <utility>
 
 namespace llm {
@@ -132,16 +133,16 @@ bool Scheduler::HasMemoryFor(const Job& next) const {
 }
 
 auto Scheduler::ReaderFor(Jobs::iterator job, std::span<const Jobs::iterator> prompts) const -> Jobs::iterator {
-  const std::size_t start = job->cache.length(), end = start + KvBlock::kTokens;
+  const std::size_t block = job->cache.length() / KvBlock::kTokens, end = (block + 1) * KvBlock::kTokens;
   // It has to read the last token itself, and the rest of a block that it has started.
-  if (!limits_.sharing || start % KvBlock::kTokens != 0 || end >= job->tokens.size()) return job;
-  const auto progress = [&](Jobs::iterator other) -> std::size_t {
-    const std::size_t length = other->cache.length();
-    const bool same = length >= start && length < end && other->tokens.size() >= end &&
-                      std::ranges::equal(std::span(other->tokens).first(end), std::span(job->tokens).first(end));
-    return same ? length + 1 : 0;
-  };
-  return *std::ranges::max_element(prompts, {}, progress);  // The first of them if they are equally far.
+  if (!limits_.sharing || job->cache.length() % KvBlock::kTokens != 0 || end >= job->tokens.size()) return job;
+  std::vector<Jobs::iterator> same;
+  std::ranges::copy_if(prompts, std::back_inserter(same), [&](const auto other) {
+    return other->cache.length() / KvBlock::kTokens == block && other->tokens.size() >= end &&
+           std::ranges::equal(std::span(other->tokens).first(end), std::span(job->tokens).first(end));
+  });
+  // Whoever has read the most of it, or the first of them if they are equally far.
+  return *std::ranges::max_element(same, {}, [](const auto other) { return other->cache.length(); });
 }
 
 void Scheduler::Pass() {
@@ -176,7 +177,7 @@ void Scheduler::Pass() {
   std::size_t room = std::max(compute_.block, pieces.size() + 2) - pieces.size();
   // Half of the room is for the prompt with the least left to read, so that a short question hardly has to
   // wait for a long prompt. The rest is used in the order they arrived, so that none waits forever.
-  if (readers.size() > 1) {
+  if (!readers.empty()) {
     const auto shortest = *std::ranges::min_element(prompts, {}, [](const auto job) { return job->unread(); });
     const auto first = std::ranges::find(readers, ReaderFor(shortest, prompts));
     if (first != readers.begin()) {

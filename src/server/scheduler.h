@@ -34,7 +34,7 @@ class Answer {
   friend class Scheduler;
   struct State {
     std::queue<int> tokens;
-    std::size_t known = 0;
+    std::size_t known{};
     bool ended = false;
     std::string problem;  // Why it ended, if that was too early.
   };

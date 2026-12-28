@@ -412,6 +412,44 @@ TEST_F(SharingTest, GoesSeparateWaysWhereTheTextsDiffer) {
   EXPECT_EQ(order_, "a" "aaaaaaaa" "ab" "aa" "ac" "a");
 }
 
+// b was first and c is shorter, so both would get a part of the room. But they start with the same 32 tokens, and
+// one of them reads those with all of the room. That is b, because it was first.
+TEST_F(SharingTest, DoesNotReadTheSameTextTwiceAtTheSameTime) {
+  llm::Scheduler scheduler(model_, compute_, {});
+  const auto a = StartAndHold(scheduler, 'a', 20);
+  const auto b = Start(scheduler, 'b', Join(Text(1, 32), Text(0, 6)), 1), c = Start(scheduler, 'c', Join(Text(1, 32), {9}), 1);
+  go_on_.release();
+  for (const auto& answer : {a, b, c}) All(*answer);
+  // 11 passes of 3 tokens for the 32 tokens and the first of b's own. In the next one, c needs 1 token and b gets
+  // 2, which leaves it 3 for the last one.
+  EXPECT_EQ(order_, "a" "aaaaaaaaaaa" "ac" "ab" "aaaaaa");
+  EXPECT_EQ(b->known(), 0u);
+  EXPECT_EQ(c->known(), 32u);
+}
+
+// c is exactly one block, so it has to read all of it itself to get its token, and can't leave it to b. Each gets
+// half of the room for 8 tokens, so c has its token after 4 passes. Then b has all of it for its other 17.
+TEST_F(SharingTest, ReadsTheLastTokenOfItsPromptItself) {
+  compute_.block = 9;
+  llm::Scheduler scheduler(model_, compute_, {});
+  const auto a = StartAndHold(scheduler, 'a', 12);
+  const auto b = Start(scheduler, 'b', Text(1, 33), 1), c = Start(scheduler, 'c', Text(1, 16), 1);
+  go_on_.release();
+  for (const auto& answer : {a, b, c}) All(*answer);
+  EXPECT_EQ(order_, "a" "aaa" "ac" "aa" "ab" "aaaa");
+}
+
+// All of them fit in one pass, but c lets b read their common block first.
+TEST_F(SharingTest, WaitsForAPromptThatEndsWithTheBlock) {
+  compute_.block = 48;
+  llm::Scheduler scheduler(model_, compute_, {});
+  const auto a = StartAndHold(scheduler, 'a', 5);
+  const auto b = Start(scheduler, 'b', Text(1, 16), 1), c = Start(scheduler, 'c', Text(1, 20), 1);
+  go_on_.release();
+  for (const auto& answer : {a, b, c}) All(*answer);
+  EXPECT_EQ(order_, "a" "ab" "ac" "aa");
+}
+
 // c waits for b to read their common text. When b's client leaves, c has to read it.
 TEST_F(SharingTest, SomeoneElseGoesOnWhenTheReaderLeaves) {
   llm::Scheduler scheduler(model_, compute_, {.running = 3});

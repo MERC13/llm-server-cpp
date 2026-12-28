@@ -21,8 +21,8 @@ struct KvBlock {
   // For each layer, the keys and then the values. Each head has its part of them for all tokens in one place,
   // because that is what attention reads together.
   Floats numbers;
-  // For the BlockStore, which numbers its blocks and notes when each was last used.
-  std::uint64_t id = 0, last_used = 0;
+  // For the BlockStore. The id is 0 until the block is in the store.
+  std::uint64_t id = 0, last_used{};
 };
 
 // The keys and values of every token one request has seen, so no token is processed twice.
