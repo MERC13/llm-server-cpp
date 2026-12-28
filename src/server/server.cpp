@@ -60,7 +60,7 @@ class Server::Implementation {
     // Without this, a connection takes a thread even while its client asks for nothing.
     http_.set_keep_alive_parking(true);
     const std::size_t threads = limits.running + limits.waiting + kMoreRequests;
-    http_.new_task_queue = [threads] { return new httplib::ThreadPool(8, threads); };
+    http_.new_task_queue = [threads] { return new httplib::ThreadPool(threads); };
     http_.Post("/v1/chat/completions",
                Reading([this](const httplib::Request& in, std::string body, httplib::Response& out) {
                  Chat(in, std::move(body), out);
@@ -164,11 +164,8 @@ class Server::Implementation {
       return format_.Prompt(std::exchange(chat.messages, {}));
     });
     const std::size_t prompt = tokens.size(), limit = model_.config().max_tokens, room = limit - std::min(limit, prompt);
-    const std::size_t count = chat.max_tokens.value_or(std::min(kDefaultAnswer, room));
-    if (room == 0 || count > room) {
-      throw std::invalid_argument("the model can handle " + std::to_string(limit) + " tokens, but the messages have " +
-                                  std::to_string(prompt) + " and max_tokens is " + std::to_string(count));
-    }
+    // At least one token, so that a prompt that leaves no room is refused.
+    const std::size_t count = chat.max_tokens.value_or(std::clamp(room, std::size_t{1}, kDefaultAnswer));
     const auto is_end = [this](int token) { return format_.EndsAnswer(token); };
     const std::shared_ptr<Answer> answer = scheduler_.Start(std::move(tokens), count, is_end);
     const std::string id = "chatcmpl-" + std::to_string(Now()) + "-" + std::to_string(++answers_);

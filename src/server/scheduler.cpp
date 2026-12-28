@@ -9,42 +9,41 @@
 namespace llm {
 namespace {
 
+using namespace std::chrono_literals;
+
 // How long someone can be gone before a request that gets no tokens notices.
-constexpr std::chrono::milliseconds kPatience{50};
+constexpr std::chrono::milliseconds kPatience = 50ms;
 const char* const kBrokenOff = "the answer was broken off";
 
 }  // namespace
 
 std::optional<int> Answer::Next(const std::function<bool()>& wanted) {
-  std::unique_lock lock(mutex_);
   do {
     if (!wanted()) throw std::runtime_error("nobody wants the answer any more");
-  } while (!changed_.wait_for(lock, kPatience, [this] { return ended_ || !tokens_.empty(); }));
-  if (!tokens_.empty()) {
-    const int token = tokens_.front();
-    tokens_.pop();
-    return token;
-  }
-  if (!problem_.empty()) throw std::runtime_error(problem_);
-  return std::nullopt;
+  } while (!state_.WaitFor(kPatience, [](const State& state) { return state.ended || !state.tokens.empty(); }));
+  return state_.Use([](State& state) -> std::optional<int> {
+    if (!state.tokens.empty()) {
+      const int token = state.tokens.front();
+      state.tokens.pop();
+      return token;
+    }
+    if (!state.problem.empty()) throw std::runtime_error(state.problem);
+    return std::nullopt;
+  });
 }
 
 void Answer::Add(int token, bool is_last) {
-  {
-    const std::lock_guard lock(mutex_);
-    tokens_.push(token);
-    ended_ = is_last;
-  }
-  changed_.notify_one();
+  state_.Use([&](State& state) {
+    state.tokens.push(token);
+    state.ended = is_last;
+  });
 }
 
 void Answer::Fail(const std::string& problem) {
-  {
-    const std::lock_guard lock(mutex_);
-    problem_ = problem;
-    ended_ = true;
-  }
-  changed_.notify_one();
+  state_.Use([&](State& state) {
+    state.problem = problem;
+    state.ended = true;
+  });
 }
 
 Scheduler::Scheduler(const Model& model, const Compute& compute, const SchedulerLimits& limits)
@@ -57,15 +56,15 @@ std::shared_ptr<Answer> Scheduler::Start(std::vector<int> prompt, std::size_t co
   CheckLength(model_.config(), prompt.size(), count);
   auto answer = std::make_shared<Answer>();
   const std::size_t needs = prompt.size() + count;
-  {
-    const std::lock_guard lock(mutex_);
+  requests_.Use([&](Requests& requests) {
+    // With the lock held, so that a request can't arrive after the last look at who is waiting.
     if (thread_.get_stop_token().stop_requested()) throw std::runtime_error(kBrokenOff);
-    if (waiting_.size() + running_.size() >= limits_.waiting + limits_.running) {
+    if (requests.waiting.size() + requests.running >= limits_.waiting + limits_.running) {
       throw Busy("the server is busy, try again later");
     }
-    waiting_.push_back({.answer = answer, .tokens = std::move(prompt), .left = count, .is_end = std::move(is_end), .needs = needs});
-  }
-  added_.notify_one();
+    requests.waiting.push_back(
+        {.answer = answer, .tokens = std::move(prompt), .left = count, .is_end = std::move(is_end), .needs = needs});
+  });
   return answer;
 }
 
@@ -77,40 +76,43 @@ void Scheduler::Run(const std::stop_token& stop) {
       if (const auto answer = job.answer.lock()) answer->Fail(problem);
     }
   };
-  while (Admit(stop)) {
+  for (;;) {
+    if (running_.empty()) requests_.Wait(stop, [](const Requests& requests) { return !requests.waiting.empty(); });
+    if (stop.stop_requested()) break;
+    Admit();
     try {
       Pass();
     } catch (const std::exception& problem) {
-      std::list<Job> failed;
-      {
-        const std::lock_guard lock(mutex_);
-        failed.swap(running_);
-      }
+      const std::list<Job> failed = std::exchange(running_, {});
+      CountRunning();
       fail(failed, problem.what());
     }
   }
-  const std::lock_guard lock(mutex_);
   fail(running_, kBrokenOff);
-  fail(waiting_, kBrokenOff);
+  requests_.Use([&](const Requests& requests) { fail(requests.waiting, kBrokenOff); });
 }
 
-// Waits until there is work, and decides who takes part in the next pass. Returns false if there won't
-// be one.
-bool Scheduler::Admit(const std::stop_token& stop) {
-  std::unique_lock lock(mutex_);
-  added_.wait(lock, stop, [this] { return !waiting_.empty() || !running_.empty(); });
-  if (stop.stop_requested()) return false;
+// Decides who takes part in the next pass.
+void Scheduler::Admit() {
+  const auto unwanted = [](const Job& job) { return job.answer.expired(); };
+  std::erase_if(running_, unwanted);
   std::size_t needs = 0;
-  for (std::list<Job>* jobs : {&waiting_, &running_}) {
-    std::erase_if(*jobs, [](const Job& job) { return job.answer.expired(); });
-  }
   for (const Job& job : running_) needs += job.needs;
-  while (!waiting_.empty() && running_.size() < limits_.running) {
-    needs += waiting_.front().needs;
-    if (needs > limits_.tokens) break;
-    running_.splice(running_.end(), waiting_, waiting_.begin());
-  }
-  return true;
+  requests_.Use([&](Requests& requests) {
+    std::list<Job>& waiting = requests.waiting;
+    std::erase_if(waiting, unwanted);
+    while (!waiting.empty() && running_.size() < limits_.running) {
+      needs += waiting.front().needs;
+      if (needs > limits_.tokens) break;
+      running_.splice(running_.end(), waiting, waiting.begin());
+    }
+    requests.running = running_.size();
+  });
+}
+
+// Tells everyone how many places are taken.
+void Scheduler::CountRunning() {
+  requests_.Use([this](Requests& requests) { requests.running = running_.size(); });
 }
 
 void Scheduler::Pass() {
@@ -118,10 +120,11 @@ void Scheduler::Pass() {
   std::vector<std::list<Job>::iterator> finished_reading;
   const auto add = [&](std::list<Job>::iterator job, std::size_t count) {
     if (!job->cache) job->cache.emplace(model_.config(), job->needs);
-    pieces.push_back({.tokens = std::span(job->tokens).subspan(job->read, count), .cache = &*job->cache});
+    const std::span<const int> tokens = std::span(job->tokens).subspan(job->read, count);
     job->read += count;
-    pieces.back().wants_scores = job->unread() == 0;
-    if (job->unread() == 0) finished_reading.push_back(job);
+    const bool finished = job->unread() == 0;
+    pieces.push_back({.tokens = tokens, .cache = &*job->cache, .wants_scores = finished});
+    if (finished) finished_reading.push_back(job);
   };
   // First the answers, which have one new token each. New prompts share what is left of the block.
   std::vector<std::list<Job>::iterator> prompts;
@@ -150,9 +153,8 @@ void Scheduler::Pass() {
     const bool is_last = job->is_end(token) || job->left == 1;
     const std::shared_ptr<Answer> answer = job->answer.lock();
     if (is_last) {
-      // Before anyone hears of it, so that a client that comes back at once finds the place free.
-      const std::lock_guard lock(mutex_);
       running_.erase(job);
+      CountRunning();  // Before anyone hears of it, so a client that comes back at once finds the place free.
     } else {
       --job->left;
       job->tokens.assign(1, token);

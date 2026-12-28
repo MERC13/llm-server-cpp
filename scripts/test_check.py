@@ -160,10 +160,13 @@ GROUPS = [
     ],
 ]  # fmt: skip
 # Both bugs once got past every check. This runs alone, because the real model needs the memory.
-REAL_CASE = ("server slow and leaking", [REAL],
+REAL_CASE = ("server slow, leaking and blocking", [REAL],
              [("src/server/program.cpp", ".kernel = options.kernel", ".kernel = Kernel::kScalar"),
-              ("src/server/server.cpp", "prompt = reader_.Run([&] {", "prompt = std::invoke([&] {")],
-             {}, False, "FAIL  speed", "FAIL  peak memory")  # fmt: skip
+              ("src/server/server.cpp", "tokens = reader_.Run([&] {", "tokens = std::invoke([&] {"),
+              ("src/server/server.cpp", "http_.set_keep_alive_parking(true);", ""),
+              ("src/server/server.cpp", "http_.new_task_queue = [threads] {", "std::ignore = [threads] {"),
+              ("src/server/scheduler.cpp", "std::min(job->unread(), room)", "job->unread()")],
+             {}, False, "FAIL  speed", "FAIL  peak memory", "FAIL  no pauses", "FAIL  health in a crowd")  # fmt: skip
 
 
 def sh(command, cwd):

@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "deadline.h"
 #include "server/program.h"
 #include "tiny_model.h"
 
@@ -46,14 +47,6 @@ llm::ModelConfig Roomy() {
   config.max_tokens = 10000;
   return config;
 }
-
-// Ends the program if the server hangs, because the HTTP library would wait forever.
-struct Deadline {
-  Deadline() { alarm(60); }
-  ~Deadline() { alarm(0); }
-  Deadline(const Deadline&) = delete;
-  Deadline& operator=(const Deadline&) = delete;
-};
 
 // The options that were set on any connection, noted by standing in for the system's function below.
 std::mutex options_mutex;
@@ -395,6 +388,24 @@ class Connection {
  private:
   int socket_ = socket(AF_INET, SOCK_STREAM, 0);
 };
+
+// A client that sends its request slowly takes a thread, and there are 128 more than requests that can be
+// accepted. That's a limit, so that clients can't make the server start any number of threads.
+TEST_F(SmallServerTest, HasThreadsForMoreThanTheAcceptedRequests) {
+  const std::string half = "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n";
+  std::vector<std::unique_ptr<Connection>> clients(129);
+  for (auto& client : clients) client = std::make_unique<Connection>(port_, half);
+  const auto healthy = [&](std::chrono::milliseconds patience) {
+    httplib::Client client("127.0.0.1", port_);
+    client.set_read_timeout(patience);
+    return static_cast<bool>(client.Get("/health"));
+  };
+  EXPECT_TRUE(healthy(std::chrono::seconds(4)));
+  clients.push_back(std::make_unique<Connection>(port_, half));
+  int answers = 0;  // The last connection may not have its thread yet.
+  while (answers < 20 && healthy(std::chrono::milliseconds(300))) ++answers;
+  EXPECT_LT(answers, 20);
+}
 
 // Would have room for all of these to wait, which is more than the HTTP library has threads for.
 class CrowdedServerTest : public RoomyServerTest {

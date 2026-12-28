@@ -229,6 +229,7 @@ TEST(Model, RejectsBadInput) {
   EXPECT_THROW(forward({-1}), std::invalid_argument);
   EXPECT_THROW(forward({1, 2, 41}), std::invalid_argument);
   // A rejected block must leave nothing behind, so the whole length is still free.
+  EXPECT_THROW(model.Forward(std::vector<int>{1, 2, 3, 41}, cache, {.workers = workers, .block = 2}), std::invalid_argument);
   EXPECT_NO_THROW(forward(std::vector<int>(62, 1)));
   EXPECT_NO_THROW(forward({0, 40}));
   EXPECT_THROW(forward({1}), std::length_error);

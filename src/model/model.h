@@ -28,7 +28,7 @@ struct Compute {
 struct Piece {
   std::span<const int> tokens;
   KvCache* cache;  // Belongs to the sequence.
-  bool wants_scores = true;  // Computing them takes a quarter of the weights, so skip it if there's more to read.
+  bool wants_scores;  // Computing them takes a quarter of the weights, so skip it if there's more to read.
 };
 
 // A Qwen2 model with its weights as 32-bit floats. Nothing changes after loading, so any number of

@@ -4,15 +4,18 @@
 
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <semaphore>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "deadline.h"
 #include "tiny_model.h"
 
 namespace {
@@ -71,6 +74,7 @@ class SchedulerTest : public testing::Test {
     return answer;
   }
 
+  const Deadline deadline_;
   llm::Model model_ = llm::Model::Load(kTinyModel);
   llm::Workers workers_{2};
   llm::Compute compute_{.workers = workers_, .block = 4};
@@ -166,6 +170,22 @@ TEST_F(SchedulerTest, LimitsHowManyRunAndWait) {
   go_on_.release();
 }
 
+// What the owner decided, and memory for 16 prompts of 1,030 tokens with the longest answers by default.
+TEST(SchedulerLimits, AreTheOnesWeChose) {
+  EXPECT_EQ(llm::SchedulerLimits{}.running, 16u);
+  EXPECT_EQ(llm::SchedulerLimits{}.waiting, 64u);
+  EXPECT_EQ(llm::SchedulerLimits{}.tokens, 16u * (1030 + 1024));
+}
+
+TEST_F(SchedulerTest, SleepsWhenThereIsNothingToDo) {
+  llm::Scheduler scheduler(model_, compute_, {});
+  All(*Start(scheduler, 'a', 1, 1));
+  std::this_thread::sleep_for(20ms);
+  const std::clock_t before = std::clock();  // The processor time of the whole program.
+  std::this_thread::sleep_for(200ms);
+  EXPECT_LT(std::clock() - before, CLOCKS_PER_SEC / 10);
+}
+
 // Room for 64 tokens in total, which is as many as one request may need.
 TEST_F(SchedulerTest, SetsAsideMemoryForTheWholeAnswer) {
   llm::Scheduler scheduler(model_, compute_, {.running = 16, .waiting = 16, .tokens = 10});
@@ -247,7 +267,7 @@ TEST_F(SchedulerTest, RejectsLengthsTheModelCannotHandle) {
 
 }  // namespace
 
-extern "C" int malloc_trim(std::size_t) noexcept {
-  ++trims;
+extern "C" int malloc_trim(std::size_t keep) noexcept {
+  if (keep == 0) ++trims;
   return 1;
 }

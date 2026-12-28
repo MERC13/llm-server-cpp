@@ -1,11 +1,9 @@
 #pragma once
 
-#include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <queue>
 #include <stdexcept>
@@ -15,6 +13,7 @@
 #include <vector>
 
 #include "model/model.h"
+#include "server/shared.h"
 
 namespace llm {
 
@@ -33,14 +32,15 @@ class Answer {
 
  private:
   friend class Scheduler;
+  struct State {
+    std::queue<int> tokens;
+    bool ended = false;
+    std::string problem;  // Why it ended, if that was too early.
+  };
   void Add(int token, bool is_last);
   void Fail(const std::string& problem);
 
-  std::mutex mutex_;
-  std::condition_variable changed_;
-  std::queue<int> tokens_;
-  bool ended_ = false;
-  std::string problem_;  // Why it ended, if that was too early.
+  Shared<State> state_;
 };
 
 struct SchedulerLimits {
@@ -48,7 +48,7 @@ struct SchedulerLimits {
   // How many tokens fit in the memory for all running requests together. The default is enough for 16
   // prompts of 1,030 tokens with answers of 1,024. It's never less than the model's whole context,
   // because one request may need that.
-  std::size_t tokens = 33000;
+  std::size_t tokens = 32864;
 };
 
 // Answers several requests at the same time. Each pass through the model adds a token to every answer
@@ -82,19 +82,22 @@ class Scheduler {
     std::size_t unread() const { return tokens.size() - read; }
   };
 
+  struct Requests {
+    std::list<Job> waiting;  // In the order they arrived.
+    std::size_t running = 0;
+  };
+
   void Run(const std::stop_token& stop);
-  bool Admit(const std::stop_token& stop);
+  void Admit();
   void Pass();
+  void CountRunning();
 
   const Model& model_;
   const Compute compute_;
   const SchedulerLimits limits_;
-
-  // Guards both lists. Only the scheduler's own thread changes `running_`, so it can read that without.
-  std::mutex mutex_;
-  std::list<Job> waiting_, running_;  // In the order they arrived.
-  std::condition_variable_any added_;
-  std::jthread thread_;  // Last, so it ends before the rest is destroyed.
+  Shared<Requests> requests_;
+  std::list<Job> running_;  // In the order they arrived. Only the scheduler's own thread uses it.
+  std::jthread thread_;     // Last, so it ends before the rest is destroyed.
 };
 
 }  // namespace llm

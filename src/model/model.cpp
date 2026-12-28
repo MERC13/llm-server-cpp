@@ -258,7 +258,8 @@ void CheckLength(const ModelConfig& config, std::size_t prompt, std::size_t coun
   if (prompt == 0) throw std::invalid_argument("there is no prompt to continue");
   if (count == 0) throw std::invalid_argument("0 tokens to generate leaves nothing to do");
   if (count > limit - std::min(prompt, limit)) {
-    throw std::invalid_argument("the prompt and answer together can have at most " + std::to_string(limit) + " tokens");
+    throw std::invalid_argument("the model can handle " + std::to_string(limit) + " tokens, but the prompt has " +
+                                std::to_string(prompt) + " and the answer may have " + std::to_string(count));
   }
 }
 

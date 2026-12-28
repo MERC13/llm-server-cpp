@@ -12,6 +12,17 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 4. A fast first token | 0 | 3 | 6 | 3 |
 | 5. Chats over HTTP | 3 | 40 broken versions | 9 | 2 |
 
+## 6. Many agents at once (2026-12-28)
+
+**Goal:** answer 16 users at the same time from one copy of the model, and tell the rest quickly that the server is busy.
+
+**I decided:** read a new prompt in pieces between the running answers' tokens, and set aside memory for a whole answer before it starts. I agreed to the targets.
+**Claude decided:** one thread runs the model and never waits for a client, requests start strictly in the order they arrive, and prompts are read in that order too. Idle connections no longer take a thread. For that, the server uses a feature that its HTTP library still calls experimental.
+
+**A failed check that was a false alarm:** reading a prompt over HTTP looked 40% slower than on the command line. Claude had been building another version at the same time. Alone on the machine, both took about 1.5 s.
+
+**Found by measuring the worst case by hand:** the first version met every target in the checks, with a peak of 2.66 GB. With 16 users whose answers all ran to the full 1,024 tokens it reached 3.04 GB, over the target of 3, and it never gave that memory back. The C library was keeping it for later. The server now returns memory when an answer ends, and the same test peaks at 2.74 GB. Claude's first try at this measurement showed 2.39 GB and proved nothing, because the first answers had ended before the last prompts were read.
+
 ## 5. Milestone 1 finished, and chats over HTTP (2026-12-27)
 
 **Goal:** send a chat over HTTP and watch the answer stream back. Also finish milestone 1 and speed up the tokens after the first.

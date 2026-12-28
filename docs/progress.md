@@ -47,6 +47,8 @@
 | 2026-12-27 | Process the prompt in blocks of tokens. The alternative was one token at a time with more threads. | Each token reads almost 2 GB of weights, so single tokens would soon wait on memory. Costs a second path through the model, checked against the first. |
 | 2026-12-27 | Feed the file loader damaged files for one hour to finish milestone 1. The alternative was overnight. | It runs in the background and doesn't tie up the laptop for a night |
 | 2026-12-27 | Use Hugging Face's own tokenizer library, which needs Rust to build. The alternative was a smaller C++ library or our own. | A tokenizer that is slightly wrong gives worse answers without any error. Costs a Rust toolchain and a small bridge that our strongest checks don't cover. |
+| 2026-12-28 | Read a new prompt in pieces between the running answers' tokens. The alternative was to read it all first. | Everyone keeps moving. Costs a newcomer some time: about 2.6 to 2.9 s to its first token next to 15 others, instead of about 1.6 s alone (a rough check, 931-token prompt) |
+| 2026-12-28 | Set aside memory for a whole answer before it starts. 16 run, 64 wait, and the rest are told that the server is busy. The alternative was to start everyone and pause someone when memory runs out. | Predictable: no answer that has started can run out of memory. Costs memory that is set aside but not used. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
