@@ -8,6 +8,7 @@ import http.client
 import json
 import random
 import re
+import select
 import subprocess
 import sys
 import threading
@@ -15,6 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from load_test import TOPICS
 from tokenizers import Tokenizer
 from transformers import AutoTokenizer
 
@@ -28,6 +30,7 @@ REPEATS = 3  # The fastest of these counts, because other programs can only slow
 RUNNING, WAITING = 16, 64  # How many requests the server takes.
 CLIENTS = 200  # Many more than that.
 MAX_HEALTH, MAX_REFUSAL = 0.1, 1.0  # Seconds, while all of the clients want an answer.
+MAX_WAIT = 1.0  # Seconds until a short question gets its first token, right behind a prompt that takes over 10.
 MAX_PAUSE = 0.5  # Seconds that an answer may stop for a long new prompt. Reading that alone takes about 1.8.
 MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be about 2.
 STDLIB = Path(json.__file__).parent.parent
@@ -46,6 +49,9 @@ CHATS = {
     "code": [("user", "Fix this:\n```python\ndef f(x):\n\treturn x+\n```")],
     "long": [("system", LICENSE.read_text()[:4500]), ("user", "What is this text?")],
 }
+
+# As many different questions as can be answered at once, all with long answers.
+STORIES = [[("user", f"Write a long story about {topic}.")] for topic in TOPICS]
 
 
 def mixed_text():
@@ -109,7 +115,7 @@ def expected_answers():
     Hugging Face's own answers by check_model.py. Also returns how long that takes to read the last prompt."""
     tokenizer = AutoTokenizer.from_pretrained(MODEL)
     prompts = []
-    for chat in CHATS.values():
+    for chat in [*STORIES, *CHATS.values()]:
         messages = [{"role": role, "content": content} for role, content in chat]
         text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         prompts.append(tokenizer.encode(text, add_special_tokens=False))
@@ -172,15 +178,36 @@ def leave_early(port, prompt_seconds):
 
 
 def answer_together(port, expected):
-    """Asks for all the answers at once, each in both ways, and compares them with the ones made one at a time."""
-    def right(job):
-        ask, chat, wanted = job
-        return ask(Client(port), {"messages": messages(chat), "max_tokens": COUNT}) == wanted
+    """Asks for as many answers as can run at once and compares them with the ones made one at a time."""
+    assert len(STORIES) == RUNNING
 
-    jobs = [(ask, chat, wanted) for ask in (whole, streamed) for chat, wanted in zip(CHATS.values(), expected, strict=True)]
-    with ThreadPoolExecutor(len(jobs)) as pool:
-        good = list(pool.map(right, jobs))
-    return all(good) and len(good) > RUNNING, f"{sum(good)} of {len(good)} are the same as one at a time"
+    def ask(chat):
+        body = {"messages": messages(chat), "max_tokens": COUNT, "stream": True, "stream_options": {"include_usage": True}}
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+        connection.request("POST", "/v1/chat/completions", json.dumps(body))
+        events = [(time.time(), json.loads(line[6:])) for line in connection.getresponse() if line.startswith(b"data: {")]
+        times = [at for at, event in events if event["choices"] and event["choices"][0]["delta"].get("content")]
+        text = "".join(event["choices"][0]["delta"].get("content", "") for _, event in events[:-1])
+        return times[0], times[-1], (text, events[-2][1]["choices"][0]["finish_reason"], events[-1][1]["usage"])
+
+    with ThreadPoolExecutor(RUNNING) as pool:
+        firsts, lasts, answers = zip(*pool.map(ask, STORIES))
+    good = sum(answer == wanted for answer, wanted in zip(answers, expected, strict=True))
+    overlap = min(lasts) - max(firsts)  # How long all of them were being answered.
+    return good == RUNNING and overlap > 0 and len({text for text, *_ in answers}) == RUNNING, (
+        f"{good} of {RUNNING} are the same as one at a time, all running for {overlap:.1f} s")
+
+
+def overtake(port):
+    """Sends a prompt that takes long to read, and then a short question."""
+    long = LICENSE.read_text() * 2
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+    connection.request("POST", "/v1/chat/completions", json.dumps({"messages": messages([("user", long[:20_000])]), "max_tokens": 1}))
+    time.sleep(0.3)
+    waited = seconds_for(Client(port), CHATS["question"])
+    reading = select.select([connection.sock], [], [], 0)[0] == []
+    connection.close()
+    return reading and waited < MAX_WAIT, f"waited {waited:.2f} s behind a long prompt{'' if reading else ', which was done'}"
 
 
 def start_stream(port, chat):
@@ -284,6 +311,7 @@ def main():
         port = int(address[1])
         client = Client(port)
         results.append(("tokens", *compare_tokens(port)))
+        stories, expected = expected[: len(STORIES)], expected[len(STORIES) :]
         for (name, chat), wanted in zip(CHATS.items(), expected, strict=True):
             request = {"messages": messages(chat), "max_tokens": COUNT, "temperature": 0}
             for way, ask in {"whole": whole, "streamed": streamed}.items():
@@ -291,7 +319,8 @@ def main():
                 detail = f"{wanted[2]['prompt_tokens']:4} tokens in, {wanted[2]['completion_tokens']:2} out, {wanted[1]}"
                 results.append((f"{name}, {way}", found == wanted, detail if found == wanted else f"{found} is not {wanted}"))
         results.append(("speed", *compare_speed(client, command_line)))
-        results.append(("answers together", *answer_together(port, expected)))
+        results.append(("answers together", *answer_together(port, stories)))
+        results.append(("short question", *overtake(port)))
         results.append(("clients that leave", *leave_early(port, command_line)))
         results.append(("no pauses", *keep_moving(port)))
         results += survive_a_crowd(port)

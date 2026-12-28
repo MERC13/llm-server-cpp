@@ -155,16 +155,20 @@ GROUPS = [
         ("message pretends to be another", [DAMAGED],
          [("src/server/tokenizer/src/lib.rs", "encode_special_tokens(true)", "encode_special_tokens(false)")], {},
          False, "one of the damaged requests caused a crash"),
+        # Once got past everything, because the check of 16 answers at once never had more than 11.
+        ("thirteenth user gets someone else's answer", [MEMORY],
+         [("src/server/scheduler.cpp", "subspan(n * each, each)", "subspan((n == 12 ? 0 : n) * each, each)")], {}, False,
+         "SixteenAtOnceGetTheirOwnAnswers"),
         ("sanitizers off", [MEMORY], [("CMakeLists.txt", "if(LLM_SANITIZE)", "if(FALSE)")], {}, False,
          "built without the sanitizers"),
     ],
 ]  # fmt: skip
-# Both bugs once got past every check. This runs alone, because the real model needs the memory.
+# The first two bugs once got past every check. This runs alone, because the real model needs the memory.
 REAL_CASE = ("server slow, leaking and blocking", [REAL],
              [("src/server/program.cpp", ".kernel = options.kernel", ".kernel = Kernel::kScalar"),
               ("src/server/server.cpp", "tokens = reader_.Run([&] {", "tokens = std::invoke([&] {"),
               ("src/server/server.cpp", "http_.set_keep_alive_parking(true);", ""),
-              ("src/server/server.cpp", "http_.new_task_queue = [threads] {", "std::ignore = [threads] {"),
+              ("src/server/server.cpp", "http_.new_task_queue = [", "std::ignore = ["),
               ("src/server/scheduler.cpp", "std::min(job->unread(), room)", "job->unread()")],
              {}, False, "FAIL  speed", "FAIL  peak memory", "FAIL  no pauses", "FAIL  health in a crowd")  # fmt: skip
 

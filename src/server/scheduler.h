@@ -17,11 +17,6 @@
 
 namespace llm {
 
-// Thrown when there is no place left, not even to wait.
-struct Busy : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
-
 // The tokens of one answer, on their way from the scheduler to whoever asked for it. The scheduler
 // never waits for them to be taken.
 class Answer {
@@ -44,7 +39,7 @@ class Answer {
 };
 
 struct SchedulerLimits {
-  std::size_t running = 16, waiting = 64;  // Requests.
+  std::size_t running = 16;  // Requests. The others wait.
   // How many tokens fit in the memory for all running requests together. The default is enough for 16
   // prompts of 1,030 tokens with answers of 1,024. It's never less than the model's whole context,
   // because one request may need that.
@@ -52,7 +47,7 @@ struct SchedulerLimits {
 };
 
 // Answers several requests at the same time. Each pass through the model adds a token to every answer
-// that has started and reads a part of the next new prompt, so nobody has to stop for a newcomer.
+// that has started and reads a part of the new prompts, so nobody has to stop for a newcomer.
 //
 // Requests start in the order they arrive, as soon as there is memory for their whole answer, so none
 // can run out of it halfway.
@@ -62,8 +57,8 @@ class Scheduler {
   Scheduler(const Model& model, const Compute& compute, const SchedulerLimits& limits);
 
   // Continues the prompt by up to `count` tokens, ending with one that `is_end` says yes to. It's called
-  // on the scheduler's thread. Letting go of the answer ends the work on it. Throws Busy if there is no
-  // place left and std::invalid_argument if the model can't handle the length.
+  // on the scheduler's thread. Letting go of the answer ends the work on it. Throws std::invalid_argument
+  // if the model can't handle the length.
   std::shared_ptr<Answer> Start(std::vector<int> prompt, std::size_t count, std::function<bool(int)> is_end);
 
   // Breaks off all answers after the current pass. Nothing can be started any more.
@@ -82,22 +77,17 @@ class Scheduler {
     std::size_t unread() const { return tokens.size() - read; }
   };
 
-  struct Requests {
-    std::list<Job> waiting;  // In the order they arrived.
-    std::size_t running = 0;
-  };
-
   void Run(const std::stop_token& stop);
   void Admit();
   void Pass();
-  void CountRunning();
 
   const Model& model_;
   const Compute compute_;
   const SchedulerLimits limits_;
-  Shared<Requests> requests_;
-  std::list<Job> running_;  // In the order they arrived. Only the scheduler's own thread uses it.
-  std::jthread thread_;     // Last, so it ends before the rest is destroyed.
+  Shared<std::list<Job>> waiting_;  // In the order they arrived, and so are the next.
+  std::list<Job> running_;          // Only the scheduler's own thread uses these two.
+  std::vector<float> scores_;
+  std::jthread thread_;  // Last, so it ends before the rest is destroyed.
 };
 
 }  // namespace llm

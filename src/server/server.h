@@ -16,10 +16,15 @@ namespace llm {
 //   GET  /v1/models, /health
 class Server {
  public:
+  struct Limits {
+    SchedulerLimits scheduler = {};
+    std::size_t waiting = 64;  // Requests, besides the ones that run.
+  };
+
   // The model, tokenizer and workers must outlive the server, and nothing else may use the workers.
   // Throws std::runtime_error if the tokenizer doesn't belong to the model.
   Server(std::string name, const Model& model, const Tokenizer& tokenizer, const Compute& compute,
-         const SchedulerLimits& limits = {});
+         const Limits& limits);
   ~Server();  // Stops it.
 
   // Starts answering in the background and returns the port. Port 0 picks a free one. Throws

@@ -50,8 +50,9 @@ class Model {
   // be next.
   std::vector<float> Forward(std::span<const int> tokens, KvCache& cache, const Compute& compute) const;
   // Adds tokens to several sequences in one pass, so they share the trip to memory. None affects another
-  // one's scores. Returns the scores of the pieces that want them, one piece after another.
-  std::vector<float> Forward(std::span<const Piece> pieces, const Compute& compute) const;
+  // one's scores. Fills `scores` with those of the pieces that want them, one piece after another. Using
+  // the same list again saves time, because new memory for 16 pieces takes about 5% of a pass.
+  void Forward(std::span<const Piece> pieces, const Compute& compute, std::vector<float>& scores) const;
 
  private:
   struct Layer {

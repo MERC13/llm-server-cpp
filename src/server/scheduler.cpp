@@ -1,7 +1,5 @@
 #include "server/scheduler.h"
 
-#include <malloc.h>
-
 #include <algorithm>
 #include <chrono>
 #include <utility>
@@ -49,20 +47,17 @@ void Answer::Fail(const std::string& problem) {
 Scheduler::Scheduler(const Model& model, const Compute& compute, const SchedulerLimits& limits)
     : model_(model),
       compute_(compute),
-      limits_{limits.running, limits.waiting, std::max(limits.tokens, model.config().max_tokens)},
+      limits_{limits.running, std::max(limits.tokens, model.config().max_tokens)},
       thread_([this](const std::stop_token& stop) { Run(stop); }) {}
 
 std::shared_ptr<Answer> Scheduler::Start(std::vector<int> prompt, std::size_t count, std::function<bool(int)> is_end) {
   CheckLength(model_.config(), prompt.size(), count);
   auto answer = std::make_shared<Answer>();
   const std::size_t needs = prompt.size() + count;
-  requests_.Use([&](Requests& requests) {
+  waiting_.Use([&](std::list<Job>& waiting) {
     // With the lock held, so that a request can't arrive after the last look at who is waiting.
     if (thread_.get_stop_token().stop_requested()) throw std::runtime_error(kBrokenOff);
-    if (requests.waiting.size() + requests.running >= limits_.waiting + limits_.running) {
-      throw Busy("the server is busy, try again later");
-    }
-    requests.waiting.push_back(
+    waiting.push_back(
         {.answer = answer, .tokens = std::move(prompt), .left = count, .is_end = std::move(is_end), .needs = needs});
   });
   return answer;
@@ -77,19 +72,18 @@ void Scheduler::Run(const std::stop_token& stop) {
     }
   };
   for (;;) {
-    if (running_.empty()) requests_.Wait(stop, [](const Requests& requests) { return !requests.waiting.empty(); });
+    if (running_.empty()) waiting_.Wait(stop, [](const std::list<Job>& waiting) { return !waiting.empty(); });
     if (stop.stop_requested()) break;
     Admit();
     try {
       Pass();
     } catch (const std::exception& problem) {
-      const std::list<Job> failed = std::exchange(running_, {});
-      CountRunning();
-      fail(failed, problem.what());
+      fail(running_, problem.what());
+      running_.clear();
     }
   }
   fail(running_, kBrokenOff);
-  requests_.Use([&](const Requests& requests) { fail(requests.waiting, kBrokenOff); });
+  waiting_.Use([&](const std::list<Job>& waiting) { fail(waiting, kBrokenOff); });
 }
 
 // Decides who takes part in the next pass.
@@ -98,21 +92,14 @@ void Scheduler::Admit() {
   std::erase_if(running_, unwanted);
   std::size_t needs = 0;
   for (const Job& job : running_) needs += job.needs;
-  requests_.Use([&](Requests& requests) {
-    std::list<Job>& waiting = requests.waiting;
+  waiting_.Use([&](std::list<Job>& waiting) {
     std::erase_if(waiting, unwanted);
     while (!waiting.empty() && running_.size() < limits_.running) {
       needs += waiting.front().needs;
       if (needs > limits_.tokens) break;
       running_.splice(running_.end(), waiting, waiting.begin());
     }
-    requests.running = running_.size();
   });
-}
-
-// Tells everyone how many places are taken.
-void Scheduler::CountRunning() {
-  requests_.Use([this](Requests& requests) { requests.running = running_.size(); });
 }
 
 void Scheduler::Pass() {
@@ -135,7 +122,16 @@ void Scheduler::Pass() {
       prompts.push_back(job);
     }
   }
-  std::size_t room = std::max(compute_.block, pieces.size() + 1) - pieces.size();
+  std::size_t room = std::max(compute_.block, pieces.size() + 2) - pieces.size();
+  // Half of the room is for the prompt with the least left to read, so that a short question hardly has to
+  // wait for a long prompt. The rest is used in the order they arrived, so that none waits forever.
+  const auto shortest = std::ranges::min_element(prompts, {}, [](const auto job) { return job->unread(); });
+  if (shortest != prompts.begin()) {
+    const std::size_t count = std::min((*shortest)->unread(), room / 2);
+    add(*shortest, count);
+    room -= count;
+    prompts.erase(shortest);
+  }
   for (const auto job : prompts) {
     const std::size_t count = std::min(job->unread(), room);
     if (count == 0) break;
@@ -144,27 +140,22 @@ void Scheduler::Pass() {
   }
   if (pieces.empty()) return;
 
-  const std::vector<float> scores = model_.Forward(pieces, compute_);
+  model_.Forward(pieces, compute_, scores_);
   const std::size_t each = model_.config().vocab_size;
-  bool any_ended = false;
   for (std::size_t n = 0; n < finished_reading.size(); ++n) {
     const auto job = finished_reading[n];
-    const int token = Likeliest(std::span(scores).subspan(n * each, each));
+    const int token = Likeliest(std::span(scores_).subspan(n * each, each));
     const bool is_last = job->is_end(token) || job->left == 1;
     const std::shared_ptr<Answer> answer = job->answer.lock();
     if (is_last) {
       running_.erase(job);
-      CountRunning();  // Before anyone hears of it, so a client that comes back at once finds the place free.
     } else {
       --job->left;
       job->tokens.assign(1, token);
       job->read = 0;
     }
     if (answer) answer->Add(token, is_last);
-    any_ended |= is_last;
   }
-  // Otherwise the C library keeps the memory of the finished answers for itself.
-  if (any_ended) malloc_trim(0);
 }
 
 }  // namespace llm

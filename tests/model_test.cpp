@@ -199,8 +199,11 @@ TEST(Model, SequencesInOnePassDoNotAffectEachOther) {
       first.push_back({.tokens = starts[n], .cache = &caches[n], .wants_scores = false});
       second.push_back({.tokens = rest[n], .cache = &caches[n], .wants_scores = n != 1});
     }
-    EXPECT_TRUE(model.Forward(first, compute).empty());
-    EXPECT_EQ(model.Forward(second, compute), alone) << name;  // Only for the pieces that want them.
+    std::vector<float> scores(5);
+    model.Forward(first, compute, scores);
+    EXPECT_TRUE(scores.empty());
+    model.Forward(second, compute, scores);
+    EXPECT_EQ(scores, alone) << name;  // Only for the pieces that want them.
   }
 }
 

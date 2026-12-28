@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Measure the server with 1, 4 and 16 users at the same time, and save the raw results.
 
-  scripts/load_test.py          about 8 minutes; needs a clean git state
+  scripts/load_test.py          about 12 minutes; needs a clean git state
   scripts/load_test.py --trial  one run of each without saving, for uncommitted code or a busy machine
 
 Every user sends one chat at the same moment and reads the answer as a stream. "chat" is a short question.
 "agent" is a question after the same long instructions for everyone, about 1,030 tokens in total.
+The last run gives 16 agents answers of up to 1,024 tokens, because that takes the most memory.
 Before a real run, plug the laptop in, choose a performance power mode and close other programs.
 """
 
@@ -22,6 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SERVER = ["build/release/llm-server", "models/qwen2.5-0.5b-instruct", "--port", "0"]
 RUNS, USERS, ANSWER = 5, [1, 4, 16], 128  # Measured runs after one warm-up, and the most tokens per answer.
+LONGEST_ANSWER = 1024
 MIN_TOTAL, MAX_MEMORY = 150, 3e9  # Tokens/s with the most users on short chats, and bytes at any time.
 TOPICS = ["the sea", "a bakery", "trains", "the moon", "a lighthouse", "chess", "a garden", "winter",
           "a violin", "volcanoes", "a library", "bees", "a desert", "robots", "an old clock", "rivers"]  # fmt: skip
@@ -37,11 +39,11 @@ def output(*command):
         return ""
 
 
-def ask(port, instructions, topic, start, result):
+def ask(port, instructions, topic, most_tokens, start, result):
     """Notes how many seconds after the start each piece of text arrived."""
     body = {"messages": [{"role": "system", "content": instructions},
                          {"role": "user", "content": f"Write a long story about {topic}. Use at least 500 words."}],
-            "max_tokens": ANSWER, "stream": True, "stream_options": {"include_usage": True}}  # fmt: skip
+            "max_tokens": most_tokens, "stream": True, "stream_options": {"include_usage": True}}  # fmt: skip
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
     start.wait()
     began = time.perf_counter()
@@ -61,9 +63,9 @@ def ask(port, instructions, topic, start, result):
         result.update(event.get("usage") or {})
 
 
-def run(port, instructions, users):
+def run(port, instructions, users, most_tokens=ANSWER):
     start, results = threading.Barrier(users), [{} for _ in range(users)]
-    threads = [threading.Thread(target=ask, args=(port, instructions, TOPICS[n], start, results[n])) for n in range(users)]
+    threads = [threading.Thread(target=ask, args=(port, instructions, TOPICS[n], most_tokens, start, results[n])) for n in range(users)]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -107,6 +109,8 @@ def main():
                     measured = run(port, instructions, users)
                     if number > 0 or trial:  # The first round is a warm-up.
                         results[f"{name}, {users} user{'s' * (users > 1)}"].append(measured)
+        if not trial:
+            results[f"agent, {USERS[-1]}, long answers"] = [run(port, INSTRUCTIONS, USERS[-1], LONGEST_ANSWER)]
         peak = int(re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{server.pid}/status").read_text())[1]) * 1024
     finally:
         server.terminate()

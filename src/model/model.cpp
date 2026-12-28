@@ -100,16 +100,17 @@ void Model::CheckTokens(std::span<const int> tokens) const {
 std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, const Compute& compute) const {
   if (compute.block == 0) throw std::invalid_argument("a block needs at least one token, not 0");
   CheckTokens(tokens);  // All of them, before any are added.
+  std::vector<float> scores;
   for (;;) {
     const std::size_t count = std::min(compute.block, tokens.size());
     const Piece piece{.tokens = tokens.first(count), .cache = &cache, .wants_scores = count == tokens.size()};
-    std::vector<float> scores = Forward(std::span(&piece, 1), compute);
+    Forward(std::span(&piece, 1), compute, scores);
     if (piece.wants_scores) return scores;
     tokens = tokens.subspan(count);
   }
 }
 
-std::vector<float> Model::Forward(std::span<const Piece> pieces, const Compute& compute) const {
+void Model::Forward(std::span<const Piece> pieces, const Compute& compute, std::vector<float>& scores) const {
   for (const Piece& piece : pieces) CheckTokens(piece.tokens);
   const std::size_t hidden = config_.hidden_size;
   std::vector<Place> places;
@@ -134,11 +135,10 @@ std::vector<float> Model::Forward(std::span<const Piece> pieces, const Compute& 
     last.resize(last.size() + hidden);
     RmsNorm(final_norm_, config_.norm_epsilon, std::span(x).subspan(end - hidden, hidden), std::span(last).last(hidden));
   }
-  if (last.empty()) return {};
-  std::vector<float> scores(last.size() / hidden * config_.vocab_size);
+  scores.resize(last.size() / hidden * config_.vocab_size);
+  if (last.empty()) return;
   // This model reuses its embeddings as the output layer.
   MultiplyOnAllThreads(compute, {.matrix = embeddings_, .inputs = last, .outputs = scores, .columns = hidden});
-  return scores;
 }
 
 void Model::RunLayers(std::span<float> x, std::span<const Place> places, const Compute& compute) const {

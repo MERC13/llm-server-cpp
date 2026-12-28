@@ -2,13 +2,13 @@
 
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <semaphore>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -77,6 +77,7 @@ class SchedulerTest : public testing::Test {
   const Deadline deadline_;
   llm::Model model_ = llm::Model::Load(kTinyModel);
   llm::Workers workers_{2};
+  llm::Workers alone_{1};  // The scheduler uses the others.
   llm::Compute compute_{.workers = workers_, .block = 4};
   std::binary_semaphore holding_{0}, go_on_{0};
   std::string order_;  // Who got a token, in order. Only the scheduler writes it, before it hands over the token.
@@ -95,7 +96,7 @@ TEST_F(SchedulerTest, GivesTheSameAnswersTogetherAsOneAtATime) {
       expected.reserve(prompts.size());
       for (const auto& prompt : prompts) expected.push_back(Alone(model_, prompt, 33 - prompt.size(), compute));
       for (const std::size_t running : {1, 4, 16}) {
-        llm::Scheduler scheduler(model_, compute, {.running = running, .waiting = 9, .tokens = 1000});
+        llm::Scheduler scheduler(model_, compute, {.running = running, .tokens = 1000});
         std::vector<std::shared_ptr<llm::Answer>> answers;
         answers.reserve(prompts.size());
         for (const auto& prompt : prompts) answers.push_back(scheduler.Start(prompt, 33 - prompt.size(), never_ends));
@@ -130,6 +131,43 @@ TEST_F(SchedulerTest, ReadsPromptsInTheOrderTheyArrive) {
   EXPECT_EQ(order_, "a" "a" "ab" "ab" "abc");
 }
 
+// In passes with room for 4, the short prompt takes 2 passes, and the long one gets 2 tokens in each of them.
+TEST_F(SchedulerTest, ReadsAShortPromptNextToALongOne) {
+  compute_.block = 5;
+  llm::Scheduler scheduler(model_, compute_, {});
+  const auto a = StartAndHold(scheduler, 'a', 12);
+  const auto b = Start(scheduler, 'b', 40, 1);
+  const auto c = Start(scheduler, 'c', 4, 1);
+  go_on_.release();
+  for (const auto& answer : {a, b, c}) All(*answer);
+  EXPECT_EQ(order_, "a" "a" "ac" "aaaaaaaa" "ab");
+}
+
+// Nine prompts of different lengths don't show that sixteen fit, because the short ones are done too early.
+TEST_F(SchedulerTest, SixteenAtOnceGetTheirOwnAnswers) {
+  llm::Scheduler scheduler(model_, compute_, {});
+  std::vector<std::shared_ptr<llm::Answer>> answers = {StartAndHold(scheduler, 'a', 40)};
+  std::vector<std::vector<int>> prompts = {{1}};
+  for (int n = 1; n < 16; ++n) {
+    prompts.push_back({n * 2 + 5});
+    answers.push_back(scheduler.Start(prompts.back(), 40, [this, n](int) {
+      order_ += static_cast<char>('a' + n);
+      return false;
+    }));
+  }
+  go_on_.release();
+  std::set<std::vector<int>> different;
+  for (std::size_t n = 0; n < 16; ++n) {
+    const std::vector<int> tokens = All(*answers[n]);
+    EXPECT_EQ(tokens, Alone(model_, prompts[n], 40, {.workers = alone_})) << n;
+    different.insert(tokens);
+  }
+  EXPECT_GT(different.size(), 10u);
+  std::string expected = "a";
+  for (int pass = 0; pass < 39; ++pass) expected += "abcdefghijklmnop";
+  EXPECT_EQ(order_, expected + "bcdefghijklmnop");
+}
+
 // More answers than fit in a block must not keep a new prompt waiting until they are done.
 TEST_F(SchedulerTest, AlwaysReadsSomeOfANewPrompt) {
   compute_.block = 1;
@@ -139,12 +177,12 @@ TEST_F(SchedulerTest, AlwaysReadsSomeOfANewPrompt) {
   const auto c = Start(scheduler, 'c', 3, 1);
   go_on_.release();
   for (const auto& answer : {a, b, c}) All(*answer);
-  EXPECT_EQ(order_, "a" "ab" "ab" "abc" "ab" "ab" "b");
+  EXPECT_EQ(order_, "a" "ab" "abc" "ab" "ab" "ab" "b");
 }
 
 TEST_F(SchedulerTest, StopsAfterTheTokenThatEndsTheAnswer) {
   const std::vector<int> expected = Alone(model_, {1, 2, 3}, 20, compute_);
-  llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 0, .tokens = 0});
+  llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 0});
   int calls = 0;
   const auto answer = scheduler.Start({1, 2, 3}, 20, [&](int token) { return ++calls == 4 && token == expected[3]; });
   EXPECT_EQ(All(*answer), std::vector<int>(expected.begin(), expected.begin() + 4));
@@ -153,27 +191,18 @@ TEST_F(SchedulerTest, StopsAfterTheTokenThatEndsTheAnswer) {
   EXPECT_EQ(calls, 4);
 }
 
-TEST_F(SchedulerTest, LimitsHowManyRunAndWait) {
-  llm::Scheduler scheduler(model_, compute_, {.running = 2, .waiting = 2, .tokens = 1000});
-  std::vector<std::shared_ptr<llm::Answer>> answers = {StartAndHold(scheduler, 'a', 3)};
-  answers.push_back(Start(scheduler, 'b', 1, 3));
-  answers.push_back(Start(scheduler, 'c', 1, 2));
-  answers.push_back(Start(scheduler, 'd', 1, 1));
-  EXPECT_THROW(Start(scheduler, 'e', 1, 1), llm::Busy);
+TEST_F(SchedulerTest, LimitsHowManyRun) {
+  llm::Scheduler scheduler(model_, compute_, {.running = 2, .tokens = 1000});
+  const auto a = StartAndHold(scheduler, 'a', 3);
+  const auto b = Start(scheduler, 'b', 1, 3), c = Start(scheduler, 'c', 1, 2), d = Start(scheduler, 'd', 1, 1);
   go_on_.release();
-  for (const auto& answer : answers) All(*answer);
+  for (const auto& answer : {a, b, c, d}) All(*answer);
   EXPECT_EQ(order_, "a" "ab" "ab" "bc" "cd");
-  // All of the places are free again.
-  answers = {StartAndHold(scheduler, 'a', 1)};
-  for (int n = 0; n < 3; ++n) answers.push_back(Start(scheduler, 'b', 1, 1));
-  EXPECT_THROW(Start(scheduler, 'e', 1, 1), llm::Busy);
-  go_on_.release();
 }
 
 // What the owner decided, and memory for 16 prompts of 1,030 tokens with the longest answers by default.
 TEST(SchedulerLimits, AreTheOnesWeChose) {
   EXPECT_EQ(llm::SchedulerLimits{}.running, 16u);
-  EXPECT_EQ(llm::SchedulerLimits{}.waiting, 64u);
   EXPECT_EQ(llm::SchedulerLimits{}.tokens, 16u * (1030 + 1024));
 }
 
@@ -188,7 +217,7 @@ TEST_F(SchedulerTest, SleepsWhenThereIsNothingToDo) {
 
 // Room for 64 tokens in total, which is as many as one request may need.
 TEST_F(SchedulerTest, SetsAsideMemoryForTheWholeAnswer) {
-  llm::Scheduler scheduler(model_, compute_, {.running = 16, .waiting = 16, .tokens = 10});
+  llm::Scheduler scheduler(model_, compute_, {.running = 16, .tokens = 10});
   const auto a = StartAndHold(scheduler, 'a', 3);                                              // Needs 4.
   const auto b = Start(scheduler, 'b', 4, 56);                                                 // Fits exactly.
   const auto c = Start(scheduler, 'c', 1, 63);                                                 // Has to wait for both,
@@ -198,25 +227,11 @@ TEST_F(SchedulerTest, SetsAsideMemoryForTheWholeAnswer) {
   EXPECT_EQ(order_, "aa" "ab" + std::string(55, 'b') + std::string(63, 'c') + "d");
 }
 
-// Stands in for the system's function.
-std::atomic<int> trims = 0;
-
-TEST_F(SchedulerTest, GivesBackMemoryWhenAnAnswerEnds) {
-  trims = 0;
-  {
-    llm::Scheduler scheduler(model_, compute_, {});
-    All(*Start(scheduler, 'a', 1, 20));
-    All(*Start(scheduler, 'b', 1, 20));
-  }
-  EXPECT_EQ(trims, 2);
-}
-
 TEST_F(SchedulerTest, FreesThePlaceOfAnAnswerNobodyWants) {
-  llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 2, .tokens = 1000});
+  llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 1000});
   auto a = StartAndHold(scheduler, 'a', 60);
   auto b = Start(scheduler, 'b', 1, 60);
   const auto c = Start(scheduler, 'c', 1, 2);
-  EXPECT_THROW(Start(scheduler, 'd', 1, 1), llm::Busy);
   a.reset();
   b.reset();
   go_on_.release();
@@ -226,7 +241,7 @@ TEST_F(SchedulerTest, FreesThePlaceOfAnAnswerNobodyWants) {
 }
 
 TEST_F(SchedulerTest, NoticesThatNobodyIsWaiting) {
-  llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 1, .tokens = 1000});
+  llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 1000});
   const auto a = StartAndHold(scheduler, 'a', 2);
   const auto b = Start(scheduler, 'b', 1, 1);
   int asked = 0;
@@ -239,7 +254,7 @@ TEST_F(SchedulerTest, NoticesThatNobodyIsWaiting) {
 }
 
 TEST_F(SchedulerTest, BreaksOffEverythingWhenItStops) {
-  llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 9, .tokens = 1000});
+  llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 1000});
   const auto a = StartAndHold(scheduler, 'a', 60), b = Start(scheduler, 'b', 1, 60);
   scheduler.Stop();
   go_on_.release();
@@ -252,7 +267,7 @@ TEST_F(SchedulerTest, BreaksOffEverythingWhenItStops) {
 
 // Token 41 doesn't exist.
 TEST_F(SchedulerTest, SurvivesAPassThatFails) {
-  llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 0, .tokens = 0});
+  llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 0});
   for (int n = 0; n < 5; ++n) EXPECT_EQ(Problem(*scheduler.Start({41}, 1, never_ends)), "token 41 is not in the vocabulary");
   EXPECT_EQ(All(*scheduler.Start({1}, 63, never_ends)).size(), 63u);
 }
@@ -266,8 +281,3 @@ TEST_F(SchedulerTest, RejectsLengthsTheModelCannotHandle) {
 }
 
 }  // namespace
-
-extern "C" int malloc_trim(std::size_t keep) noexcept {
-  if (keep == 0) ++trims;
-  return 1;
-}
