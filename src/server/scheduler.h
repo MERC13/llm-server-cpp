@@ -45,9 +45,10 @@ class Answer {
 
 struct SchedulerLimits {
   std::size_t running = 16, waiting = 64;  // Requests.
-  // How many tokens fit in the memory for all running requests together. It's never less than the model's
-  // whole context, because one request may need that.
-  std::size_t tokens = std::size_t{16} * 2176;
+  // How many tokens fit in the memory for all running requests together. The default is enough for 16
+  // prompts of 1,030 tokens with answers of 1,024. It's never less than the model's whole context,
+  // because one request may need that.
+  std::size_t tokens = 33000;
 };
 
 // Answers several requests at the same time. Each pass through the model adds a token to every answer

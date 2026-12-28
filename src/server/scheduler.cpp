@@ -1,5 +1,7 @@
 #include "server/scheduler.h"
 
+#include <malloc.h>
+
 #include <algorithm>
 #include <chrono>
 #include <utility>
@@ -141,6 +143,7 @@ void Scheduler::Pass() {
 
   const std::vector<float> scores = model_.Forward(pieces, compute_);
   const std::size_t each = model_.config().vocab_size;
+  bool any_ended = false;
   for (std::size_t n = 0; n < finished_reading.size(); ++n) {
     const auto job = finished_reading[n];
     const int token = Likeliest(std::span(scores).subspan(n * each, each));
@@ -156,7 +159,10 @@ void Scheduler::Pass() {
       job->read = 0;
     }
     if (answer) answer->Add(token, is_last);
+    any_ended |= is_last;
   }
+  // Otherwise the C library keeps the memory of the finished answers for itself.
+  if (any_ended) malloc_trim(0);
 }
 
 }  // namespace llm

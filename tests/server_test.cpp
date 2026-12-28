@@ -412,8 +412,8 @@ class CrowdedServerTest : public RoomyServerTest {
 TEST_F(CrowdedServerTest, StaysReachableWhileManyClientsWait) {
   const std::string body = json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump();
   const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-  std::vector<std::unique_ptr<Connection>> clients;
-  for (int n = 0; n < 200; ++n) clients.push_back(std::make_unique<Connection>(port_, request));
+  std::vector<std::unique_ptr<Connection>> clients(200);
+  for (auto& client : clients) client = std::make_unique<Connection>(port_, request);
   // Wait until all of them are in the queue.
   httplib::Client late("127.0.0.1", port_);
   late.set_read_timeout(std::chrono::milliseconds(300));
@@ -425,8 +425,8 @@ TEST_F(CrowdedServerTest, StaysReachableWhileManyClientsWait) {
 }
 
 TEST_F(CrowdedServerTest, StaysReachableWithManyIdleConnections) {
-  std::vector<std::unique_ptr<Connection>> clients;
-  for (int n = 0; n < 400; ++n) clients.push_back(std::make_unique<Connection>(port_, "GET /health HTTP/1.1\r\nHost: a\r\n\r\n"));
+  std::vector<std::unique_ptr<Connection>> clients(400);
+  for (auto& client : clients) client = std::make_unique<Connection>(port_, "GET /health HTTP/1.1\r\nHost: a\r\n\r\n");
   ExpectHealthy();
 }
 

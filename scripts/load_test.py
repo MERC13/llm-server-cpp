@@ -26,7 +26,7 @@ MIN_TOTAL, MAX_MEMORY = 150, 3e9  # Tokens/s with the most users on short chats,
 TOPICS = ["the sea", "a bakery", "trains", "the moon", "a lighthouse", "chess", "a garden", "winter",
           "a violin", "volcanoes", "a library", "bees", "a desert", "robots", "an old clock", "rivers"]  # fmt: skip
 INSTRUCTIONS = "You are a careful writing agent. " + " ".join(
-    f"Rule {n}: when a request mentions item {n * 37 % 101}, answer in full sentences and keep to the topic." for n in range(1, 40))
+    f"Rule {n}: when a request mentions item {n * 37 % 101}, answer in full sentences and keep to the topic." for n in range(1, 43))
 WORKLOADS = {"chat": "You are a helpful assistant.", "agent": INSTRUCTIONS}
 
 

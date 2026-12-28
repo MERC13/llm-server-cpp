@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -87,10 +88,12 @@ TEST_F(SchedulerTest, GivesTheSameAnswersTogetherAsOneAtATime) {
     for (const std::size_t block : {1, 5, 48}) {
       const llm::Compute compute{.workers = workers_, .kernel = kernel, .block = block};
       std::vector<std::vector<int>> expected;
+      expected.reserve(prompts.size());
       for (const auto& prompt : prompts) expected.push_back(Alone(model_, prompt, 33 - prompt.size(), compute));
       for (const std::size_t running : {1, 4, 16}) {
         llm::Scheduler scheduler(model_, compute, {.running = running, .waiting = 9, .tokens = 1000});
         std::vector<std::shared_ptr<llm::Answer>> answers;
+        answers.reserve(prompts.size());
         for (const auto& prompt : prompts) answers.push_back(scheduler.Start(prompt, 33 - prompt.size(), never_ends));
         for (std::size_t n = 0; n < prompts.size(); ++n) {
           EXPECT_EQ(All(*answers[n]), expected[n]) << name << ", blocks of " << block << ", " << running << " at once, " << n;
@@ -175,6 +178,19 @@ TEST_F(SchedulerTest, SetsAsideMemoryForTheWholeAnswer) {
   EXPECT_EQ(order_, "aa" "ab" + std::string(55, 'b') + std::string(63, 'c') + "d");
 }
 
+// Stands in for the system's function.
+std::atomic<int> trims = 0;
+
+TEST_F(SchedulerTest, GivesBackMemoryWhenAnAnswerEnds) {
+  trims = 0;
+  {
+    llm::Scheduler scheduler(model_, compute_, {});
+    All(*Start(scheduler, 'a', 1, 20));
+    All(*Start(scheduler, 'b', 1, 20));
+  }
+  EXPECT_EQ(trims, 2);
+}
+
 TEST_F(SchedulerTest, FreesThePlaceOfAnAnswerNobodyWants) {
   llm::Scheduler scheduler(model_, compute_, {.running = 1, .waiting = 2, .tokens = 1000});
   auto a = StartAndHold(scheduler, 'a', 60);
@@ -230,3 +246,8 @@ TEST_F(SchedulerTest, RejectsLengthsTheModelCannotHandle) {
 }
 
 }  // namespace
+
+extern "C" int malloc_trim(std::size_t) noexcept {
+  ++trims;
+  return 1;
+}
