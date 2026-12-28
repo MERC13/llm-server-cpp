@@ -45,10 +45,13 @@ Model Model::Load(const std::filesystem::path& folder) {
   const MappedFile config(folder / "config.json");
   const MappedFile weights(folder / "model.safetensors");
   const std::string_view text(reinterpret_cast<const char*>(config.bytes().data()), config.bytes().size());
-  return {ParseConfig(text), weights.bytes()};
+  // Without this, the whole file would be in memory next to the floats made from it.
+  return {ParseConfig(text), weights.bytes(), [&](std::span<const std::byte> part) { weights.Forget(part); }};
 }
 
-Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file) : config_(config) {
+Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file,
+             const std::function<void(std::span<const std::byte>)>& done_with)
+    : config_(config) {
   const std::map<std::string, FileTensor> tensors = ParseSafetensors(weight_file);
   const auto take = [&](const std::string& name, const std::vector<std::size_t>& shape) {
     const auto found = tensors.find(name);
@@ -58,6 +61,7 @@ Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file) 
     std::vector<float>& weights = weights_.emplace_back(tensor.bytes.size() / 2);
     WidenBf16(tensor.bytes, weights);
     CheckValues(name, weights);
+    if (done_with) done_with(tensor.bytes);
     return std::span<const float>(weights);
   };
 
@@ -96,6 +100,7 @@ std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, c
   std::vector<float> x;
   Scratch scratch;
   while (!tokens.empty()) {
+    compute.before_block();
     const std::span<const int> block = tokens.first(std::min(compute.block, tokens.size()));
     x = RunLayers(block, position, cache, compute, scratch);
     position += block.size();
@@ -229,7 +234,7 @@ void Model::Mlp(const Layer& layer, const Compute& compute, Scratch& scratch) co
 }
 
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
-              const std::function<void(int token, std::span<const float> scores)>& on_token) {
+              const std::function<bool(int token, std::span<const float> scores)>& on_token) {
   const std::size_t limit = model.config().max_tokens;
   if (count == 0) throw std::invalid_argument("0 tokens to generate leaves nothing to do");
   if (count > limit - std::min(prompt.size(), limit)) {
@@ -243,7 +248,7 @@ void Generate(const Model& model, std::span<const int> prompt, std::size_t count
     const auto best = std::max_element(scores.begin(), scores.end());
     if (!std::isfinite(*best)) throw std::runtime_error("the model's scores are not finite numbers");
     token = static_cast<int>(best - scores.begin());
-    on_token(token, scores);
+    if (!on_token(token, scores)) return;
     next = std::span(&token, 1);
   }
 }

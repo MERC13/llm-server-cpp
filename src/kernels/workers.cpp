@@ -1,8 +1,24 @@
 #include "kernels/workers.h"
 
+#include <chrono>
 #include <stdexcept>
+#include <thread>
 
 namespace llm {
+namespace {
+
+// Keeps looking for a millisecond before it sleeps. The model takes about 170 steps per token, and
+// waking up for each one took as long as the math.
+void WaitForChange(const std::atomic<std::uint32_t>& value, std::uint32_t old) {
+  const auto start = std::chrono::steady_clock::now();
+  while (value == old) {
+    const auto waited = std::chrono::steady_clock::now() - start;
+    if (std::chrono::floor<std::chrono::milliseconds>(waited).count() != 0) return value.wait(old);
+    std::this_thread::yield();  // To a thread that has work, if there are more threads than cores.
+  }
+}
+
+}  // namespace
 
 // Calling the other constructor first means that the destructor runs, and stops the threads that
 // did start, if the system refuses to start one.
@@ -24,7 +40,7 @@ void Workers::ForEach(std::size_t count, const std::function<void(std::size_t, s
   busy_ = static_cast<std::uint32_t>(threads_.size());
   WakeThreads();
   DoShare(0);
-  for (std::uint32_t busy = busy_; busy != 0; busy = busy_) busy_.wait(busy);
+  for (std::uint32_t busy = busy_; busy != 0; busy = busy_) WaitForChange(busy_, busy);
 }
 
 void Workers::WakeThreads() {
@@ -34,7 +50,7 @@ void Workers::WakeThreads() {
 
 void Workers::WaitForJobs(std::size_t index) {
   for (std::uint32_t seen = 0;; ++seen) {
-    round_.wait(seen);
+    WaitForChange(round_, seen);
     if (stop_) return;
     DoShare(index);
     if (--busy_ == 0) busy_.notify_one();

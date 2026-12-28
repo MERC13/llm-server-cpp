@@ -2,11 +2,16 @@
 
 ## Now
 
-- Milestone: 1 (one request on the CPU)
-- Next slice: see the brief under Open.
+- Milestone: 2 (server). Milestone 1 is done. Its five interview questions come next.
+- Next slice: 2b, several answers at the same time. The brief is in the last report.
 
 ## Done
 
+- 2026-12-27: chats over HTTP (2a), and milestone 1 finished. `scripts/check_server.py` compares the server with Hugging Face and the command line. Targets and results:
+  - Damaged files: one hour without a crash. Met, 55,209,035 files on the loader at `0607dba`: `results/2026-12-27-2058-fuzz-0607dba.json`. Since then the loader also gives memory back while loading, which only the shorter runs cover.
+  - Tokens: the same as Hugging Face on a large mixed text. Met, 6.8 million tokens for 8.7 million characters.
+  - Answers: the same over HTTP as on the command line. Met on 10 chats, whole and streamed.
+  - Speed: at least 16 tokens/s after the first. Met, 22.2 on a 1,030-token prompt, with the first token after 1.87 s: `results/2026-12-27-2304-d96b343.json`
 - 2026-12-26: rules saved to `CLAUDE.md`; model options and machine checked
 - 2026-12-26: repo copied from `/mnt/c/Users/jonah/Code/llm-server-cpp` to `~/code/llm-server-cpp`.
 - 2026-12-26: CMake, GoogleTest 1.18.0 and the first failing test added
@@ -40,14 +45,18 @@
 | 2026-12-27 | The server is for many AI agents that start with the same long prompt. We optimize for a fast first token and little memory for each extra agent. The alternatives were many unrelated users, or one person on a laptop. | Large, easy-to-explain gain: 16 agents sharing a 2,000-token prompt need 47 MiB of KV cache for it instead of 750 MiB (calculated) |
 | 2026-12-27 | Claude merges to `main` and pushes to the private repo when a slice passes every check | Less waiting on me |
 | 2026-12-27 | Process the prompt in blocks of tokens. The alternative was one token at a time with more threads. | Each token reads almost 2 GB of weights, so single tokens would soon wait on memory. Costs a second path through the model, checked against the first. |
+| 2026-12-27 | Feed the file loader damaged files for one hour to finish milestone 1. The alternative was overnight. | It runs in the background and doesn't tie up the laptop for a night |
+| 2026-12-27 | Use Hugging Face's own tokenizer library, which needs Rust to build. The alternative was a smaller C++ library or our own. | A tokenizer that is slightly wrong gives worse answers without any error. Costs a Rust toolchain and a small bridge that our strongest checks don't cover. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
 
 ## Open
 
-- Milestone 1 still needs a longer fuzzing run, for a time I set. Everything else on its list is done.
-- Generating tokens after the first got slightly slower (about 13 per second, 16 with the plain kernel on one thread).
+- Speed after the first token is now limited by memory: each token reads all 1.97 GB of weights. Going faster needs smaller weights (milestone 3) or several requests sharing one pass (2b).
+- The one-hour run was still finding new code near its end, slowly: the last 21 of 2,027 places took about 80% of the time. A longer run could still find something.
+- With about 130 connections, new ones wait, even for `/health`. Needs the queue limit in 2b.
+- The server doesn't support tool calls yet, which many agents need. It answers with an error instead of ignoring them.
 - Attention takes a growing share of the time on longer prompts. The best layout for it depends on the shared cache blocks in 2c.
 - Folder layout, proposed by Claude: `src/model/` (weights, forward pass, cache), `src/kernels/` (dot product and other math), `src/server/` (HTTP, scheduler) and `src/main.cpp`. Kernels get their own folder so the SIMD files can have their own compiler flags.
 

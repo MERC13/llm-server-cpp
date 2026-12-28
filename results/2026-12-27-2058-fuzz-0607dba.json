@@ -1,0 +1,34 @@
+{
+ "commit": "0607dba774f823fd2a0760513b784b337b87791d",
+ "started": "Sun Dec 27 19:58:09 PST 2026",
+ "finished": "Sun Dec 27 20:58:10 PST 2026",
+ "command": "load_model_fuzz corpus -seed=N -max_total_time=3600 -max_len=22696 -print_final_stats=1 -print_funcs=0 -dict=safetensors.dict (4 at the same time, starting from the tiny model's weights and config)",
+ "files": 55209035,
+ "crashes": 0,
+ "runs": [
+  {
+   "seed": 1,
+   "files": 13656548,
+   "code_points_reached": 2027,
+   "peak_rss_mb": 601
+  },
+  {
+   "seed": 2,
+   "files": 14210322,
+   "code_points_reached": 2027,
+   "peak_rss_mb": 613
+  },
+  {
+   "seed": 3,
+   "files": 14083959,
+   "code_points_reached": 2027,
+   "peak_rss_mb": 605
+  },
+  {
+   "seed": 4,
+   "files": 13258206,
+   "code_points_reached": 2027,
+   "peak_rss_mb": 602
+  }
+ ]
+}

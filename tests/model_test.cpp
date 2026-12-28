@@ -2,12 +2,18 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -121,6 +127,7 @@ Answer Generate(const llm::Model& model, const std::vector<int>& prompt, std::si
   llm::Generate(model, prompt, count, compute, [&](int token, std::span<const float> scores) {
     answer.tokens.push_back(token);
     answer.scores.insert(answer.scores.end(), scores.begin(), scores.end());
+    return true;
   });
   return answer;
 }
@@ -141,6 +148,33 @@ TEST(Model, GeneratesTheSameTokensAsHuggingFace) {
   ASSERT_EQ(answer.scores.size(), greedy.size() * 41);
   // The first token is picked from the scores after the whole prompt.
   EXPECT_NEAR(answer.scores[7], expected["logits"][prompt.size() - 1][7].get<double>(), 1e-5);
+}
+
+TEST(Model, StopsGeneratingWhenToldTo) {
+  const llm::Model model = llm::Model::Load(kTinyModel);
+  llm::Workers workers(1);
+  int calls = 0;
+  llm::Generate(model, std::vector<int>{1, 2, 3}, 20, {.workers = workers},
+                [&](int, std::span<const float>) { return ++calls < 4; });
+  EXPECT_EQ(calls, 4);
+}
+
+TEST(Model, CanBeBrokenOffBetweenBlocks) {
+  const llm::Model model = llm::Model::Load(kTinyModel);
+  llm::Workers workers(1);
+  int blocks = 0, tokens = 0;
+  const auto count = [&](int, std::span<const float>) { return ++tokens < 100; };
+  const auto run = [&](int last) {
+    blocks = tokens = 0;
+    const auto stop = [&] {
+      if (++blocks == last) throw std::length_error("enough");
+    };
+    llm::Generate(model, std::vector<int>(50, 1), 10, {.workers = workers, .block = 10, .before_block = stop}, count);
+  };
+  EXPECT_THROW(run(5), std::length_error);
+  EXPECT_EQ(tokens, 0) << "the prompt has 5 blocks";
+  EXPECT_THROW(run(7), std::length_error);
+  EXPECT_EQ(tokens, 2);
 }
 
 // One token at a time on one thread is the reference. Every other split must match it bit for bit.
@@ -248,6 +282,30 @@ std::string LoadError(const std::function<void(json&)>& damage,
   return "";
 }
 
+TEST(Model, SaysWhichPartsOfTheFileItIsDoneWith) {
+  const std::string weights = ReadFile(kTinyModel / "model.safetensors");
+  const auto file = std::as_bytes(std::span(weights));
+  std::set<std::size_t> starts;
+  std::size_t total = 0;
+  const llm::Model model(llm::ParseConfig(ReadFile(kTinyModel / "config.json")), file, [&](auto part) {
+    starts.insert(static_cast<std::size_t>(part.data() - file.data()));
+    total += part.size();
+  });
+  const std::size_t header = 8 + static_cast<unsigned char>(weights[0]) + 256u * static_cast<unsigned char>(weights[1]);
+  EXPECT_EQ(starts.size(), 26u);
+  EXPECT_EQ(*starts.begin(), header);
+  EXPECT_EQ(total, file.size() - header);
+}
+
+// Counts how much memory the program gives back, by standing in for the system's function.
+std::atomic<std::size_t> given_back = 0;
+
+TEST(Model, GivesBackTheMemoryOfTheFileWhileLoading) {
+  given_back = 0;
+  llm::Model::Load(kTinyModel);
+  EXPECT_GE(given_back, 20000u);
+}
+
 TEST(Model, RejectsWeightsThatDoNotFitTheConfig) {
   EXPECT_EQ(LoadError([](json&) {}), "");
   EXPECT_NE(LoadError([](json& header) {
@@ -285,3 +343,8 @@ TEST(Model, RejectsUnusableWeights) {
 }
 
 }  // namespace
+
+extern "C" int madvise(void* address, std::size_t size, int advice) noexcept {
+  if (advice == MADV_DONTNEED) given_back += size;
+  return static_cast<int>(syscall(SYS_madvise, address, size, advice));
+}

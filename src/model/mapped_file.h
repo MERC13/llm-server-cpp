@@ -26,6 +26,10 @@ class MappedFile {
   // assigned a different file.
   std::span<const std::byte> bytes() const noexcept { return bytes_; }
 
+  // Gives back the memory that reading `part` of bytes() took up. It can still be read, which gets it
+  // from the file again.
+  void Forget(std::span<const std::byte> part) const noexcept;
+
  private:
   std::span<const std::byte> bytes_;
 };

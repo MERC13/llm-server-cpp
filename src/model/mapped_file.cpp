@@ -60,6 +60,13 @@ MappedFile::~MappedFile() {
   if (!bytes_.empty()) ::munmap(const_cast<std::byte*>(bytes_.data()), bytes_.size());
 }
 
+void MappedFile::Forget(std::span<const std::byte> part) const noexcept {
+  // This works on whole pages. The mapping starts on one, so count from there.
+  const auto offset = static_cast<std::size_t>(part.data() - bytes_.data());
+  const std::size_t into_page = offset % static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+  ::madvise(const_cast<std::byte*>(part.data() - into_page), part.size() + into_page, MADV_DONTNEED);
+}
+
 MappedFile::MappedFile(MappedFile&& other) noexcept : bytes_(std::exchange(other.bytes_, {})) {}
 
 MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {

@@ -10,6 +10,56 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 2. The checker, and `MappedFile` again | 0 | 2 | 9 | - |
 | 3. The model runs | 1 | 8 | 6 | 3 |
 | 4. A fast first token | 0 | 3 | 6 | 3 |
+| 5. Chats over HTTP | 3 | 40 broken versions | 9 | 2 |
+
+## 5. Milestone 1 finished, and chats over HTTP (2026-12-27)
+
+**Goal:** send a chat over HTTP and watch the answer stream back. Also finish milestone 1 and speed up the tokens after the first.
+
+**I decided:** feed the file loader damaged files for one hour, and use Hugging Face's own tokenizer library even though it needs Rust. I agreed to the targets.
+**Claude decided:** one answer at a time, an error for every option that would change the answer and isn't supported, all tokenizing on one thread, and special tokens inside a message count as plain text, so nobody can fake a message from someone else.
+
+**Result:** 22.2 tokens/s after the first, up from 13.4, against a target of 16. The threads fix also sped up the prompt: the first token on 1,030 tokens now takes 1.87 s instead of 2.95 s. On a 129-token prompt, the server's method reads 669 tokens/s, 29 times as fast as one token at a time on one thread (23). Medians of 5 runs: `results/2026-12-27-2304-d96b343.json`. The other targets are met too: the same 6.8 million tokens as Hugging Face, the same 20 answers as the command line, and an hour of damaged files (55 million) without a crash.
+
+**Mistakes in the answer key:** Hugging Face's tokenizer quietly renumbered the special tokens of the tiny test tokenizer, so the letter `f` ended an answer. Claude noticed because "café" lost its `f`. The tiny model's answers were also too dull to prove much, so Claude searched 1,500 variations for one with better answers.
+
+**Found by the sanitizers:** two loops in the tests over data that was already gone, and a copy from a null pointer when there were no tokens.
+
+**Found by the check of the real server:**
+
+1. Peak memory was 3.02 GB, because the file and the converted weights were in memory together. The file's pages are now given back during loading, which cut the loading peak from 2.97 to 2.01 GB.
+2. About 100 MB stayed behind on every connection that sent a large text, up to 4.53 GB after 80 of them. The check only found this because it sends many large texts.
+
+**Found by breaking the code on purpose:** 40 broken versions got past the tests at first. Almost all were about how the server fails: whether a broken-off answer looks complete to the client, who gets blamed in an error message, and whether text leaves at once. Two lines that were there "just in case" turned out to do nothing and are gone.
+
+**A guess that was wrong:** Claude expected later tokens to be slow because of the order in which memory is read. Measured, that made almost no difference. The threads were falling asleep between the 170 or so steps of each token, and waking them took as long as the math. They now keep looking for work for a millisecond before they sleep.
+
+**Found by testing the checker:**
+
+1. The damaged-request check could not have noticed a faked chat message: 856,163 random requests never contained one. It now starts from one.
+2. The new test for sleeping threads failed on a busy computer.
+
+**Found by accident:** the full check got stuck because many copies of the tests ran at once. The cause was real. With 32 or more threads, the new version was half as fast as the old one, because waiting threads kept the cores from threads with work. They now give way.
+
+**A wrong sentence, caught before it was saved:** Claude wrote that the one-hour run had stopped finding new code long before its end. The logs said otherwise.
+
+**Found by a reviewer that hadn't seen the reasoning,** although every test passed and 913 of 914 broken versions were caught:
+
+1. One 263 KB request with 131,500 nested brackets crashed the server. Claude had tested nested brackets, but never closed them, so they were rejected before reaching the code that crashes.
+2. Large chats pushed memory past 5.3 GB. The fix for memory left behind covered tokenizing but not reading the request.
+3. Clients who left still cost their whole prompt: the next one waited 38 s. Stopping the server could take 43 s.
+4. Prompts over 8 KB, sent the way the README showed, were refused.
+5. Three bugs planted together passed every check: a server that always used the slow kernel, the memory problem for chats, and wrong timestamps. The first two are now a permanent test of the checker, and a normal test covers the third.
+6. Tool calls in the chat history and several options were silently ignored.
+7. With about 130 connections, everything else waits. This is left for the next slice, which adds the queue limit.
+8. Some tests failed on an overloaded computer.
+9. Small things: an empty model name after a trailing slash (fixed), and old HTTP/1.0 clients get a stream they may not understand (not fixed).
+
+It could not break the tokens, the answers, the protection against faked messages, or clean stops.
+
+**A fix that made something worse:** the first fix for the crash made a 1 MB request take about 30 s. Claude noticed by running the reviewer's scripts again. A test now covers it: 125 s before, 0.8 s after.
+
+**Still weak:** no tool calls, one answer at a time, no limit on waiting clients, and a request that fills the whole context needs about 0.8 GB more memory than the 2 GB of weights.
 
 ## 4. A fast first token (2026-12-27)
 

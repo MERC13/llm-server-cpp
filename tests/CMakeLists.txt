@@ -11,7 +11,7 @@ include(GoogleTest)
 # Every test file joins, so none can be left out by accident.
 file(GLOB LLM_TESTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp")
 add_executable(llm_tests ${LLM_TESTS})
-target_link_libraries(llm_tests PRIVATE llm nlohmann_json::nlohmann_json GTest::gtest_main)
+target_link_libraries(llm_tests PRIVATE llm_server nlohmann_json::nlohmann_json GTest::gtest_main)
 target_compile_definitions(llm_tests PRIVATE LLM_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
 gtest_discover_tests(llm_tests)
 

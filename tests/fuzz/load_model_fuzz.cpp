@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -25,9 +27,16 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     return tiny;
   }();
   try {
-    const llm::Model model(config, std::as_bytes(std::span(data, size)));
+    const auto file = std::as_bytes(std::span(data, size));
+    const auto done_with = [&](std::span<const std::byte> part) {
+      if (std::to_address(part.begin()) < std::to_address(file.begin()) ||
+          std::to_address(part.end()) > std::to_address(file.end())) {
+        std::abort();  // The real program would give back memory that isn't part of the file.
+      }
+    };
+    const llm::Model model(config, file, done_with);
     static llm::Workers workers(1);
-    llm::Generate(model, std::vector<int>{1}, 1, {.workers = workers}, [](int, std::span<const float>) {});
+    llm::Generate(model, std::vector<int>{1}, 1, {.workers = workers}, [](int, std::span<const float>) { return true; });
   } catch (const std::runtime_error&) {
     // A clear error is the right answer for a damaged file.
   }

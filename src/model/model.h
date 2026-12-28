@@ -22,6 +22,8 @@ struct Compute {
   // How many tokens of a prompt go through the model together. Every token needs every weight, so a
   // block shares the slow trip to memory. Larger blocks stop fitting in the processor's caches.
   std::size_t block = kDefaultBlock;
+  // Called before each block. It can throw to break off long work.
+  std::function<void()> before_block = [] {};
 };
 
 // A Qwen2 model with its weights as 32-bit floats. Nothing changes after loading, so any number of
@@ -31,7 +33,9 @@ class Model {
   // Loads config.json and model.safetensors. Throws std::runtime_error if either is unusable.
   static Model Load(const std::filesystem::path& folder);
 
-  Model(const ModelConfig& config, std::span<const std::byte> weight_file);
+  // Calls `done_with` for each part of the file once it's no longer needed.
+  Model(const ModelConfig& config, std::span<const std::byte> weight_file,
+        const std::function<void(std::span<const std::byte>)>& done_with = {});
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
@@ -70,9 +74,10 @@ class Model {
   std::vector<Layer> layers_;
 };
 
-// Continues the prompt by `count` tokens, always taking the one with the highest score. Calls
-// `on_token` for each as soon as it's known, with the scores it was picked from.
+// Continues the prompt by up to `count` tokens, always taking the one with the highest score. Calls
+// `on_token` for each as soon as it's known, with the scores it was picked from, and ends early if that
+// returns false.
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
-              const std::function<void(int token, std::span<const float> scores)>& on_token);
+              const std::function<bool(int token, std::span<const float> scores)>& on_token);
 
 }  // namespace llm
