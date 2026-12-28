@@ -407,15 +407,23 @@ TEST(ServerProgram, UsesPort8080UnlessToldOtherwise) {
 
 TEST(ServerProgram, ExplainsWrongArguments) {
   const std::string folder = kTinyModel.string();
-  for (const std::vector<const char*>& arguments : std::vector<std::vector<const char*>>{
-           {folder.c_str(), "--port"}, {folder.c_str(), "--port", "65536"}, {folder.c_str(), "--port", "x"},
-           {folder.c_str(), "--threads", "0"}, {folder.c_str(), "--stats", "1"}, {folder.c_str(), "--host", ""},
-           {folder.c_str(), "--host", "not an address"}, {"/nowhere"}}) {
+  const std::vector<std::pair<std::vector<const char*>, std::string>> cases = {
+      {{folder.c_str(), "--port"}, "--port needs a value"},
+      {{folder.c_str(), "--port", "65536"}, "65536"},
+      {{folder.c_str(), "--port", "x"}, "x"},
+      {{folder.c_str(), "--threads", "0"}, "0 is not between 1 and 256"},
+      {{folder.c_str(), "--stats", "1"}, "there is no option called '--stats'"},
+      {{folder.c_str(), "--host", ""}, "--host needs a value"},
+      {{folder.c_str(), "--host", "not an address"}, "cannot listen on not an address:8080"},
+      {{"/nowhere"}, "/nowhere"},
+  };
+  for (const auto& [arguments, expected] : cases) {
     std::vector<const char*> command = {"llm-server"};
     command.insert(command.end(), arguments.begin(), arguments.end());
     std::ostringstream out, error;
     EXPECT_EQ(llm::RunServer(command, out, error), 1) << arguments.back();
     EXPECT_EQ(error.str().substr(0, 7), "error: ") << error.str();
+    EXPECT_NE(error.str().find(expected), std::string::npos) << error.str() << " should mention " << expected;
     EXPECT_EQ(out.str(), "");
   }
   std::ostringstream out, error;
