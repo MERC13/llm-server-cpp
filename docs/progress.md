@@ -11,7 +11,7 @@
   - Damaged files: one hour without a crash. Met, 55,209,035 files on the loader at `0607dba`: `results/2026-12-27-2058-fuzz-0607dba.json`. Since then the loader also gives memory back while loading, which only the shorter runs cover.
   - Tokens: the same as Hugging Face on a large mixed text. Met, 6.8 million tokens for 8.7 million characters.
   - Answers: the same over HTTP as on the command line. Met on 10 chats, whole and streamed.
-  - Speed: at least 16 tokens/s after the first. SPEED
+  - Speed: at least 16 tokens/s after the first. Met, 22.2 on a 1,030-token prompt, with the first token after 1.87 s: `results/2026-12-27-2304-d96b343.json`
 - 2026-12-26: rules saved to `CLAUDE.md`; model options and machine checked
 - 2026-12-26: repo copied from `/mnt/c/Users/jonah/Code/llm-server-cpp` to `~/code/llm-server-cpp`.
 - 2026-12-26: CMake, GoogleTest 1.18.0 and the first failing test added

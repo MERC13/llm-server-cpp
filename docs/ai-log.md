@@ -19,7 +19,7 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 **I decided:** feed the file loader damaged files for one hour, and use Hugging Face's own tokenizer library even though it needs Rust. I agreed to the targets.
 **Claude decided:** one answer at a time, an error for every option that would change the answer and isn't supported, all tokenizing on one thread, and special tokens inside a message count as plain text, so nobody can fake a message from someone else.
 
-RESULTS
+**Result:** 22.2 tokens/s after the first, up from 13.4, against a target of 16. The threads fix also sped up the prompt: the first token on 1,030 tokens now takes 1.87 s instead of 2.95 s. On a 129-token prompt, the server's method reads 669 tokens/s, 29 times as fast as one token at a time on one thread (23). Medians of 5 runs: `results/2026-12-27-2304-d96b343.json`. The other targets are met too: the same 6.8 million tokens as Hugging Face, the same 20 answers as the command line, and an hour of damaged files (55 million) without a crash.
 
 **Mistakes in the answer key:** Hugging Face's tokenizer quietly renumbered the special tokens of the tiny test tokenizer, so the letter `f` ended an answer. Claude noticed because "café" lost its `f`. The tiny model's answers were also too dull to prove much, so Claude searched 1,500 variations for one with better answers.
 
