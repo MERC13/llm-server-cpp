@@ -353,6 +353,18 @@ TEST_F(ServerTest, LimitsTheSizeOfRequests) {
   EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest, '!')}})["tokens"], json::array());
   EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest + 1, '!')}}, 413)["error"]["type"],
             "invalid_request_error");
+
+  // A chat can't use as many tokens, so it can't be as long either.
+  const auto chat = [](std::size_t size) {
+    json body = {{"messages", {{{"role", "user"}, {"content", ""}}}}};
+    body["messages"][0]["content"] = std::string(size - body.dump().size(), 'a');
+    return body;
+  };
+  EXPECT_NE(Post(kChat, chat(262144), 400)["error"]["message"].get<std::string>().find("tokens"), std::string::npos);
+  const json error = Post(kChat, chat(262145), 413)["error"];
+  EXPECT_EQ(error["message"], "the request has more than 262144 bytes");
+  EXPECT_EQ(error["type"], "invalid_request_error");
+  Post("/tokenize", {{"content", "!"}});  // What was left of the last request isn't taken for a new one.
 }
 
 // Without being told otherwise, curl says that it sends a form. The HTTP library limits those to 8 KB.

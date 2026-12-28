@@ -158,8 +158,9 @@ GROUPS = [
          False, "one of the damaged requests caused a crash"),
         # Once got past everything, because the check of 16 answers at once never had more than 11.
         ("thirteenth user gets someone else's answer", [MEMORY],
-         [("src/server/scheduler.cpp", "subspan(n * each, each)", "subspan((n == 12 ? 0 : n) * each, each)")], {}, False,
-         "SixteenAtOnceGetTheirOwnAnswers"),
+         [("src/server/scheduler.cpp", "Likeliest(scores.first(model_.config().vocab_size))",
+           "Likeliest((scores.data() == scores_.data() + 12 * model_.config().vocab_size ? std::span<const float>(scores_) : "
+           "scores).first(model_.config().vocab_size))")], {}, False, "SixteenAtOnceGetTheirOwnAnswers"),
         ("sanitizers off", [MEMORY], [("CMakeLists.txt", "if(LLM_SANITIZE)", "if(FALSE)")], {}, False,
          "built without the sanitizers"),
     ],
