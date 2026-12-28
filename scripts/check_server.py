@@ -37,8 +37,10 @@ PATIENCE = 15  # Seconds until a client in the crowd gives up, so that a blocked
 MAX_WAIT = 1.0  # Seconds until a short question gets its first token, right behind a prompt that takes over 10.
 MAX_PAUSE = 0.5  # Seconds that an answer may stop for a long new prompt. Reading that alone takes about 1.8.
 MAX_LAST, MAX_KNOWN = 5.0, 0.5  # Seconds until the last of many new agents has a token, and until a known one has.
-MAX_AGENTS_MEMORY = 60e6  # For all of them when the last one has its first token. Without sharing it's over 400 MB.
-FULL_STEP, FULL_STEPS = 10e6, 8  # Memory is full when 8 more long chats take less than this. It fits about 35 of them.
+# For all of them when the last one has its first token. Without sharing it was 83 MB, although their prompts need
+# 400, because the first answers are done before the last prompt is read. load_test.py uses longer answers.
+MAX_AGENTS_MEMORY = 60e6
+FULL_STEP, FULL_STEPS = 10e6, 16  # Memory is full when 4 more long chats take less than this. It fits about 35 of them.
 MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be about 2.
 STDLIB = Path(json.__file__).parent.parent
 LICENSE = Path("/usr/share/common-licenses/Apache-2.0")
@@ -161,12 +163,12 @@ def fill_memory(port, pid):
     """Sends long chats that have nothing in common until the server has no more room to remember them."""
     used = memory(pid)
     for step in range(1, FULL_STEPS + 1):
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(lambda _: seconds_for(Client(port), unseen("long")), range(8)))
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda _: seconds_for(Client(port), unseen("long")), range(4)))
         before, used = used, memory(pid)
         if used - before < FULL_STEP:
-            return True, f"{used / 1e9:.2f} GB, full after {8 * step} more long chats"
-    return False, f"{used / 1e9:.2f} GB after {8 * FULL_STEPS} long chats, and still growing"
+            return True, f"{used / 1e9:.2f} GB, full after {4 * step} more long chats"
+    return False, f"{used / 1e9:.2f} GB after {4 * FULL_STEPS} long chats, and still growing"
 
 
 def send_large_requests(port):

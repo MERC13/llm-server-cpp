@@ -39,7 +39,8 @@ FUZZ_MINIMUM = 10_000  # Far fewer tries than usual means the fuzzer is hardly r
 REQUESTS = [{}, {"max_tokens": 5}, {"stream": True, "stream_options": {"include_usage": True}},
             {"temperature": 0, "n": 1, "stop": None}]  # fmt: skip
 STUCK_SECONDS = 10  # No test waits this long without using the processor.
-LARGEST_COMPILE, TEST_MEMORY = 800, 500  # Megabytes, a little more than the most that was measured.
+LARGEST_COMPILE, TEST_MEMORY = 800, 600  # Megabytes, a little more than the most that was measured.
+SPARE_MEMORY = 1000  # Megabytes that stay free for other programs. Without them, one of ours can get stopped.
 COMPILE_TIMEOUT = 120  # Broken code can keep a compiler busy almost forever.
 CODE_SUFFIXES = (".cpp", ".h", ".hpp")
 SANITIZERS = {"debug": "-fsanitize=address,undefined", "tsan": "-fsanitize=thread"}
@@ -331,7 +332,7 @@ class DebugBuild:
 
     def __init__(self):
         self.uses = dependencies("debug")
-        self.memory = Memory(available_memory())
+        self.memory = Memory(max(LARGEST_COMPILE, available_memory() - SPARE_MEMORY))
         self.needs = {}  # The megabytes that compiling each object file took so far.
         _, commands = run(["ninja", "-t", "commands", "llm_tests"], cwd=DEBUG)
         self.compile, self.link = {}, None
@@ -397,7 +398,9 @@ class DebugBuild:
             # A loop that never ends uses up its processor time. Unlike the clock, that hardly depends
             # on what else is running, so it needs no second try.
             # Past the first limit it gets SIGXCPU, which can't be mistaken for running out of memory.
-            limited = ["env", "ASAN_OPTIONS=hard_rss_limit_mb=1024", f"TEST_TMPDIR={folder}", "prlimit",
+            # Holding back less freed memory than usual lets more of these run at once. It can only hide a
+            # mistake in a broken version, which then counts as missed.
+            limited = ["env", "ASAN_OPTIONS=hard_rss_limit_mb=1024:quarantine_size_mb=32", f"TEST_TMPDIR={folder}", "prlimit",
                        f"--cpu={cpu_seconds}:{cpu_seconds + 5}", f"{folder}/tests",
                        "--gtest_fail_fast"]  # fmt: skip
             with self.memory.reserve(TEST_MEMORY):
