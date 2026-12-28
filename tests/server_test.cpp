@@ -629,9 +629,10 @@ TEST(ServerProgram, EndsAtOnceWhenItIsToldTwice) {
     const int port = std::stoi(address.substr(address.rfind(':') + 1));
     const Connection unfinished(port, "POST /tokenize HTTP/1.1\r\n");
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    pthread_kill(program.native_handle(), SIGTERM);
+    const auto tell = [&](int signal) { pthread_kill(program.native_handle(), signal); };
+    tell(SIGTERM);
     while (httplib::Client("127.0.0.1", port).Get("/health")) continue;
-    pthread_kill(program.native_handle(), SIGTERM);
+    tell(SIGTERM);
     std::this_thread::sleep_for(std::chrono::seconds(2));
     _exit(0);
   };

@@ -60,9 +60,9 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
 
   // Without fixed limits, the C library keeps more and more freed memory for itself: 500 MB after 200 clients
   // sent 1 MB each.
-  constexpr int kKeep = 256 * 1024;
-  mallopt(M_MMAP_THRESHOLD, kKeep);
-  mallopt(M_TRIM_THRESHOLD, kKeep);
+  for (const int limit : {M_MMAP_THRESHOLD, M_TRIM_THRESHOLD}) {
+    mallopt(limit, 256 * 1024);  // NOLINT(concurrency-mt-unsafe): no other thread has started yet.
+  }
   const EndSignals end;
   const MappedFile file(folder / "tokenizer.json");
   const Tokenizer tokenizer({reinterpret_cast<const char*>(file.bytes().data()), file.bytes().size()});
