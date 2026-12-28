@@ -18,6 +18,7 @@
 #include <ctime>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -62,8 +63,11 @@ std::set<std::tuple<int, int, int>> socket_options;
 class ServerTest : public testing::Test {
  protected:
   explicit ServerTest(const llm::ModelConfig& config = llm::ParseConfig(ReadFile(kTinyModel / "config.json")),
-                      std::string weights = ReadFile(kTinyModel / "model.safetensors"))
-      : weights_(std::move(weights)), model_(config, std::as_bytes(std::span(weights_))) {
+                      std::string weights = ReadFile(kTinyModel / "model.safetensors"),
+                      const llm::SchedulerLimits& limits = {})
+      : weights_(std::move(weights)),
+        model_(config, std::as_bytes(std::span(weights_))),
+        server_("tiny", model_, tokenizer_, {.workers = workers_}, limits) {
     client_.set_read_timeout(20);
   }
 
@@ -119,14 +123,15 @@ class ServerTest : public testing::Test {
   llm::Model model_;
   llm::Tokenizer tokenizer_{ReadFile(kTinyModel / "tokenizer.json")};
   llm::Workers workers_{2};
-  llm::Server server_{"tiny", model_, tokenizer_, {.workers = workers_}};
+  llm::Server server_;
   int port_ = server_.Start("127.0.0.1", 0);
   httplib::Client client_{"127.0.0.1", port_};
 };
 
 class RoomyServerTest : public ServerTest {
  protected:
-  RoomyServerTest() : ServerTest(Roomy()) {}
+  explicit RoomyServerTest(const llm::SchedulerLimits& limits = {})
+      : ServerTest(Roomy(), ReadFile(kTinyModel / "model.safetensors"), limits) {}
 
   // Asks for an answer that would take minutes and leaves after a few pieces of it.
   void StartAndLeave() {
@@ -325,16 +330,104 @@ TEST_F(RoomyServerTest, LimitsAnswersWhenTheClientDoesNot) {
 
 TEST_F(RoomyServerTest, SendsTextAsSoonAsItIsKnown) { StartAndLeave(); }
 
-TEST_F(RoomyServerTest, StopsWorkingWhenTheClientLeaves) {
-  StartAndLeave();
-  // Only one answer is made at a time, so this one has to wait for the abandoned one to end.
-  EXPECT_EQ(Post(kChat, {{"messages", long_chat_}, {"max_tokens", 1}})["usage"]["completion_tokens"], 1);
+// Has one place to run and one to wait, so an answer that nobody wants any more would soon be in the way.
+class SmallServerTest : public RoomyServerTest {
+ protected:
+  SmallServerTest() : RoomyServerTest({.running = 1, .waiting = 1, .tokens = 0}) {}
+};
 
-  httplib::Client impatient("127.0.0.1", port_);
-  impatient.set_read_timeout(std::chrono::milliseconds(200));
-  EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump(), kJson));
-  impatient.stop();
-  EXPECT_EQ(Post(kChat, {{"messages", long_chat_}, {"max_tokens", 1}})["usage"]["completion_tokens"], 1);
+TEST_F(SmallServerTest, StopsWorkingWhenTheClientLeaves) {
+  const json request = {{"messages", long_chat_}, {"max_tokens", 1}};
+  for (int n = 0; n < 3; ++n) {
+    StartAndLeave();
+    EXPECT_EQ(Post(kChat, request)["usage"]["completion_tokens"], 1);
+  }
+  for (int n = 0; n < 3; ++n) {
+    httplib::Client impatient("127.0.0.1", port_);
+    impatient.set_read_timeout(std::chrono::milliseconds(200));
+    EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump(), kJson));
+    impatient.stop();
+    EXPECT_EQ(Post(kChat, request)["usage"]["completion_tokens"], 1);
+  }
+}
+
+TEST_F(SmallServerTest, SaysRightAwayThatItIsBusy) {
+  std::vector<std::jthread> clients;
+  std::vector<std::promise<void>> accepted(2);
+  for (auto& promise : accepted) {
+    clients.emplace_back([this, &promise, first = true]() mutable {
+      RawStream({{"messages", long_chat_}, {"max_tokens", 9000}}, [&] {
+        if (std::exchange(first, false)) promise.set_value();
+      });
+    });
+    promise.get_future().wait();
+  }
+  for (const bool stream : {false, true}) {
+    const json request = {{"messages", long_chat_}, {"stream", stream}};
+    const httplib::Result result = client_.Post(kChat, request.dump(), kJson);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->status, 503);
+    EXPECT_EQ(result->get_header_value("Retry-After"), "1");
+    const json error = json::parse(result->body)["error"];
+    EXPECT_EQ(error["type"], "server_error");
+    EXPECT_NE(error["message"].get<std::string>().find("busy"), std::string::npos) << error;
+  }
+  server_.Stop();
+}
+
+// A connection to the server that never reads.
+class Connection {
+ public:
+  Connection(int port, const std::string& text) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<std::uint16_t>(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(socket_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+        send(socket_, text.data(), text.size(), 0) != static_cast<ssize_t>(text.size())) {
+      throw std::runtime_error("cannot connect");
+    }
+  }
+  ~Connection() { close(socket_); }
+  Connection(const Connection&) = delete;
+  Connection& operator=(const Connection&) = delete;
+
+ private:
+  int socket_ = socket(AF_INET, SOCK_STREAM, 0);
+};
+
+// Would have room for all of these to wait, which is more than the HTTP library has threads for.
+class CrowdedServerTest : public RoomyServerTest {
+ protected:
+  CrowdedServerTest() : RoomyServerTest({.running = 1, .waiting = 199, .tokens = 0}) {}
+
+  // Fails if the server doesn't answer within 2 seconds. It lets connections stay idle for 5.
+  void ExpectHealthy() {
+    httplib::Client client("127.0.0.1", port_);
+    client.set_read_timeout(2);
+    EXPECT_TRUE(client.Get("/health"));
+  }
+};
+
+TEST_F(CrowdedServerTest, StaysReachableWhileManyClientsWait) {
+  const std::string body = json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump();
+  const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  std::vector<std::unique_ptr<Connection>> clients;
+  for (int n = 0; n < 200; ++n) clients.push_back(std::make_unique<Connection>(port_, request));
+  // Wait until all of them are in the queue.
+  httplib::Client late("127.0.0.1", port_);
+  late.set_read_timeout(std::chrono::milliseconds(300));
+  for (int status = 0; status != 503;) {
+    const httplib::Result result = late.Post(kChat, body, kJson);
+    status = result ? result->status : 0;
+  }
+  ExpectHealthy();
+}
+
+TEST_F(CrowdedServerTest, StaysReachableWithManyIdleConnections) {
+  std::vector<std::unique_ptr<Connection>> clients;
+  for (int n = 0; n < 400; ++n) clients.push_back(std::make_unique<Connection>(port_, "GET /health HTTP/1.1\r\nHost: a\r\n\r\n"));
+  ExpectHealthy();
 }
 
 TEST_F(RoomyServerTest, CanStopInTheMiddleOfAnAnswer) {
