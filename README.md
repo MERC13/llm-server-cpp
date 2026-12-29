@@ -10,7 +10,7 @@ Claude wrote the code. I make the high-level design decisions, set the targets a
 
 ## Run it
 
-Needs Linux, an x86-64 processor, g++ 13, CMake 3.28, Ninja and [Rust](https://rustup.rs) (for the tokenizer library), and about 2 GB of free memory.
+Needs Linux, an x86-64 processor (it's only fast on one with AVX-512 VNNI), g++ 13, CMake 3.28, Ninja and [Rust](https://rustup.rs) (for the tokenizer library), and about 2 GB of free memory.
 
 ```sh
 scripts/get_model.py                                      # downloads 1 GB and verifies it
@@ -37,12 +37,24 @@ It always picks the likeliest token. Options it doesn't support, such as `tools`
 
 | | Sharing on | Sharing off |
 |---|---|---|
-| Last agent's first token | 2.7 s | 34.7 s |
-| All answers together | 196 tokens/s | 50 tokens/s |
-| Extra memory once all 16 prompts are read | 44 MB | 501 MB |
-| First token for one agent whose instructions are already in memory | 0.08 s | 1.6 s |
+| Last agent's first token | 1.1 s | 17.6 s |
+| All answers together | 431 tokens/s | 100 tokens/s |
+| Extra memory once all 16 prompts are read | 42 MB | 453 MB |
+| First token for one agent whose instructions are already in memory | 0.04 s | 0.76 s |
 
-Medians of 5 runs, except for the memory, which was measured once. All answers were the same with sharing on and off. Raw results: [results/2026-12-28-1954-load-f4a3a44.json](results/2026-12-28-1954-load-f4a3a44.json).
+Medians of 5 runs, except for the memory, which was measured once. All answers were the same with sharing on and off. Raw results: [results/2026-12-29-0528-load-5ce9454.json](results/2026-12-29-0528-load-5ce9454.json).
+
+## What 8 bits do
+
+One user with a 1,030-token prompt, on the same laptop:
+
+| | 8 bits | 32 bits |
+|---|---|---|
+| Tokens per second after the first | 68.9 | 22.0 |
+| First token | 0.67 s | 1.34 s |
+| Perplexity on 12,240 tokens of Wikipedia (lower is better) | 15.53 | 15.48 |
+
+Speeds are medians of 5 runs: [results/2026-12-29-0521-3e07425.json](results/2026-12-29-0521-3e07425.json). Perplexity: [results/2026-12-29-0556-real-model-a012aac.txt](results/2026-12-29-0556-real-model-a012aac.txt).
 
 ## How it's checked
 

@@ -13,6 +13,50 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 5. Chats over HTTP | 3 | 40 broken versions | 9 | 2 |
 | 6. Many agents at once | 0 | 30 broken versions | 12 | 3 |
 | 7. Shared prompts | 2 | 28 broken versions | 11 | 4 |
+| 8. 8-bit weights | 1 | 16 broken versions | 5 | 1 |
+
+## 8. 8-bit weights (2026-12-29)
+
+**Goal:** make a single user faster and the server smaller by storing the weights in 8 bits instead of 32.
+
+**I decided:** every 32 weights in a row share one scale, and the word table is 8-bit too. I agreed to the targets.
+**Claude decided:** the weights are rounded while loading, so there is no new file format to trust. What they are multiplied with is rounded to 8 bits as well, because the processor's 8-bit instruction needs both sides that way. 16 rows are stored side by side with their scales, so memory is read in one line. The 32-bit version stays as the reference (`--bits 32`). A pass now reads up to 96 tokens of a prompt instead of 48, which gives a first token 16% sooner with 8-bit weights and changes nothing with 32-bit ones.
+
+**Result:** one user with a 1,030-token prompt gets 68.9 tokens/s, against 22.0 with 32-bit weights and a target of 60. The first token comes after 0.67 s instead of 1.34. Medians of 5 runs: `results/2026-12-29-0521-3e07425.json`. When 16 agents with 1,039-token prompts arrive together, the last one gets its first token after 1.15 s, against 2.69 s in the slice before, and the total is 431 tokens/s instead of 196: `results/2026-12-29-0528-load-5ce9454.json`. The longest pause in a running answer stayed at about 0.1 s with sharing on.
+
+The price is accuracy: perplexity on 12,240 tokens of Wikipedia is 15.531 instead of 15.477, or 0.35% worse, against a limit of 1%. The plain and the SIMD version give identical scores, 9.7 million of them. The most memory at any time was 1.52 GB, against 2.94 before and a target of 1.7. All of that is in `results/2026-12-29-0556-real-model-a012aac.txt`.
+
+**Found by the reference in Python:** a separate version of the format inside Hugging Face's own model gave different answers for the tiny test model. When a weight is exactly half as large as the largest one in its group, it lies in the middle between two numbers, and tiny rounding errors decided where it went. Neither choice is less accurate, but the format now says what happens, and both versions agree to within 0.000003.
+
+**A target that was only half true:** the plain and the SIMD version of the 8-bit math were identical from the start, but whole answers weren't. Attention still used the 32-bit math, where the two versions rounded slightly differently, and rounding to 8 bits makes such differences grow. Claude noticed while checking why single tokens differed from the reference. The 32-bit pair is now identical to the last bit too. Two older tests compared the pair with a tolerance or expected a difference, so a stricter test replaced them.
+
+**A difference that could have been a mistake:** with 8-bit weights, single tokens were 4.5% more or less likely than in the Python version, almost as much as 8 bits change them at all (5%). To find out whether that hid a mistake, Claude changed the first values of the Python version by one part in ten million. It then differed from itself just as much. The check now compares our difference with that one, and compares only the averages with a fixed limit.
+
+**Found by rereading the code:** a damaged `config.json` with a huge vocabulary made the 8-bit version ask for the memory before comparing the sizes with the file.
+
+**A mistake in how Claude ran the tests:** after a failed build it tested the old program, and everything "passed". Its command now stops when the build fails. `scripts/check.py` always did.
+
+**Found by breaking the code on purpose:** in a first sample, 6 of 107 broken versions got through. Three were in code that did nothing or was more complicated than needed, so it's gone. Two couldn't make a difference on this computer, and those lines are simpler now. One was a missing test, for the largest number that can still be rounded.
+
+**Found by a reviewer that hadn't seen the reasoning:**
+
+1. One wrong bit in the weights file could make a word silently disappear from the 8-bit model's vocabulary. The weight became so large that its score was NaN, "not a number", and the search for the best score skipped it. Claude had tested damaged weights, but not whether an unusable score is noticed when it isn't the first or the best. Weights over a million are now refused (the largest real one is 214), and one unusable score is enough for an error.
+2. The new check of the 8-bit text couldn't fail in the way that matters: it also passed with 32-bit weights. Single tokens differ so much anyway that the size of the differences says little. Their average with the sign does, so the check now uses that too, and it catches both this and inputs that aren't rounded.
+3. The new comparison of the plain and the SIMD version passed when both runs used the same one. Because their answers are the same now, only the time tells them apart, so the plain one has to take at least 3 times as long. It takes 8 times.
+4. Nothing tested `--bits` on the server. Now something does.
+5. The test for the speed of the SIMD version failed in the build for real use, where the compiler speeds up the plain version too. The checks never ran it there.
+
+**What it couldn't break:** its own version of the format gave the same bits on 21.5 million results, and 353 of 353 answers of the server were the same as on the command line, with up to 70 clients at once.
+
+**Left alone:** a weights file with very narrow rows (2 numbers) needs about 10 times its size in memory, because each row is filled up to 32. The narrowest matrix in the real model has rows of 896.
+
+**Found by breaking every line of the finished code:** 8 of 1,600 broken versions still got through. Claude removed or rewrote the lines, or added a test. The next run on the new lines let 2 of 44 through, and after another change all 40 were caught.
+
+**Found by the checker's own test:** the planted "slow server" wasn't reported in time any more. With 8-bit weights the plain version is over 50 times slower than the SIMD one, so the check of the real model ran into the time limit before it could say what was wrong. It now measures the first short prompt and stops at once if that is far too slow. No limit was raised.
+
+**The computer ran out of memory twice:** the first time, `scripts/check.py` rebuilt everything at once after a change to a widely used file. Claude then ran its parts one after the other. The second time, 70 minutes into the last part, another program of mine grew to 4.5 GB within two minutes. The kernel stopped that program, and the check was stopped too, with no result to show for the 70 minutes. The checker measures the free memory only once, at the start. Claude ran the last part again with a wrapper that looks before each step, leaves 2 GB free, saves every single result, and is the first to be stopped if memory runs out. `scripts/check.py` itself hasn't changed, because changes to it are my decision.
+
+**The last run, on the finished code:** all 1,610 broken versions that compile were caught, 190 of 190 tests passed with each sanitizer, static analysis found nothing, 194,671 damaged files and 944,666 damaged requests caused no crash, and the real model met 55 of 55 targets.
 
 ## 7. Shared prompts (2026-12-28)
 

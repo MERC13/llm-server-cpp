@@ -3,10 +3,16 @@
 ## Now
 
 - Milestone 2 (server) is done. The third of the five interview questions about milestone 1 is open, and milestone 2 has five of its own after that.
-- Next slice: 3a, 8-bit weights. The brief is in the last report.
+- Milestone 3 (quantization) has started: 8-bit weights are done. Next slice: 3b, 4-bit weights. The brief is in the last report.
 
 ## Done
 
+- 2026-12-29: 8-bit weights (3a). Targets and results:
+  - Speed: at least 60 tokens/s for one user. Met, 68.9 after a 1,030-token prompt, against 22.0 with 32 bits: `results/2026-12-29-0521-3e07425.json`. Over HTTP it's 63.4.
+  - Accuracy: perplexity on a fixed text at most 1% worse than with 32 bits. Met, 0.35% worse, 15.531 against 15.477 on 12,240 tokens: `results/2026-12-29-0556-real-model-a012aac.txt`
+  - The plain and the SIMD version: identical results. Met, 9.7 million scores, in the same file.
+  - Memory in total: under 1.7 GB. Met, 1.52 GB, in the same file.
+  - Not a target, but better: the last of 16 new agents gets its first token after 1.15 s instead of 2.69, and 16 users on short chats get 714 tokens/s in total instead of 288: `results/2026-12-29-0528-load-5ce9454.json`
 - 2026-12-28: shared prompts (2c), and milestone 2 finished. Targets and results, in `results/2026-12-28-1954-load-f4a3a44.json` unless noted:
   - Answers: exactly the same with sharing on and off. Met, 142 of 142 in the load test.
   - 16 new agents that arrive together: the last first token within 5 s. Met, 2.69 s with 1,039-token prompts, against 34.7 s with sharing off.
@@ -72,11 +78,14 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 
 ## Open
 
-- Speed after the first token is limited by memory for a single user: each token reads all 1.97 GB of weights. Going faster needs smaller weights (milestone 3). Several users share each read since 2b.
+- Speed after the first token is limited by memory for a single user: each token reads all 0.56 GB of weights (1.97 with 32 bits). Going faster needs smaller weights (3b). Several users share each read.
+- `scripts/check.py` measures the free memory only once and limits it only for the broken versions, so it can use up the memory when it rebuilds everything or when another program grows. That stopped a check twice, and once another program of mine. Changing the checker is my decision.
+- A weights file with very narrow rows (2 numbers) needs about 10 times its size in memory with 8 bits. The real model has none.
+- The plain 8-bit version is over 50 times slower than the SIMD one for reading prompts, so a 1,030-token prompt would take about 35 s on a processor without AVX-512 VNNI.
 - The one-hour run was still finding new code near its end, slowly: the last 21 of 2,027 places took about 80% of the time. A longer run could still find something.
 - A client that sends extra bytes and then leaves without streaming isn't noticed, and its answer is finished for nobody. A client that closes only its sending side gets an error.
 - A client can find out whether a text is in memory, and so whether someone else sent it, from how fast the first token comes. That's fine for one person's agents, not for a server that strangers share.
-- The server keeps old text until it needs the space, so it uses close to 3 GB even when nobody asks for anything.
+- The server keeps old text until it needs the space, so it uses up to 1.5 GB even when nobody asks for anything.
 - Requests are read one at a time, so a small one can wait up to about 15 s behind many of the largest.
 - When other programs keep all cores busy, the threads that compute together wait for each other, and everything gets many times slower. One test took 310 s instead of 1 s.
 - One kind of planted mistake isn't caught by any test: block numbers of 32 bits, which would repeat after about a day. The real ones have 64.
