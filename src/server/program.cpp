@@ -46,6 +46,7 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
   std::string host = "127.0.0.1";  // Only this computer can connect.
   std::size_t port = 8080;
   ComputeOptions options;
+  Server::Limits limits;
   for (std::size_t i = 2; i < arguments.size(); ++i) {
     const std::string name = arguments[i];
     const auto value = [&] { return OptionValue(arguments, i); };
@@ -53,15 +54,19 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
       host = value();
     } else if (name == "--port") {
       port = ParseBetween(value(), 0, 65535);
+    } else if (name == "--sharing") {
+      const std::string choice = value();
+      if (choice != "on" && choice != "off") throw std::invalid_argument("--sharing is either on or off, not " + choice);
+      limits.scheduler.sharing = choice == "on";
     } else if (!ParseComputeOption(name, value, options)) {
       throw std::invalid_argument("there is no option called '" + name + "'");
     }
   }
 
   // Without fixed limits, the C library keeps more and more freed memory for itself: 500 MB after 200 clients
-  // sent 1 MB each.
-  for (const int limit : {M_MMAP_THRESHOLD, M_TRIM_THRESHOLD}) {
-    mallopt(limit, 256 * 1024);  // NOLINT(concurrency-mt-unsafe): no other thread has started yet.
+  // sent 1 MB each. By default it also keeps some for almost every thread, which adds up to 50 MB.
+  for (const auto& [option, value] : {std::pair(M_MMAP_THRESHOLD, 256 * 1024), {M_TRIM_THRESHOLD, 256 * 1024}, {M_ARENA_MAX, 1}}) {
+    mallopt(option, value);  // NOLINT(concurrency-mt-unsafe): no other thread has started yet.
   }
   const EndSignals end;
   const MappedFile file(folder / "tokenizer.json");
@@ -69,7 +74,7 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
   const Model model = Model::Load(folder);
   Workers workers(options.threads);
   Server server(folder.filename().string(), model, tokenizer,
-                {.workers = workers, .kernel = options.kernel, .block = options.block}, {});
+                {.workers = workers, .kernel = options.kernel, .block = options.block}, limits);
   const int bound = server.Start(host, static_cast<int>(port));
   out << "listening on http://" << host << ":" << bound << "\n" << std::flush;
   end.Wait();
@@ -80,7 +85,7 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
 int RunServer(std::span<const char* const> arguments, std::ostream& out, std::ostream& error) {
   if (arguments.size() < 2) {
     error << "usage: llm-server <model folder> [--host <address>] [--port <number>] [--threads <number>]\n"
-             "                  [--kernel scalar|avx512] [--block <tokens>]\n"
+             "                  [--kernel scalar|avx512] [--block <tokens>] [--sharing on|off]\n"
              "Without --host, only this computer can connect. The usual port is 8080.\n";
     return 2;
   }

@@ -96,6 +96,8 @@ TEST(Safetensors, RejectsDamagedHeaders) {
       {R"({"a":)" + Entry("[1]", "[2,4]") + "}", 4, "a: "},
       {R"({"a":)" + Entry("[2]", "[0,4]") + R"(,"b":)" + Entry("[2]", "[2,6]") + "}", 6, "b: "},
       {R"({"a":)" + Entry("[1]", "[0,2]") + "}", 4, "2 bytes"},
+      // From 2 back to 0 is as far as 2^64 - 2 bytes ahead, which is what this shape needs.
+      {R"({"a":)" + Entry("[9223372036854775807]", "[2,0]") + R"(,"b":)" + Entry("[1]", "[0,2]") + "}", 2, "a: the shape"},
   };
   for (const BadHeader& bad : cases) {
     const std::string error = ParseError(WeightFile(bad.header, bad.data_size));

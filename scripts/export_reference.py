@@ -29,6 +29,7 @@ MODEL = ROOT / "models/qwen2.5-0.5b-instruct"
 REFERENCE = ROOT / "models/reference"
 TINY = ROOT / "tests/data/tiny"
 COUNT = 32  # Tokens to generate for each prompt.
+PART = 2048  # Longer prompts go through Hugging Face's model in parts of this size.
 
 # Transformers computes these two parts in 32 bits even when the model is loaded in 64.
 NORM, ROTARY = modeling_qwen2.Qwen2RMSNorm.forward, modeling_qwen2.Qwen2RotaryEmbedding.forward
@@ -61,7 +62,11 @@ def load(folder, bits):
 @torch.inference_mode()
 def all_logits(model, tokens, last=0):
     """Logits after each token, or only after the last few."""
-    logits = model(torch.tensor([tokens]), use_cache=False, logits_to_keep=last).logits[0]
+    cache = None
+    while last and len(tokens) > PART:  # The longest prompt would need more memory than there is.
+        cache = model(torch.tensor([tokens[:PART]]), cache=cache, use_cache=True, logits_to_keep=1).cache
+        tokens = tokens[PART:]
+    logits = model(torch.tensor([tokens]), cache=cache, use_cache=cache is not None, logits_to_keep=last).logits[0]
     assert logits.dtype == model.dtype
     return logits.double().numpy()
 
@@ -70,6 +75,9 @@ def all_logits(model, tokens, last=0):
 def greedy(model, prompt, count=COUNT):
     """Always takes the likeliest token. generate() would apply this model's repetition penalty."""
     tokens, cache, fresh = list(prompt), None, list(prompt)
+    while len(fresh) > PART:
+        cache = model(torch.tensor([fresh[:PART]]), cache=cache, use_cache=True, logits_to_keep=1).cache
+        fresh = fresh[PART:]
     for _ in range(count):
         output = model(torch.tensor([fresh]), cache=cache, use_cache=True, logits_to_keep=1)
         cache, fresh = output.cache, [int(output.logits[0, -1].argmax())]
@@ -223,6 +231,8 @@ PROMPTS = {
 }
 # Long enough to go through the model in many blocks. Every other prompt fits in one.
 LONG_TEXT, LONG = Path("/usr/share/common-licenses/Apache-2.0"), 1030
+# As long as one request to the server can have by default, with its answer.
+LONGEST_TEXT, LONGEST = Path("/usr/share/common-licenses/GPL-3"), 8256 - COUNT
 
 
 def export_real():
@@ -236,6 +246,9 @@ def export_real():
     long = tokenizer.encode(LONG_TEXT.read_text(), add_special_tokens=False)[:LONG]
     assert len(long) == LONG
     cases.append({"name": "long", "prompt": long})
+    longest = tokenizer.encode(LONGEST_TEXT.read_text() + LONG_TEXT.read_text(), add_special_tokens=False)[:LONGEST]
+    assert len(longest) == LONGEST
+    cases.append({"name": "longest", "prompt": longest})
 
     REFERENCE.mkdir(parents=True, exist_ok=True)
     model = load(MODEL, 32)

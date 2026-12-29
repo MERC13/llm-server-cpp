@@ -38,6 +38,7 @@ def test(name, body, extra=""):
 
 RANGE = "int F(int a, int b) {\n  if (a > b) return b;\n  return a;\n}\n"
 WRAPPED = "int F(int a, int b) {\n  if (a > 1000 ||\n      b > 1000) return 7;\n  return a;\n}\n"
+PARTS = "int F(int a, int b) {\n  if (a > b && b > 5) return b;\n  return a;\n}\n"
 RACE = """#include <thread>
 int F(int a, int b) {
   int n = a;
@@ -119,13 +120,17 @@ GROUPS = [
          source("near", RANGE, include="{}.h") | test("near", "F(1, 2);"), False, fails(BROKEN)),
         ("weak test, wrapped condition", [BROKEN], [],
          source("wrap", WRAPPED) | test("wrap", "EXPECT_EQ(F(1, 2), 1);"), False, "was: if (a > 1000 ||"),
+        # Eleven such versions once got past the tests, because the checker didn't try them.
+        ("weak test, part of a condition", [BROKEN], [], source("part", PARTS) | test("part", "F(1, 2);"), False,
+         "now: if (a > b) return b;", "now: if (b > 5) return b;"),
         ("weak test, slow", [BROKEN], [], source("slow", RANGE) | test("slow", BUSY_BODY, BUSY), False,
          fails(BROKEN)),
         ("broken version that waits forever", [BROKEN], [],
          source("wait", WAITS) | test("wait", "EXPECT_EQ(F(1, 2), 3);"), True, "PARTIAL RUN"),
         ("broken header next to the file that uses it", [BROKEN], [], BESIDE, True, "PARTIAL RUN"),
         ("tests that break each other", [BROKEN], [],
-         source("clash", RANGE) | test("clash", CLASH_BODY, CLASH), False, "unbroken code fails"),
+         source("clash", RANGE) | test("clash", CLASH_BODY, CLASH), False, "unbroken code fails",
+         "[  FAILED  ] New.Test"),
         ("one accepted gap for two lines", [BROKEN], [],
          source("twice", "int F(int a, int b) {\n  a += b;\n  a += b;\n  return a;\n}\n")
          | test("twice", "F(1, 2);") | {"tests/accepted_gaps.toml": GAP}, False, "1 accepted"),
@@ -158,8 +163,9 @@ GROUPS = [
          False, "one of the damaged requests caused a crash"),
         # Once got past everything, because the check of 16 answers at once never had more than 11.
         ("thirteenth user gets someone else's answer", [MEMORY],
-         [("src/server/scheduler.cpp", "subspan(n * each, each)", "subspan((n == 12 ? 0 : n) * each, each)")], {}, False,
-         "SixteenAtOnceGetTheirOwnAnswers"),
+         [("src/server/scheduler.cpp", "Likeliest(scores.first(model_.config().vocab_size))",
+           "Likeliest((scores.data() == scores_.data() + 12 * model_.config().vocab_size ? std::span<const float>(scores_) : "
+           "scores).first(model_.config().vocab_size))")], {}, False, "SixteenAtOnceGetTheirOwnAnswers"),
         ("sanitizers off", [MEMORY], [("CMakeLists.txt", "if(LLM_SANITIZE)", "if(FALSE)")], {}, False,
          "built without the sanitizers"),
     ],
@@ -167,7 +173,7 @@ GROUPS = [
 # The first two bugs once got past every check. This runs alone, because the real model needs the memory.
 REAL_CASE = ("server slow, leaking and blocking", [REAL],
              [("src/server/program.cpp", ".kernel = options.kernel", ".kernel = Kernel::kScalar"),
-              ("src/server/server.cpp", "tokens = reader_.Run([&] {", "tokens = std::invoke([&] {"),
+              ("src/server/server.cpp", "tokens = Read([&] {", "tokens = std::invoke([&] {"),
               ("src/server/server.cpp", "http_.set_keep_alive_parking(true);", ""),
               ("src/server/server.cpp", "kMoreRequests = 128;", "kMoreRequests = 0;"),
               ("src/server/scheduler.cpp", "std::min(job->unread(), room)", "job->unread()")],

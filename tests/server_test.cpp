@@ -20,6 +20,7 @@
 #include <ctime>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -55,6 +56,7 @@ llm::ModelConfig Roomy() {
 std::mutex options_mutex;
 std::set<std::tuple<int, int, int>> socket_options;
 std::set<std::pair<int, int>> memory_options;  // The same for the C library's.
+int connection_queue = 0;  // How many connections the server asked the system to hold until it accepts them.
 // What to do once, on the server's thread, when it is about to send the end of an answer.
 std::function<void()> before_the_end;
 
@@ -169,7 +171,7 @@ class RoomyServerTest : public ServerTest {
     httplib::Request request;
     request.method = "POST";
     request.path = kChat;
-    request.body = json{{"messages", long_chat_}, {"max_tokens", 9000}, {"stream", true}}.dump();
+    request.body = json{{"messages", long_chat_}, {"max_tokens", 8000}, {"stream", true}}.dump();
     int pieces = 0;
     request.content_receiver = [&](const char*, std::size_t, std::size_t, std::size_t) { return ++pieces < 5; };
     httplib::Client client("127.0.0.1", port_);
@@ -183,7 +185,7 @@ class RoomyServerTest : public ServerTest {
   // response starts at that moment. Asking the server whether it's full instead would take a place for a
   // moment, and one of these clients could be refused because of that.
   std::vector<std::unique_ptr<Connection>> TakePlaces(std::size_t count) {
-    const std::string body = json{{"messages", long_chat_}, {"max_tokens", 9000}, {"stream", true}}.dump();
+    const std::string body = json{{"messages", long_chat_}, {"max_tokens", 8000}, {"stream", true}}.dump();
     const std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Length: " +
                                 std::to_string(body.size()) + "\r\n\r\n" + body;
     std::vector<std::unique_ptr<Connection>> clients(count);
@@ -196,15 +198,31 @@ class RoomyServerTest : public ServerTest {
 TEST_F(ServerTest, AnswersLikeHuggingFace) {
   int answers = 0;
   const std::int64_t start = std::time(nullptr);
+  // The text of all requests so far. What a new one has in common with any of them is in memory, in blocks of 16.
+  std::vector<std::vector<int>> texts;
+  std::size_t most_known = 0;
+  const auto usage_of = [&](const json& expected, std::size_t tokens) {
+    const std::vector<int> prompt = expected["prompt"];
+    std::size_t known = 0;
+    for (const std::vector<int>& text : texts) {
+      const auto [ours, theirs] = std::ranges::mismatch(std::span(prompt).first(prompt.size() - 1), text);
+      known = std::max(known, static_cast<std::size_t>(theirs - text.begin()) / 16 * 16);
+    }
+    most_known = std::max(most_known, known);
+    texts.push_back(prompt);
+    for (const int token : expected["tokens"]) texts.back().push_back(token);
+    if (expected["finish_reason"] == "length") texts.back().pop_back();  // The model never read the last one.
+    return json{{"prompt_tokens", prompt.size()},
+                {"completion_tokens", tokens},
+                {"total_tokens", prompt.size() + tokens},
+                {"prompt_tokens_details", {{"cached_tokens", known}}}};
+  };
   for (const auto& expected : ExpectedChats()) {
     if (!expected.contains("tokens")) continue;
     const bool stops = expected["finish_reason"] == "stop";
     // The token that ends an answer is generated too, but it has no text.
     const std::size_t tokens = expected["tokens"].size() + (stops ? 1 : 0);
-    const json usage = {{"prompt_tokens", expected["prompt"].size()},
-                        {"completion_tokens", tokens},
-                        {"total_tokens", expected["prompt"].size() + tokens}};
-
+    json usage = usage_of(expected, tokens);
     const json answer = Post(kChat, {{"messages", expected["messages"]}});
     EXPECT_EQ(answer["object"], "chat.completion");
     EXPECT_GE(answer["created"], start);
@@ -216,6 +234,7 @@ TEST_F(ServerTest, AnswersLikeHuggingFace) {
     EXPECT_EQ(answer["choices"][0]["message"], (json{{"role", "assistant"}, {"content", expected["text"]}}));
     EXPECT_EQ(answer["choices"][0]["finish_reason"], expected["finish_reason"]);
 
+    usage = usage_of(expected, tokens);
     const auto events = Stream({{"messages", expected["messages"]}, {"stream_options", {{"include_usage", true}}}});
     ASSERT_GE(events.size(), 4u);
     std::string text;
@@ -249,6 +268,7 @@ TEST_F(ServerTest, AnswersLikeHuggingFace) {
     EXPECT_TRUE(answer["id"].get<std::string>().ends_with("-" + std::to_string(++answers))) << answer["id"];
     EXPECT_TRUE(events[0]["id"].get<std::string>().ends_with("-" + std::to_string(++answers))) << events[0]["id"];
   }
+  EXPECT_GE(most_known, 32u);
 }
 
 TEST_F(ServerTest, StopsAtTheRequestedLength) {
@@ -272,7 +292,10 @@ TEST_F(ServerTest, UsesTheLastTokenThereIsRoomFor) {
     return json{{"messages", {{{"role", "system"}, {"content", ""}}, {{"role", "user"}, {"content", std::string(letters, 'a')}}}}};
   };
   const std::size_t others = Post(kChat, chat(1))["usage"]["prompt_tokens"].get<std::size_t>() - 1;
-  EXPECT_EQ(Post(kChat, chat(63 - others))["usage"], (json{{"prompt_tokens", 63}, {"completion_tokens", 1}, {"total_tokens", 64}}));
+  const json usage = Post(kChat, chat(63 - others))["usage"];
+  EXPECT_EQ(usage["prompt_tokens"], 63);
+  EXPECT_EQ(usage["completion_tokens"], 1);
+  EXPECT_EQ(usage["total_tokens"], 64);
   const json error = Post(kChat, chat(64 - others), 400)["error"];
   EXPECT_EQ(error["message"], "the model can handle 64 tokens, but the prompt has 64 and the answer may have 1");
 }
@@ -318,23 +341,49 @@ TEST_F(BrokenModelTest, SaysThatItIsTheServersFault) {
   EXPECT_FALSE(complete) << "a failed answer looks complete";
 }
 
-// Small pieces of text have to leave at once, and a port that was just in use has to be free again.
+// Small pieces of text have to leave at once, and a port that was just in use has to be free again. If the queue is
+// full, the system ignores new clients. They try again after 1, 3, 7, 15 and more seconds, so it has to be long.
 TEST_F(ServerTest, SetsUpItsConnections) {
   Post("/tokenize", {{"content", "a"}});
   const std::lock_guard lock(options_mutex);
   EXPECT_TRUE(socket_options.contains({IPPROTO_TCP, TCP_NODELAY, 1}));
   EXPECT_TRUE(socket_options.contains({SOL_SOCKET, SO_REUSEADDR, 1}));
+  EXPECT_EQ(connection_queue, 4096);
   for (const auto& [level, name, value] : socket_options) EXPECT_FALSE(level == SOL_SOCKET && name == SO_REUSEPORT);
 }
 
+// Reading a request takes many times its size in memory, so nobody may send more than any real chat needs.
 TEST_F(ServerTest, LimitsTheSizeOfRequests) {
-  const std::size_t limit = 1048576, rest = json{{"content", ""}}.dump().size();
-  EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest, '!')}})["tokens"], json::array());
-  EXPECT_EQ(Post("/tokenize", {{"content", std::string(limit - rest + 1, '!')}}, 413)["error"]["type"],
-            "invalid_request_error");
-}
+  const std::size_t most_text = 131072, most_bytes = 262144;
+  const auto refusal = [&](const char* path, const std::string& body) {
+    const httplib::Result result = client_.Post(path, body, kJson);
+    if (!result) throw std::runtime_error("no answer: " + to_string(result.error()));
+    const json answer = json::parse(result->body);
+    if (result->status == 200) return std::string("none");
+    EXPECT_EQ(answer["error"]["type"], "invalid_request_error");
+    return std::to_string(result->status) + " " + answer["error"]["message"].get<std::string>();
+  };
+  const auto padded = [](const std::string& body, std::size_t size) { return body + std::string(size - body.size(), ' '); };
+  const std::string long_text = "413 the request has more than 131072 bytes of text", long_body = "413 the request has more than 262144 bytes";
 
-// Without being told otherwise, curl says that it sends a form. The HTTP library limits those to 8 KB.
+  const auto text = [](std::size_t size) { return json{{"content", std::string(size, '!')}}.dump(); };
+  EXPECT_EQ(refusal("/tokenize", text(most_text)), "none");
+  EXPECT_EQ(refusal("/tokenize", text(most_text + 1)), long_text);
+  EXPECT_EQ(refusal("/tokenize", padded(text(1), most_bytes)), "none");
+  EXPECT_EQ(refusal("/tokenize", padded(text(1), most_bytes + 1)), long_body);
+
+  // The text of all messages counts. Even this much is far too long for the model.
+  const auto chat = [](std::size_t size) {
+    const json half = {{"role", "user"}, {"content", std::string(size / 2, 'a')}};
+    const json rest = {{"role", "assistant"}, {"content", std::string(size - size / 2, 'a')}};
+    return json{{"messages", {half, rest}}}.dump();
+  };
+  EXPECT_NE(refusal(kChat, chat(most_text)).find("400 the model can handle 64 tokens"), std::string::npos) << refusal(kChat, chat(most_text));
+  EXPECT_EQ(refusal(kChat, chat(most_text + 1)), long_text);
+  EXPECT_EQ(refusal(kChat, padded(json{{"messages", ExpectedChats().back()["messages"]}}.dump(), most_bytes)), "none");
+  EXPECT_EQ(refusal(kChat, padded(chat(2), most_bytes + 1)), long_body);
+  Post("/tokenize", {{"content", "!"}});  // What was left of the last request isn't taken for a new one.
+}
 TEST_F(ServerTest, DoesNotNeedToBeToldThatItGetsJson) {
   const std::string body = json{{"content", std::string(20000, 'a')}}.dump();
   const httplib::Result form = client_.Post("/tokenize", body, "application/x-www-form-urlencoded");
@@ -382,6 +431,20 @@ TEST_F(RoomyServerTest, LimitsAnswersWhenTheClientDoesNot) {
   EXPECT_EQ(Post(kChat, {{"messages", long_chat_}})["usage"]["completion_tokens"], 1024);
 }
 
+// Has space for 10,000 tokens, but one request can only use some of it.
+class LimitedServerTest : public RoomyServerTest {
+ protected:
+  LimitedServerTest() : RoomyServerTest({.scheduler = {.each = 100}}) {}
+};
+
+TEST_F(LimitedServerTest, LimitsWhatOneRequestCanUse) {
+  EXPECT_EQ(Post(kChat, {{"messages", long_chat_}})["usage"]["total_tokens"], 100);
+  const std::size_t prompt = ExpectedChats().back()["prompt"].size();
+  EXPECT_EQ(Post(kChat, {{"messages", long_chat_}, {"max_tokens", 100 - prompt}})["usage"]["total_tokens"], 100);
+  const json error = Post(kChat, {{"messages", long_chat_}, {"max_tokens", 101 - prompt}}, 400)["error"];
+  EXPECT_EQ(error["message"].get<std::string>().substr(0, 30), "one request can use 100 tokens");
+}
+
 TEST_F(RoomyServerTest, SendsTextAsSoonAsItIsKnown) { StartAndLeave(); }
 
 // Has one place to run and one to wait, so an answer that nobody wants any more would soon be in the way.
@@ -399,7 +462,7 @@ TEST_F(SmallServerTest, StopsWorkingWhenTheClientLeaves) {
   for (int n = 0; n < 3; ++n) {
     httplib::Client impatient("127.0.0.1", port_);
     impatient.set_read_timeout(std::chrono::milliseconds(200));
-    EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 9000}}.dump(), kJson));
+    EXPECT_FALSE(impatient.Post(kChat, json{{"messages", long_chat_}, {"max_tokens", 8000}}.dump(), kJson));
     impatient.stop();
     EXPECT_EQ(Post(kChat, request)["usage"]["completion_tokens"], 1);
   }
@@ -410,7 +473,7 @@ TEST_F(SmallServerTest, SaysRightAwayThatItIsBusy) {
   std::vector<std::promise<void>> accepted(2);
   for (auto& promise : accepted) {
     clients.emplace_back([this, &promise, first = true]() mutable {
-      RawStream({{"messages", long_chat_}, {"max_tokens", 9000}}, [&] {
+      RawStream({{"messages", long_chat_}, {"max_tokens", 8000}}, [&] {
         if (std::exchange(first, false)) promise.set_value();
       });
     });
@@ -427,6 +490,7 @@ TEST_F(SmallServerTest, SaysRightAwayThatItIsBusy) {
     EXPECT_NE(error["message"].get<std::string>().find("busy"), std::string::npos) << error;
   }
   Post(kChat, 5, 503);  // It doesn't even look at the request.
+  Post("/tokenize", {{"content", "a"}}, 503);  // This takes as much memory as reading a chat.
   server_.Stop();
 }
 
@@ -530,7 +594,7 @@ TEST_F(CrowdedServerTest, StaysReachableWithManyIdleConnections) {
 TEST_F(RoomyServerTest, CanStopInTheMiddleOfAnAnswer) {
   std::promise<void> started;
   std::jthread reader([&, first = true]() mutable {
-    const auto [text, complete] = RawStream({{"messages", long_chat_}, {"max_tokens", 9000}}, [&] {
+    const auto [text, complete] = RawStream({{"messages", long_chat_}, {"max_tokens", 8000}}, [&] {
       if (std::exchange(first, false)) started.set_value();
     });
     EXPECT_NE(text.find("broken off"), std::string::npos) << text.substr(text.size() - 300);
@@ -549,12 +613,32 @@ TEST_F(ServerTest, StopsAlthoughAClientIsStillSending) {
   {
     llm::Server server("second", model_, tokenizer_, {.workers = workers}, {});
     const auto connection = std::make_shared<Connection>(
-        server.Start("127.0.0.1", 0), "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n{");
+        server.Start("127.0.0.1", 0), "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: 200000\r\n\r\n{");
     client = std::jthread([connection] {
       while (connection->Send("x")) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }  // Waits until the server has stopped. If it doesn't, the deadline ends the test.
+}
+
+// The server reads one of these after the other, and each takes a while. The tiny tokenizer has no digits, so the
+// answers are short. On a busy computer, the server can be done with all of them before this thread gets to stop
+// it. So try again until some were still waiting. A server that never drops any fails every time.
+TEST_F(ServerTest, DropsWhatItHasNotReadYetWhenItStops) {
+  const std::string body = json{{"content", std::string(40000, '1')}}.dump();
+  const std::string request =
+      "POST /tokenize HTTP/1.1\r\nHost: a\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  std::map<std::string, int> found;
+  for (int attempt = 0; attempt < 10 && found["HTTP/1.1 500"] == 0; ++attempt) {
+    llm::Server server("second", model_, tokenizer_, {.workers = workers_}, {});
+    const int port = server.Start("127.0.0.1", 0);
+    std::vector<std::unique_ptr<Connection>> clients(12);
+    for (auto& client : clients) client = std::make_unique<Connection>(port, request);
+    EXPECT_EQ(clients.front()->ReceiveStatus(), "HTTP/1.1 200");
+    server.Stop();
+    for (std::size_t n = 1; n < clients.size(); ++n) ++found[clients[n]->ReceiveStatus()];
+  }
+  EXPECT_GT(found["HTTP/1.1 500"], 0) << json(found);
 }
 
 TEST_F(ServerTest, RefusesATokenizerWithMoreTokensThanTheModel) {
@@ -621,8 +705,34 @@ TEST(ServerProgram, RunsUntilItIsToldToStop) {
     EXPECT_EQ(error.str(), "");
   }
   const std::lock_guard lock(options_mutex);
-  const std::set<std::pair<int, int>> fixed = {{M_MMAP_THRESHOLD, 262144}, {M_TRIM_THRESHOLD, 262144}};
+  const std::set<std::pair<int, int>> fixed = {{M_MMAP_THRESHOLD, 262144}, {M_TRIM_THRESHOLD, 262144}, {M_ARENA_MAX, 1}};
   EXPECT_EQ(memory_options, fixed);
+}
+
+TEST(ServerProgram, CanBeToldNotToShare) {
+  const Deadline deadline;
+  const std::string folder = kTinyModel.string();
+  const std::string chat = json{{"messages", ExpectedChats().back()["messages"]}, {"max_tokens", 1}}.dump();
+  for (const std::string sharing : {"", "on", "off"}) {
+    std::vector<const char*> command = {"llm-server", folder.c_str(), "--threads", "1", "--port", "0"};
+    if (!sharing.empty()) command.insert(command.end(), {"--sharing", sharing.c_str()});
+    Ready ready;
+    std::ostream out(&ready);
+    std::ostringstream error;
+    auto text = ready.text();
+    std::thread program([&] { llm::RunServer(command, out, error); });
+    const std::string address = text.get();
+    httplib::Client client("127.0.0.1", std::stoi(address.substr(address.rfind(':') + 1)));
+    client.Post(kChat, chat, kJson);
+    const httplib::Result second = client.Post(kChat, chat, kJson);
+    EXPECT_TRUE(second);
+    if (second) {
+      const json known = json::parse(second->body)["usage"]["prompt_tokens_details"]["cached_tokens"];
+      EXPECT_EQ(known > 0, sharing != "off") << sharing << ": " << known;
+    }
+    pthread_kill(program.native_handle(), SIGINT);
+    program.join();
+  }
 }
 
 // The request that never ends would keep the server from stopping for 5 seconds.
@@ -667,6 +777,7 @@ TEST(ServerProgram, ExplainsWrongArguments) {
       {{folder.c_str(), "--threads", "0"}, "0 is not between 1 and 256"},
       {{folder.c_str(), "--stats", "1"}, "there is no option called '--stats'"},
       {{folder.c_str(), "--host", ""}, "--host needs a value"},
+      {{folder.c_str(), "--sharing", "yes"}, "--sharing is either on or off, not yes"},
       {{folder.c_str(), "--host", "not an address"}, "cannot listen on not an address:8080"},
       {{"/nowhere"}, "/nowhere"},
   };
@@ -697,6 +808,14 @@ extern "C" int bind(int socket, const sockaddr* address, socklen_t size) noexcep
     }
   }
   return static_cast<int>(syscall(SYS_bind, socket, address, size));
+}
+
+extern "C" int listen(int socket, int queue) noexcept {
+  {
+    const std::lock_guard lock(options_mutex);
+    connection_queue = queue;
+  }
+  return static_cast<int>(syscall(SYS_listen, socket, queue));
 }
 
 extern "C" int setsockopt(int socket, int level, int name, const void* value, socklen_t size) noexcept {

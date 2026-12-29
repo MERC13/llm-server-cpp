@@ -18,6 +18,7 @@ MODEL = ROOT / "models/qwen2.5-0.5b-instruct"
 REFERENCE = ROOT / "models/reference"
 MAX_ERROR_RATIO = 2.0  # Our error divided by the error of Hugging Face's own 32-bit run.
 MAX_MEMORY = 3e9
+LONGEST = 8256  # Tokens that one request to the server can have by default, with its answer.
 # Memory for the longest prompt divided by what its keys and values need. A lower ratio is impossible,
 # so it means that the measurement is broken.
 MIN_CACHE_RATIO, MAX_CACHE_RATIO = 0.95, 1.1
@@ -83,9 +84,9 @@ def main():
     exact = np.load(REFERENCE / "logits.npy", mmap_mode="r")
     prompts, count = [case["prompt"] for case in cases], len(cases[0]["greedy"])
 
-    ok = max(map(len, prompts)) > 1000
+    ok = max(map(len, prompts)) + count == LONGEST
     if not ok:
-        print("FAIL  no prompt is long enough to need many blocks: run export_reference.py real again")
+        print("FAIL  no prompt is as long as the server allows: run export_reference.py real again")
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
         # The same run gives the answers and the memory, so neither can be measured on an easier case.
         answers, seconds, memory = generate(prompts, count, "--scores", f"{folder}/")

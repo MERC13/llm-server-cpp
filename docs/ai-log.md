@@ -12,6 +12,54 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 4. A fast first token | 0 | 3 | 6 | 3 |
 | 5. Chats over HTTP | 3 | 40 broken versions | 9 | 2 |
 | 6. Many agents at once | 0 | 30 broken versions | 12 | 3 |
+| 7. Shared prompts | 2 | 28 broken versions | 11 | 4 |
+
+## 7. Shared prompts (2026-12-28)
+
+**Goal:** agents that start with the same text read it once and store it once.
+
+**I decided:** the text stays in memory after an answer is done, until the space is needed, and the text that wasn't used for the longest time goes first. One request can use at most a quarter of the memory, 8,256 tokens for its prompt and answer. I agreed to the targets.
+**Claude decided:** blocks of 16 tokens, because blocks of 8, 16 and 32 were equally fast and small ones waste less. Blocks are found by comparing the tokens themselves, not a hash, so two texts can't be mixed up. When several agents need the same text at the same time, one reads it for all.
+
+**Result:** when 16 agents with 1,039-token prompts arrive together, the last one gets its first token after 2.69 s, against 34.7 s with sharing switched off and a target of 5. The total is 196 tokens/s instead of 50. An agent whose instructions are already in memory waits 0.08 s, against 1.56 s and a target of 0.5. While they wait for their first tokens, the 16 agents take 44 MB instead of 501. All 142 answers in the load test were the same with sharing on and off. Medians of 5 runs, except for the memory, which was measured once: `results/2026-12-28-1954-load-f4a3a44.json`.
+
+In the final check, the 16 agents took 53 MB (target 60), the most memory at any time was 2.94 GB (target 3), and all 1,322 broken versions were caught. One user on a short chat is as fast as before, 23.5 tokens/s.
+
+**Found by measuring speed:** the first version read a prompt 13% slower. Claude's first guess, a badly optimized inner loop, was wrong. There were two causes. Values that were spread over blocks kept restarting the processor's read-ahead, which a different order in memory fixed. The other one was older: whether a list happened to start on a 64-byte boundary changed the time from 1.4 to 1.9 s, so the speed had depended on luck. All lists for the model's math now start on one.
+
+**Found by running the real model:** setting memory aside for an answer threw out remembered text right away, although most answers never use all of it. 16 new agents dropped about 360 MB of text for nothing. Text is now only forgotten when a step really needs the space.
+
+**Found by breaking the code on purpose:** 16 of the first 321 broken versions that compiled got past the tests. Most were in the rule for which agent reads for the others, and in numbers that made no difference. The rule got three more tests, and the numbers are gone. Before that, Claude noticed that one of its new tests could not fail. Its replacement counts the blocks that really exist.
+
+Breaking all of the code, not only the changed lines, let 1 of 1,284 through: with sharing switched off, agents with the same text would have waited for each other for nothing. The answers would have been right, but the "off" side of the load test would have looked slower than it is, and sharing better. An earlier run had counted this version as caught, probably because an unreliable test failed by chance at that moment.
+
+Looking at that rule by hand showed a kind of mistake that the checker never made: leaving out one part of a condition. It does now, and 11 more versions got through. Six were real gaps in the tests, some from earlier slices. For example, closing brackets inside a text could have hidden how deeply a request is nested, which can crash a server. The code was right in all six cases, but nothing would have noticed if it stopped being right. The other five conditions weren't needed, so they are gone.
+
+While working on this, Claude first measured the wrong thing. Its script for trying the broken rules built the unbroken program every time, and Claude reported that the tests miss all of them. That only came out when new tests, written to catch them, passed too. The script now refuses to test a program that is identical to the real one.
+
+**Found by a reviewer that hadn't seen the reasoning.** Sharing itself held up: 78,309 answers under random load, all the same as one at a time. But:
+
+1. Memory went over the 3 GB target, to 3.23 GB with a single request. Text that stays in memory leaves little room, a text of digits takes 240 times its size while it's turned into tokens, and the address that only counts tokens had no limit on how many requests it took. Both addresses now share one queue and one limit on size. Claude's own worst case had used ordinary words, which take far less.
+2. When the agent that reads for the others had exactly one token left, the others read up to 16 tokens themselves.
+3. After the signal to stop, the server still worked through every request that was waiting to be read, for up to two minutes.
+4. Five planted bugs got past all tests. The worst one compared only a part of each token's number, and one user got the answer to someone else's prompt. The tests only used numbers below 100, and the real model has 151,936. The others: wrong memory for long texts, text from a step that had failed, a mix-up after the eighth block, and waiting for someone with a different text.
+5. Three checks of the real server could not fail, or hardly. One measured the agents' memory after they were done, and passed with sharing switched off.
+6. Nothing beyond 1,100 tokens was compared with Hugging Face, although a request can have 8,256. That length is now part of the check. The answer was right.
+
+**Found by testing the checker:** it hides unbroken copies among the broken ones, and if one of those fails, nothing it says about the others counts. That happened twice, each time because of a new test of Claude's:
+
+1. One test used too much memory.
+2. Another one told the server to stop while requests were waiting. On a busy computer the server was sometimes done with all of them first, so there was nothing left to drop. This surfaced after a run of an hour, and the checker hadn't kept what the failed copy printed. It does now.
+
+Finding the second one took three tries. Claude overloaded the computer, saw a different test run into its 60-second limit, and could have made that limit longer. Under the checker's own conditions that test never took more than 2 seconds, so it wasn't the cause. Running the quick tests hundreds of times showed the real one. The search also turned up a setting in the server: only 128 new connections could wait to be accepted. When that was full, Linux ignored new clients, and each lost a second or more. It's 4,096 now. The finished server is fast enough that even 400 clients at once never filled the queue.
+
+One of the checker's own test cases had stopped working, because it edits a line of the server that had changed. The checker's test says so when that happens, but it takes 15 minutes to get there and hadn't been run since.
+
+The checker also planned only half of the memory that the tests need by now, and its first run was stopped when the laptop ran low.
+
+**A failed target that was a false alarm:** the server looked 40% slower than the command line. Another project was using a quarter of the processor. Alternating the new version with the older one showed no difference, and the speed was measured again once the laptop was quiet.
+
+**Still weak:** the most memory at any time is only 0.06 GB under the target. When 16 agents whose instructions are in memory all come back at the same moment, the last one waits 0.73 s, because their own questions still have to be read. Only text from the very start of a prompt is shared, so one different word at the beginning means that everything is read again. Someone can find out from the speed of the first token whether a text is in memory. And one user still gets only about 23 tokens/s, because every token reads all 2 GB of weights, which is what smaller weights should fix.
 
 ## 6. Many agents at once (2026-12-28)
 

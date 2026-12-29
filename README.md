@@ -25,7 +25,22 @@ curl -N localhost:8080/v1/chat/completions \
 
 Up to 16 requests are answered at the same time, sharing every pass over the weights. Another 64 wait for their turn, and any more get a 503 right away. A new prompt is read in pieces between the others' tokens, which slows them down a little instead of stopping them.
 
+Requests that start with the same text share the memory for it, and only the first one has to read it. The text stays in memory after an answer is done, so an agent that comes back gets its next answer quickly. When space runs out, the text that wasn't used for the longest time goes first. Answers are exactly the same as without sharing, which `--sharing off` turns off. One request can use up to 8,256 tokens for its prompt and answer together, a quarter of the memory.
+
 It always picks the likeliest token. Options it doesn't support, such as `tools` or a `temperature` above 0, give an error instead of being ignored.
+
+## What sharing does
+
+16 agents that arrive together, each with the same 1,000 tokens of instructions and its own question, on a laptop with a Ryzen 9 7940HX (16 cores):
+
+| | Sharing on | Sharing off |
+|---|---|---|
+| Last agent's first token | 2.7 s | 34.7 s |
+| All answers together | 196 tokens/s | 50 tokens/s |
+| Extra memory once all 16 prompts are read | 44 MB | 501 MB |
+| First token for one agent whose instructions are already in memory | 0.08 s | 1.6 s |
+
+Medians of 5 runs, except for the memory, which was measured once. All answers were the same with sharing on and off. Raw results: [results/2026-12-28-1954-load-f4a3a44.json](results/2026-12-28-1954-load-f4a3a44.json).
 
 ## How it's checked
 
@@ -35,7 +50,7 @@ It always picks the likeliest token. Options it doesn't support, such as `tools`
 - Static analysis
 - Damaged weight files and requests, tried by the tens of thousands
 - The tests against versions of the code that were broken on purpose, to prove that the tests notice
-- The real model against Hugging Face: the same tokens for the same text, the same answers one at a time and 16 at once, and rounding error and memory within set limits
+- The real model against Hugging Face: the same tokens for the same text, the same answers one at a time, 16 at once and with shared memory, and rounding error and memory within set limits
 - 200 clients at once: who gets refused, and how fast the server still responds
 
-`scripts/benchmark.py` measures the speed for one user, and `scripts/load_test.py` for 1, 4 and 16. Raw results are in [results/](results/).
+`scripts/benchmark.py` measures the speed for one user, and `scripts/load_test.py` for 1, 4 and 16, with sharing on and off. Raw results are in [results/](results/).

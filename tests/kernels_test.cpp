@@ -72,6 +72,27 @@ TEST(Kernels, MultiplyFillsOnlyTheRowsItIsGiven) {
   }
 }
 
+// The results of a few rows can go straight to their place in a wider table.
+TEST(Kernels, MultiplyCanLeaveGapsBetweenResults) {
+  const std::vector<float> matrix(18, 1.0f), x(21, 2.0f);  // 6 rows and 7 inputs of 3 values
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+    std::vector<float> y(70, -1.0f);
+    llm::Multiply(kernel, {.matrix = matrix, .inputs = x, .outputs = y, .columns = 3, .output_step = 10}, 1, 6);
+    for (std::size_t i = 0; i < y.size(); ++i) {
+      ASSERT_EQ(y[i], i % 10 >= 1 && i % 10 < 6 ? 6.0f : -1.0f) << name << ", " << i;
+    }
+  }
+}
+
+// Only speed depends on it, so no other test would notice.
+TEST(Kernels, ListsOfFloatsStartAtACacheLine) {
+  EXPECT_EQ(llm::CacheAligned<float>(), llm::CacheAligned<float>());  // C++ demands that they can be compared.
+  for (const std::size_t size : {1, 3, 16, 1000, 100'000}) {
+    const llm::Floats list(size);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(list.data()) % 64, 0u) << size;
+  }
+}
+
 // Splitting the work into other blocks must not change even the last bit of an answer.
 TEST(Kernels, MultiplyGivesTheSameBitsInAnyBlock) {
   constexpr std::size_t kColumns = 37, kRows = 11, kInputs = 14;

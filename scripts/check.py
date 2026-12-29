@@ -39,7 +39,8 @@ FUZZ_MINIMUM = 10_000  # Far fewer tries than usual means the fuzzer is hardly r
 REQUESTS = [{}, {"max_tokens": 5}, {"stream": True, "stream_options": {"include_usage": True}},
             {"temperature": 0, "n": 1, "stop": None}]  # fmt: skip
 STUCK_SECONDS = 10  # No test waits this long without using the processor.
-LARGEST_COMPILE, TEST_MEMORY = 800, 500  # Megabytes, a little more than the most that was measured.
+LARGEST_COMPILE, TEST_MEMORY = 800, 600  # Megabytes, a little more than the most that was measured.
+SPARE_MEMORY = 1000  # Megabytes that stay free for other programs. Without them, one of ours can get stopped.
 COMPILE_TIMEOUT = 120  # Broken code can keep a compiler busy almost forever.
 CODE_SUFFIXES = (".cpp", ".h", ".hpp")
 SANITIZERS = {"debug": "-fsanitize=address,undefined", "tsan": "-fsanitize=thread"}
@@ -257,6 +258,17 @@ def code_part(line):
     return ("" if code.lstrip().startswith("#") else code), in_string
 
 
+def condition_edge(code, at, step):
+    """Goes from `at` to where this part of a condition ends, to the left or the right, and returns the place after."""
+    depth, stops = 0, (r"(?:&& |\|\| |return | = |\? |, )$" if step < 0 else r" (?:&&|\|\||\?)(?: |$)|[;,]")
+    while 0 <= at < len(code):
+        depth += step * ((code[at] in "([{") - (code[at] in ")]}"))
+        if depth < 0 or depth == 0 and (re.search(stops, code[: at + 1]) if step < 0 else re.match(stops, code[at:])):
+            break
+        at += step
+    return at
+
+
 def broken_lines(line):
     """Yields broken versions of one line of C++. Some won't compile; those are counted later."""
     code, in_string = code_part(line)
@@ -271,6 +283,10 @@ def broken_lines(line):
         for m in re.finditer(pattern, code):
             if not in_string(m):
                 yield code[: m.start()] + replacement + code[m.end() :]
+    for m in re.finditer(r" (?:&&|\|\|) ", code):
+        if not in_string(m):
+            yield code[: condition_edge(code, m.start() - 1, -1) + 1] + code[m.end() :]
+            yield code[: m.start()] + code[condition_edge(code, m.end(), 1) :]
     for m in re.finditer(NUMBER, code):
         if not in_string(m):
             changed = str(int(m[0]) + 1) if m[0].isdigit() else f"({m[0]} + 1)"
@@ -331,8 +347,9 @@ class DebugBuild:
 
     def __init__(self):
         self.uses = dependencies("debug")
-        self.memory = Memory(available_memory())
+        self.memory = Memory(max(LARGEST_COMPILE, available_memory() - SPARE_MEMORY))
         self.needs = {}  # The megabytes that compiling each object file took so far.
+        self.unbroken_failures = []  # What the tests printed when nothing was broken but they still failed.
         _, commands = run(["ninja", "-t", "commands", "llm_tests"], cwd=DEBUG)
         self.compile, self.link = {}, None
         for command in re.split(r"\n| && ", commands):
@@ -397,11 +414,16 @@ class DebugBuild:
             # A loop that never ends uses up its processor time. Unlike the clock, that hardly depends
             # on what else is running, so it needs no second try.
             # Past the first limit it gets SIGXCPU, which can't be mistaken for running out of memory.
-            limited = ["env", "ASAN_OPTIONS=hard_rss_limit_mb=1024", f"TEST_TMPDIR={folder}", "prlimit",
+            # Holding back less freed memory than usual lets more of these run at once. It can only hide a
+            # mistake in a broken version, which then counts as missed.
+            limited = ["env", "ASAN_OPTIONS=hard_rss_limit_mb=1024:quarantine_size_mb=32", f"TEST_TMPDIR={folder}", "prlimit",
                        f"--cpu={cpu_seconds}:{cpu_seconds + 5}", f"{folder}/tests",
                        "--gtest_fail_fast"]  # fmt: skip
             with self.memory.reserve(TEST_MEMORY):
-                code = run_unless_stuck(limited, DEBUG / "tests", timeout)
+                code = run_unless_stuck(limited, DEBUG / "tests", timeout, f"{folder}/output")
+            if code and text == path.read_text():
+                printed = Path(f"{folder}/output").read_text(errors="replace")
+                self.unbroken_failures.append(f"ended with {code}:\n{tail(printed)}")
             if code in ("stuck", "timeout"):
                 return {"stuck": "caught"}.get(code, code)
             if code == -9:
@@ -409,14 +431,15 @@ class DebugBuild:
             return "caught" if code else "survived"
 
 
-def run_unless_stuck(command, cwd, timeout):
+def run_unless_stuck(command, cwd, timeout, output=os.devnull):
     """Returns the exit code, "timeout", or "stuck" if the program waits for something that never comes.
 
     A busy computer can slow a program down, but one that still has work to do gets some processor
     time. One that gets none for STUCK_SECONDS is waiting, and its tests would never finish. Time is
     counted in looks at the program, so a laptop that slept or a paused program isn't called stuck.
     """
-    process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(output, "w") as file:
+        process = subprocess.Popen(command, cwd=cwd, stdout=file, stderr=file)
     pause, looks, idle, used = 0.2, 0, 0, None
     try:
         while True:
@@ -474,7 +497,8 @@ def check_broken_versions(everything):
         files = sorted({path for path, *_ in versions})
         unbroken = list(pool.map(lambda p: build.test(p, p.read_text(), clock, cpu), files))
         if bad := [p.name for p, result in zip(files, unbroken) if result != "survived"]:
-            return False, f"unbroken code fails here, so results mean nothing: {', '.join(bad)}", ""
+            why = "\n\n".join(build.unbroken_failures)
+            return False, f"unbroken code fails here, so results mean nothing: {', '.join(bad)}", why
         # A test that fails for another reason, such as sharing a file with other runs, would make broken
         # versions look caught. So hide unbroken copies among them, and trust nothing if one fails.
         smallest = min((p for p in source_files() if p.suffix == ".cpp" and p.name != "main.cpp"), key=lambda p: p.stat().st_size)
@@ -485,7 +509,8 @@ def check_broken_versions(everything):
         mixed += [copy] * (MINIMUM_CONTROLS - mixed.count(copy))
         mixed = list(zip(mixed, pool.map(lambda v: build.test(v[0], v[4], clock, cpu), mixed)))
         if any(result == "caught" for version, result in mixed if version is copy):
-            return False, "unbroken code fails when tests run at the same time, so results mean nothing", ""
+            why = "\n\n".join(build.unbroken_failures)
+            return False, "unbroken code fails when tests run at the same time, so results mean nothing", why
         results = [result for version, result in mixed if version is not copy]
     # Running many at once can use up the memory or the time, so rerun those alone.
     for n, result in enumerate(results):

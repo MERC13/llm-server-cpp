@@ -70,6 +70,7 @@ TEST(Config, RejectsWhatTheModelCodeDoesNotSupport) {
       {"rope_theta", 1.0},          {"max_position_embeddings", 0},
       {"rope_parameters", json{{"rope_type", "linear"}, {"factor", 2.0}}},
       {"a_setting_from_the_future", 1},
+      {"vocab_size", -1},           {"num_hidden_layers", 2.5},
   };
   for (const auto& [key, value] : cases) {
     json config = TinyConfig();
@@ -261,18 +262,6 @@ TEST(Model, StopsAtTheLongestSequenceItAllows) {
   EXPECT_EQ(cache.Append(4), 60u);
   EXPECT_THROW(cache.Append(1), std::length_error);
   EXPECT_THROW(llm::KvCache(model.config(), 65), std::length_error);
-}
-
-// Memory for each extra agent is what this server is about, so the cache must not take more than it needs.
-TEST(KvCache, SetsAsideAllItsMemoryAtOnce) {
-  const llm::Model model = llm::Model::Load(kTinyModel);
-  llm::KvCache cache(model.config(), 64);
-  cache.Append(1);
-  const float *key = cache.Keys(1, 0, 1).data(), *value = cache.Values(1, 0, 1).data();
-  cache.Append(63);
-  // Growing would have moved them.
-  EXPECT_EQ(cache.Keys(1, 0, 1).data(), key);
-  EXPECT_EQ(cache.Values(1, 0, 1).data(), value);
 }
 
 // Changes the tiny model's header or its data, then returns the error from loading and using it, or "".

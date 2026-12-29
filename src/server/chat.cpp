@@ -50,8 +50,8 @@ void CheckNesting(std::string_view body) {
   bool in_text = false;
   for (std::size_t i = 0; i < body.size(); ++i) {
     const char c = body[i];
-    if (in_text && c == '\\') {
-      ++i;  // Skips what comes after it, which could be a quote.
+    if (c == '\\') {
+      ++i;  // Skips what comes after it, which could be a quote. JSON only has these in text.
     } else if (c == '"') {
       in_text = !in_text;
     } else if (!in_text && (c == '[' || c == '{')) {
