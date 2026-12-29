@@ -121,6 +121,18 @@ Speed before any optimization, one thread, release build, a rough check and not 
 
 llama.cpp at commit `a08d6ab7`: the `qwen2` architecture is registered in `src/llama-arch.cpp`. Qwen publishes official GGUF files, including Q8_0 and Q4_0.
 
+4-bit formats, tried inside Hugging Face's own model on the text that `scripts/check_model.py` uses, with inputs rounded to 8 bits. A trial to prepare slice 3b, not a saved result (2026-12-29):
+
+| Layers | Word table | Weights read per token | Perplexity, against 32 bits |
+|---|---|---|---|
+| 8 bits | 8 bits | 0.56 GB | 0.3% worse |
+| 4 bits, one scale for every 32 | 8 bits | 0.38 GB | 12.7% worse |
+| 4 bits, a scale and an offset for every 32 | 8 bits | 0.42 GB | 11.1% worse |
+| 4 bits, one scale for every 16 | 8 bits | 0.42 GB | 10.4% worse, with the scale that rounds best |
+| 4 bits, one scale for every 32 | 4 bits | 0.31 GB | 17.6% worse |
+
+Searching for the scale with the smallest rounding error didn't help: 14.5% worse instead of 12.7%. The official 4-bit file (`qwen2.5-0.5b-instruct-q4_0.gguf`) uses 4 bits for the layers and 8 bits for the table that scores the words, according to its header.
+
 Filesystem probe, one session, 512 MB file, 3 runs each (a rough check, not a benchmark):
 
 | Location | Read | mmap, touching every page | Write and stat 1,000 small files |
