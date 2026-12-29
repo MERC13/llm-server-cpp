@@ -2,11 +2,18 @@
 
 ## Now
 
-- Milestone: 2 (server). Milestone 1 is done. The second of its five interview questions is open.
-- Next slice: 2c, requests that start with the same text share its memory. The brief is in the last report.
+- Milestone 2 (server) is done. The third of the five interview questions about milestone 1 is open, and milestone 2 has five of its own after that.
+- Next slice: 3a, 8-bit weights. The brief is in the last report.
 
 ## Done
 
+- 2026-12-28: shared prompts (2c), and milestone 2 finished. Targets and results, in `results/2026-12-28-1954-load-f4a3a44.json` unless noted:
+  - Answers: exactly the same with sharing on and off. Met, 142 of 142 in the load test.
+  - 16 new agents that arrive together: the last first token within 5 s. Met, 2.69 s with 1,039-token prompts, against 34.7 s with sharing off.
+  - An agent whose instructions are already in memory: first token within 0.5 s. Met, 0.08 s, against 1.56 s with sharing off. When 16 of them come back at the same moment, the last one waits 0.73 s.
+  - Memory: 16 prompts that arrive together take under 60 MB. Met, 53 MB (`scripts/check_server.py`). In the load test it was 44 MB, against 501 MB with sharing off.
+  - Memory in total: under 3 GB, also with large requests and a full store of old text. Met, but only just: 2.94 GB (`scripts/check_server.py`).
+  - Load tests saved with sharing on and off. Met.
 - 2026-12-28: many agents at once (2b). `scripts/load_test.py` measures 1, 4 and 16 users. Targets and results, in `results/2026-12-28-0501-load-95ce0a8.json` unless noted:
   - Answers: the same 16 at once as one at a time. Met, 16 of 16 on the real model, with all of them overlapping (`scripts/check_server.py`).
   - Speed: at least 150 tokens/s in total with 16 users. Met on short chats, 261 against 24 for one user. With 1,033-token prompts that arrive together it is 43, because everyone's instructions are read separately, and the last user waits 41 s for the first token.
@@ -55,6 +62,8 @@
 | 2026-12-27 | Use Hugging Face's own tokenizer library, which needs Rust to build. The alternative was a smaller C++ library or our own. | A tokenizer that is slightly wrong gives worse answers without any error. Costs a Rust toolchain and a small bridge that our strongest checks don't cover. |
 | 2026-12-28 | Read a new prompt in pieces between the running answers' tokens. The alternative was to read it all first. | Everyone keeps moving. Costs a newcomer some time: about 2.6 to 2.9 s to its first token next to 15 others, instead of about 1.6 s alone (a rough check, 931-token prompt) |
 | 2026-12-28 | Set aside memory for a whole answer before it starts. 16 run, 64 wait, and the rest are told that the server is busy. The alternative was to start everyone and pause someone when memory runs out. | Predictable: no answer that has started can run out of memory. Costs memory that is set aside but not used. |
+| 2026-12-28 | Text stays in memory after an answer is done, until the space is needed. What wasn't used for the longest time goes first. The alternative was to forget it when the last agent that uses it is done. | An agent that comes back gets its next answer at once. Costs memory: the server stays near its limit even when nobody asks for anything. |
+| 2026-12-28 | One request can use at most a quarter of the memory, 8,256 tokens for its prompt and answer. The alternative was all of it. | No single request can make everyone else wait until it's done. Costs the longest chats, which get an error. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
@@ -62,15 +71,16 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 ## Open
 
 - Speed after the first token is limited by memory for a single user: each token reads all 1.97 GB of weights. Going faster needs smaller weights (milestone 3). Several users share each read since 2b.
-- A request that asks for a very long answer sets aside memory for all of it. One that fills the context takes all of it, and everyone else waits until it ends. Part of the 2c brief.
-- The memory limit fits 16 prompts of exactly 1,030 tokens with answers of 1,024. With 1,033 tokens, 15 run and the 16th waits.
 - The one-hour run was still finding new code near its end, slowly: the last 21 of 2,027 places took about 80% of the time. A longer run could still find something.
-- While many clients send 1 MB each, a small request can wait up to 30 s, because requests are read one at a time.
 - A client that sends extra bytes and then leaves without streaming isn't noticed, and its answer is finished for nobody. A client that closes only its sending side gets an error.
+- A client can find out whether a text is in memory, and so whether someone else sent it, from how fast the first token comes. That's fine for one person's agents, not for a server that strangers share.
+- The server keeps old text until it needs the space, so it uses close to 3 GB even when nobody asks for anything.
+- Requests are read one at a time, so a small one can wait up to about 15 s behind many of the largest.
+- When other programs keep all cores busy, the threads that compute together wait for each other, and everything gets many times slower. One test took 310 s instead of 1 s.
+- One kind of planted mistake isn't caught by any test: block numbers of 32 bits, which would repeat after about a day. The real ones have 64.
 - 208 clients that each send one byte per second block everyone else.
 - Idle connections rely on a feature that the HTTP library still calls experimental.
 - The server doesn't support tool calls yet, which many agents need. It answers with an error instead of ignoring them.
-- Attention takes a growing share of the time on longer prompts. The best layout for it depends on the shared cache blocks in 2c.
 - Folder layout, proposed by Claude: `src/model/` (weights, forward pass, cache), `src/kernels/` (dot product and other math), `src/server/` (HTTP, scheduler) and `src/main.cpp`. Kernels get their own folder so the SIMD files can have their own compiler flags.
 
 ## Plan edits

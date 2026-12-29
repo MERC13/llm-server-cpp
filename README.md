@@ -29,6 +29,19 @@ Requests that start with the same text share the memory for it, and only the fir
 
 It always picks the likeliest token. Options it doesn't support, such as `tools` or a `temperature` above 0, give an error instead of being ignored.
 
+## What sharing does
+
+16 agents that arrive together, each with the same 1,000 tokens of instructions and its own question, on a laptop with a Ryzen 9 7940HX (16 cores):
+
+| | Sharing on | Sharing off |
+|---|---|---|
+| Last agent's first token | 2.7 s | 34.7 s |
+| All answers together | 196 tokens/s | 50 tokens/s |
+| Extra memory once all 16 prompts are read | 44 MB | 501 MB |
+| First token for one agent whose instructions are already in memory | 0.08 s | 1.6 s |
+
+Medians of 5 runs, except for the memory, which was measured once. All answers were the same with sharing on and off. Raw results: [results/2026-12-28-1954-load-f4a3a44.json](results/2026-12-28-1954-load-f4a3a44.json).
+
 ## How it's checked
 
 `scripts/check.py` prints one scorecard:
