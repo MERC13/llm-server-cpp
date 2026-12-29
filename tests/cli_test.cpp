@@ -90,25 +90,27 @@ TEST(Cli, PrintsHowLikelyEachTokenOfATextIs) {
   std::string input;
   for (const std::vector<int>& text : texts) input += Join(text) + "\n";
 
-  const Result result = RunProgram({kTinyModel.string(), "likelihood"}, input);
-
-  EXPECT_EQ(result.error, "");
-  EXPECT_EQ(result.code, 0);
   llm::Workers workers(2);
-  const auto expected = llm::LogLikelihoods(llm::Model::Load(kTinyModel), texts, {.workers = workers});
-  std::istringstream lines(result.out);
-  std::string line;
-  for (const std::vector<double>& likelihoods : expected) {
-    ASSERT_TRUE(std::getline(lines, line));
-    std::istringstream numbers(line);
-    for (const double likelihood : likelihoods) {
-      double found{};
-      ASSERT_TRUE(numbers >> found);
-      EXPECT_NEAR(found, likelihood, 1e-8);
+  for (const auto& [name, bits] : {std::pair("32", llm::WeightBits::k32), {"8", llm::WeightBits::k8}}) {
+    const Result result = RunProgram({kTinyModel.string(), "likelihood", "--bits", name}, input);
+
+    EXPECT_EQ(result.error, "");
+    EXPECT_EQ(result.code, 0);
+    const auto expected = llm::LogLikelihoods(llm::Model::Load(kTinyModel, bits), texts, {.workers = workers});
+    std::istringstream lines(result.out);
+    std::string line;
+    for (const std::vector<double>& likelihoods : expected) {
+      ASSERT_TRUE(std::getline(lines, line));
+      std::istringstream numbers(line);
+      for (const double likelihood : likelihoods) {
+        double found{};
+        ASSERT_TRUE(numbers >> found);
+        EXPECT_NEAR(found, likelihood, 1e-8) << name << " bits";
+      }
+      EXPECT_FALSE(numbers >> line);
     }
-    EXPECT_FALSE(numbers >> line);
+    EXPECT_FALSE(std::getline(lines, line));
   }
-  EXPECT_FALSE(std::getline(lines, line));
 }
 
 TEST(Cli, AcceptsTheMostThreadsAndTheDefault) {

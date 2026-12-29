@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -450,7 +451,54 @@ TEST(Model, RejectsUnusableWeights) {
   };
   EXPECT_NE(LoadError(keep_header, one_nan).find("has values that are not finite"), std::string::npos);
   // Every weight is about 3e38, which is finite but overflows as soon as it's used.
-  EXPECT_NE(LoadError(keep_header, fill(0, "\x7f\x7f")).find("scores are not finite"), std::string::npos);
+  EXPECT_NE(LoadError(keep_header, fill(0, "\x7f\x7f")).find("too large"), std::string::npos);
+}
+
+// If the highest bit of a small weight's exponent is wrong, the weight is about 10^38 times too large. In the word
+// table, that only affects one token: with 8 bits its score was NaN, so it could never be chosen, and nothing else
+// looked wrong.
+TEST(Model, NoticesAWrongBitThatMakesAWeightHuge) {
+  for (std::size_t place = 1; place < 20'000; place += 502) {
+    const auto flip = [&](std::span<char> data) {
+      ASSERT_LT(place, data.size());
+      data[place] = static_cast<char>(data[place] ^ 0x40);
+    };
+    EXPECT_NE(LoadError([](json&) {}, flip).find("has values that are"), std::string::npos) << place;
+  }
+  // The largest real weight is 214, and a million is still accepted.
+  const auto set = [](std::uint16_t bits) {
+    return [bits](std::span<char> data) { std::memcpy(&data[2000], &bits, sizeof(bits)); };
+  };
+  EXPECT_EQ(LoadError([](json&) {}, set(0x4974)), "");                                     // 999,424
+  EXPECT_NE(LoadError([](json&) {}, set(0xC975)).find("too large"), std::string::npos);    // -1,003,520
+}
+
+// No weights that load are known to cause this, so a setting that ParseConfig would refuse has to.
+TEST(Model, NeverUsesUnusableScores) {
+  llm::ModelConfig config = llm::ParseConfig(TinyConfig().dump());
+  config.norm_epsilon = std::numeric_limits<float>::quiet_NaN();
+  const std::string weights = ReadFile(kTinyModel / "model.safetensors");
+  llm::Workers workers(1);
+  for (const llm::WeightBits bits : kBothFormats) {
+    const llm::Model model(config, std::as_bytes(std::span(weights)), bits);
+    EXPECT_THROW(Generate(model, {1}, 1), std::runtime_error);
+    EXPECT_THROW(llm::LogLikelihoods(model, {{1, 2}}, {.workers = workers}), std::runtime_error);
+  }
+}
+
+// NaN is neither larger nor smaller than any number, so looking for the largest score can miss it.
+TEST(Model, NoticesAnUnusableScoreAnywhere) {
+  EXPECT_EQ(llm::Likeliest(std::vector<float>{-3.0f, -1.0f, -2.0f}), 1);
+  EXPECT_EQ(llm::Likeliest(std::vector<float>{0.0f, 5.0f, 5.0f}), 1);  // The first of equal ones, like Hugging Face.
+  const float infinity = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+  for (const float bad : {nan, -nan, infinity, -infinity}) {
+    for (std::size_t place = 0; place < 40; ++place) {
+      std::vector<float> scores(40, 1.0f);
+      scores[20] = 2.0f;
+      scores[place] = bad;
+      EXPECT_THROW(llm::Likeliest(scores), std::runtime_error) << bad << " at " << place;
+    }
+  }
 }
 
 }  // namespace

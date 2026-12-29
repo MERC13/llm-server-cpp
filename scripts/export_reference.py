@@ -162,6 +162,17 @@ def export_eight():
     model = use_8_bits(load(TINY, 64))
     logits = all_logits(model, questions["tokens"])
     answers = {"logits": logits.tolist(), "greedy": greedy(model, questions["prompt"])}
+    tokenizer = Tokenizer.from_file(str(TINY / "tokenizer.json"))
+    stops = [tokenizer.token_to_id(token) for token in ("<|endoftext|>", "<|im_end|>")]
+    for chat in json.loads((TINY / "chats.json").read_text())["chats"]:  # Looks for one that ends differently.
+        if "tokens" not in chat:
+            continue
+        tokens = greedy(model, chat["prompt"], model.config.max_position_embeddings - len(chat["prompt"]))
+        tokens = tokens[: next((n for n, token in enumerate(tokens) if token in stops), None)]
+        text = tokenizer.decode(tokens, skip_special_tokens=True)
+        if text != chat["text"]:
+            answers["chat"] = {"messages": chat["messages"], "text": text, "text_32": chat["text"]}
+            break
     (TINY / "eight_bit.json").write_text(json.dumps(answers) + "\n")
     print(f"8-bit weights change the logits by up to {np.abs(logits - exact).max():.2e}")
     print("greedy:", answers["greedy"], "the same" if answers["greedy"] == questions["greedy"] else "different")

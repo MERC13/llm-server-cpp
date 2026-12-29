@@ -41,7 +41,7 @@ MAX_LAST, MAX_KNOWN = 5.0, 0.5  # Seconds until the last of many new agents has 
 # 400, because the first answers are done before the last prompt is read. load_test.py uses longer answers.
 MAX_AGENTS_MEMORY = 60e6
 FULL_STEP, FULL_STEPS = 10e6, 16  # Memory is full when 4 more long chats take less than this. It fits about 35 of them.
-MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be about 2.
+MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be over 50.
 STDLIB = Path(json.__file__).parent.parent
 LICENSE = Path("/usr/share/common-licenses/Apache-2.0")
 

@@ -19,10 +19,7 @@ constexpr std::int32_t kAdded = 128;  // To every number in a matrix. In 8 bits,
 // Rounds up to 32 values to whole numbers from -127 to 127 and returns their scale. An infinite value or NaN
 // makes the scale infinite or NaN, so nothing that is computed with it looks usable.
 float Round(std::span<const float> values, std::array<std::int8_t, kSharingScale>& numbers) {
-  // The bits of positive floats are in the same order as their values, with NaN above everything else.
-  std::uint32_t bits = 0;
-  for (const float value : values) bits = std::max(bits, std::bit_cast<std::uint32_t>(std::abs(value)));
-  const auto largest = std::bit_cast<float>(bits);
+  const float largest = LargestMagnitude(values);
   numbers = {};
   if (const float product = 127.0f * largest; !std::isfinite(product)) return product;
   for (std::size_t i = 0; i < values.size(); ++i) {

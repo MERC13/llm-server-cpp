@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -45,6 +48,14 @@ struct Product {
 };
 // Fills in the results of the rows from first_row up to, but not including, last_row.
 void Multiply(Kernel kernel, const Product& p, std::size_t first_row, std::size_t last_row);
+
+// Returns the largest absolute value, or NaN if there is one. The bits of positive floats are in the same order as
+// their values, with NaN above everything else.
+inline float LargestMagnitude(std::span<const float> x) {
+  std::uint32_t largest = 0;
+  for (const float value : x) largest = std::max(largest, std::bit_cast<std::uint32_t>(std::abs(value)));
+  return std::bit_cast<float>(largest);
+}
 
 // Turns scores into probabilities, in place.
 void Softmax(std::span<float> x);

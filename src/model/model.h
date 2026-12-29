@@ -120,7 +120,7 @@ class Model {
 // Throws std::invalid_argument unless the model can add `count` tokens to a prompt of this length.
 void CheckLength(const ModelConfig& config, std::size_t prompt, std::size_t count);
 
-// Returns the token with the highest score. Throws std::runtime_error if that isn't a finite number.
+// Returns the token with the highest score. Throws std::runtime_error if any score isn't a finite number.
 int Likeliest(std::span<const float> scores);
 
 // Continues the prompt by up to `count` tokens, always taking the one with the highest score. Calls

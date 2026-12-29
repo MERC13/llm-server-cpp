@@ -154,7 +154,9 @@ double Seconds(const std::function<void()>& work) {
   return shortest;
 }
 
-// The results are the same, so only the time shows whether the fast kernel really runs. It's over 10 times as fast.
+// The results are the same, so only the time shows whether the fast kernel really runs. It's over 10 times as fast,
+// unless the compiler may use AVX-512 for the plain version too, as in a release build. That one is then only 3 times
+// slower with 32 bits.
 TEST(Kernels, TheFastKernelIsFast) {
   if (!llm::SupportedKernels().contains("avx512")) GTEST_SKIP();
   constexpr std::size_t kColumns = 512, kRows = 32;
@@ -170,7 +172,12 @@ TEST(Kernels, TheFastKernelIsFast) {
     in_32_bits[kernel] = Seconds([&] { llm::Multiply(kernel, {.matrix = weights, .inputs = x, .outputs = y, .columns = kColumns}, 0, kRows); });
     in_8_bits[kernel] = Seconds([&] { llm::Multiply(kernel, rounded, inputs, y, 0, rounded.strips()); });
   }
-  EXPECT_LT(3 * in_32_bits[Kernel::kAvx512], in_32_bits[Kernel::kScalar]);
+#ifdef __AVX512F__
+  constexpr double kFaster = 1.5;
+#else
+  constexpr double kFaster = 3;
+#endif
+  EXPECT_LT(kFaster * in_32_bits[Kernel::kAvx512], in_32_bits[Kernel::kScalar]);
   EXPECT_LT(3 * in_8_bits[Kernel::kAvx512], in_8_bits[Kernel::kScalar]);
   std::printf("%.1f and %.1f times as fast\n", in_32_bits[Kernel::kScalar] / in_32_bits[Kernel::kAvx512],
               in_8_bits[Kernel::kScalar] / in_8_bits[Kernel::kAvx512]);
@@ -210,6 +217,24 @@ TEST(Kernels, SoftmaxHandlesLargeValues) {
   llm::Softmax(x);
 
   EXPECT_EQ(x, (std::vector<float>{0.5f, 0.5f, 0.0f}));
+}
+
+TEST(Kernels, FindsTheLargestMagnitude) {
+  EXPECT_EQ(llm::LargestMagnitude(std::vector<float>{}), 0.0f);
+  EXPECT_EQ(llm::LargestMagnitude(std::vector<float>{0.0f, -0.0f}), 0.0f);
+  const float infinity = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+  for (std::size_t place = 0; place < 35; ++place) {
+    std::vector<float> x(35, 0.5f);
+    for (const float value : {3.0f, -3.0f, infinity, -infinity}) {
+      x[place] = value;
+      EXPECT_EQ(llm::LargestMagnitude(x), std::abs(value)) << place;
+    }
+    x[(place + 7) % 35] = infinity;
+    for (const float value : {nan, -nan}) {
+      x[place] = value;
+      EXPECT_TRUE(std::isnan(llm::LargestMagnitude(x))) << place;
+    }
+  }
 }
 
 TEST(Kernels, WidenBf16KeepsEveryValue) {

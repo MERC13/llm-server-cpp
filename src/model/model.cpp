@@ -14,6 +14,7 @@ namespace llm {
 namespace {
 
 constexpr auto kNotFinite = "the model's scores are not finite numbers";
+constexpr float kLargestWeight = 1e6f;  // In the real model, it's 214.
 
 void Add(std::span<const float> x, std::span<float> total) {
   for (std::size_t i = 0; i < x.size(); ++i) total[i] += x[i];
@@ -27,17 +28,17 @@ void AddToEach(std::span<const float> x, std::span<float> rows) {
 // Calls `use` with the number and the weights of each row. Only one row at a time exists as floats, because the
 // largest tensor would take 544 MB.
 // Catches damage that leaves the file's structure intact, such as a download that was never finished
-// and is zeros from some point on. It can't catch changes that leave plausible numbers.
+// and is zeros from some point on, or a wrong bit in an exponent. It can't catch changes that leave plausible numbers.
 void ReadRows(const std::string& name, const FileTensor& tensor, const std::function<void(std::size_t, std::span<const float>)>& use) {
   Floats row(tensor.shape.back());
   const std::size_t size = 2 * row.size();
   bool all_zeros = true;
   for (std::size_t n = 0; n < tensor.bytes.size() / size; ++n) {
     WidenBf16(tensor.bytes.subspan(n * size, size), row);
-    if (!std::ranges::all_of(row, [](float x) { return std::isfinite(x); })) {
-      throw std::runtime_error(name + " has values that are not finite numbers");
-    }
-    all_zeros = all_zeros && std::ranges::all_of(row, [](float x) { return x == 0.0f; });
+    const float largest = LargestMagnitude(row);
+    if (!std::isfinite(largest)) throw std::runtime_error(name + " has values that are not finite numbers");
+    if (largest > kLargestWeight) throw std::runtime_error(name + " has values that are too large for a real model");
+    if (largest != 0.0f) all_zeros = false;
     use(n, row);
   }
   if (all_zeros) throw std::runtime_error(name + " is all zeros");
@@ -356,9 +357,8 @@ std::vector<std::vector<double>> LogLikelihoods(const Model& model, const std::v
 }
 
 int Likeliest(std::span<const float> scores) {
-  const auto best = std::max_element(scores.begin(), scores.end());
-  if (!std::isfinite(*best)) throw std::runtime_error(kNotFinite);
-  return static_cast<int>(best - scores.begin());
+  if (!std::isfinite(LargestMagnitude(scores))) throw std::runtime_error(kNotFinite);
+  return static_cast<int>(std::ranges::max_element(scores) - scores.begin());
 }
 
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
