@@ -167,14 +167,19 @@ TEST(ChatRequest, TellsNestingFromText) {
   EXPECT_NO_THROW(llm::ParseChatRequest(R"({"messages": [{"role": "user", "content": "x"}], "metadata": )" + wide + "]}"));
 }
 
-// A second look at the whole list for each message would take minutes.
+// A second look at the whole list for each message would take minutes. Ten lists of a tenth as many messages show how
+// fast the computer is right now. Half of them are read before the long one and half after it, in case that changes.
 TEST(ChatRequest, ReadsManyMessagesQuickly) {
-  std::string body = R"({"messages": [{"role": "user", "content": ""})";
-  constexpr std::size_t kMany = 30000;
-  for (std::size_t n = 1; n < kMany; ++n) body += R"(,{"role":"user","content":""})";
-  const std::clock_t start = std::clock();  // Processor time, so a busy computer makes no difference.
-  EXPECT_EQ(llm::ParseChatRequest(body + "]}").messages.size(), kMany);
-  EXPECT_LT(static_cast<double>(std::clock() - start) / CLOCKS_PER_SEC, 5.0);
+  const auto seconds_for = [](std::size_t messages, int times) {
+    std::string body = R"({"messages": [{"role": "user", "content": ""})";
+    for (std::size_t n = 1; n < messages; ++n) body += R"(,{"role":"user","content":""})";
+    body += "]}";
+    const std::clock_t start = std::clock();  // Processor time, so waiting for a turn doesn't count.
+    for (int n = 0; n < times; ++n) EXPECT_EQ(llm::ParseChatRequest(body).messages.size(), messages);
+    return static_cast<double>(std::clock() - start) / CLOCKS_PER_SEC;
+  };
+  const double before = seconds_for(3000, 5), many = seconds_for(30000, 1), after = seconds_for(3000, 5);
+  EXPECT_LT(many, 3 * (before + after));
 }
 
 TEST(TokenizeRequest, NeedsText) {
