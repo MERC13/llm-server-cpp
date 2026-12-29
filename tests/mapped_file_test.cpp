@@ -233,19 +233,26 @@ TEST(MappedFile, GivesBackMemoryButCanStillBeRead) {
   std::string contents;
   for (int n = 0; n < 40; ++n) contents += MakeContents(n);
   path.Write(contents);
-  const llm::MappedFile file(path.get());
-  ASSERT_EQ(ToString(file.bytes()), contents);
-  const std::size_t all = InMemory(path.get());
-  ASSERT_GE(all, contents.size());
+  // When memory is short, the system also takes pages back on its own. That gives wrong sizes now and then, so try
+  // again. A mapping that gives back the wrong part never has the right ones.
+  std::vector<std::size_t> found;
+  const std::size_t pages = (contents.size() + 4095) / 4096;
+  const std::vector<std::size_t> expected = {pages * 4096, (pages - 26) * 4096, 0};
+  for (int attempt = 0; attempt < 50 && found != expected; ++attempt) {
+    const llm::MappedFile file(path.get());
+    ASSERT_EQ(ToString(file.bytes()), contents);
+    found = {InMemory(path.get())};
 
-  // Starts near the end of page 12 and ends in page 37. Nothing may be read before measuring, because
-  // the system would bring in neighbouring pages too.
-  file.Forget(file.bytes().subspan(53000, 100000));
-  EXPECT_EQ(InMemory(path.get()), all - std::size_t{26} * 4096);
-  EXPECT_EQ(ToString(file.bytes()), contents);
+    // Starts near the end of page 12 and ends in page 37. Nothing may be read before measuring, because
+    // the system would bring in neighbouring pages too.
+    file.Forget(file.bytes().subspan(53000, 100000));
+    found.push_back(InMemory(path.get()));
+    ASSERT_EQ(ToString(file.bytes()), contents);
 
-  file.Forget(file.bytes());
-  EXPECT_EQ(InMemory(path.get()), 0u);
+    file.Forget(file.bytes());
+    found.push_back(InMemory(path.get()));
+  }
+  EXPECT_EQ(found, expected);
 }
 
 }  // namespace

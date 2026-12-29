@@ -154,14 +154,17 @@ def round_to_4_bits(x):
     return (numbers * furthest / -8).flatten(-2)[..., : x.shape[-1]]
 
 
+@torch.no_grad()
 def use_rounded_weights(model, bits):
     """Rounds every matrix, and also what it's multiplied with, inside Hugging Face's own model. With 4 bits, the
-    table of words keeps 8, both for looking them up and for scoring them. The inputs always have 8."""
+    table of words, which also scores them, keeps 8. The inputs always have 8."""
+    for name, weight in model.named_parameters():  # The table comes up once, although two parts of the model use it.
+        if weight.ndim == 2:
+            change = round_to_4_bits if bits == 4 and name != "model.embed_tokens.weight" else round_to_8_bits
+            for rows in weight.split(8192):  # In place and in parts. Otherwise this takes up to 6 GB.
+                rows.copy_(change(rows))
+    assert model.lm_head.weight is model.model.embed_tokens.weight
     for module in model.modules():
-        if isinstance(module, (torch.nn.Linear, torch.nn.Embedding)):
-            words = isinstance(module, torch.nn.Embedding) or module is model.lm_head
-            change = round_to_4_bits if bits == 4 and not words else round_to_8_bits
-            module.weight = torch.nn.Parameter(change(module.weight), requires_grad=False)
         if isinstance(module, torch.nn.Linear):
             module.register_forward_pre_hook(lambda _, inputs: (round_to_8_bits(inputs[0]),))
     return model
