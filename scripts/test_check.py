@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMEOUT = 450  # Seconds for one case. The slowest needs about half of this.
+TIMEOUT = 450  # Seconds for one case. The slowest took 289.
 
 FILE, TEST = "src/model/mapped_file.cpp", "tests/mapped_file_test.cpp"
 PIPE_TEST = "TEST(MappedFile, PipeThrows) {"
