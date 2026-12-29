@@ -25,7 +25,8 @@ from transformers import AutoTokenizer
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = ROOT / "models/qwen2.5-0.5b-instruct"
 COUNT = 32  # Tokens for each answer.
-MAX_MEMORY = 1.7e9
+BITS = sys.argv[sys.argv.index("--bits") + 1] if "--bits" in sys.argv else "8"  # In each weight. The server's default is 8.
+MAX_MEMORY = {"4": 1.4e9, "8": 1.7e9, "32": 3e9}[BITS]
 MIN_CHARACTERS = 5_000_000  # Less text than this means that some of it wasn't found.
 PIECE = 30_000  # Characters in one request, which is close to the most bytes if each one takes four.
 REPEATS = 3  # The fastest of these counts, because other programs can only slow one down.
@@ -139,7 +140,7 @@ def expected_answers(chats):
         text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         prompts.append(tokenizer.encode(text, add_special_tokens=False))
     lines = "".join(" ".join(map(str, prompt)) + "\n" for prompt in prompts + prompts[-1:] * REPEATS)
-    result = subprocess.run([ROOT / "build/release/llm", MODEL, str(COUNT), "--stats"], input=lines,
+    result = subprocess.run([ROOT / "build/release/llm", MODEL, str(COUNT), "--stats", "--bits", BITS], input=lines,
                             capture_output=True, text=True, check=True)  # fmt: skip
     seconds = [float(value) for value in re.findall(r"first_token_seconds=(\S+)", result.stderr)]
     assert len(seconds) == len(prompts) + REPEATS

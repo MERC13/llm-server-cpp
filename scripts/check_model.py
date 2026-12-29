@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare the release build with Hugging Face on the real model. Exits 1 if a target is missed.
 
-The answers are compared with 32-bit weights, because Hugging Face has no 8-bit version of its own that rounds like
-ours. For 8 bits, the text has to stay almost as likely. Needs models/reference, which export_reference.py writes.
+The answers are compared with 32-bit weights, because Hugging Face has no version of its own that rounds like ours.
+With 8 or 4 bits, a text has to stay almost as likely, and as likely as in a separate version of the format. Needs
+models/reference, which export_reference.py writes.
 """
 
 import json
@@ -23,15 +24,15 @@ LONGEST = 8256  # Tokens that one request to the server can have by default, wit
 # Memory for the longest prompt divided by what its keys and values need. A lower ratio is impossible,
 # so it means that the measurement is broken.
 MIN_CACHE_RATIO, MAX_CACHE_RATIO = 0.95, 1.1
-MAX_PERPLEXITY = 1.01  # With 8-bit weights, divided by the one with 32-bit weights.
+MAX_PERPLEXITY = {"8": 1.01, "4": 1.14}  # With this many bits, divided by the one with 32-bit weights.
 MAX_LIKELIHOOD_ERROR = 1e-3  # For any token of the text with 32-bit weights, next to Hugging Face.
-# With 8-bit weights, our difference from the reference divided by the reference's own after a tiny change.
+# With rounded weights, our difference from the reference divided by the reference's own after a tiny change.
 MAX_LIKELIHOOD_RATIO = 1.2
 # The average of the same differences with their signs. Those from rounding cancel out, so this shows a format that is
 # better or worse than it should be: it's 0.0033 with 32-bit weights and 0.0027 if the inputs aren't rounded.
 MAX_LIKELIHOOD_DRIFT = 0.0015
 MIN_KERNEL_RATIO = 3  # How much longer the plain kernel has to take, or it wasn't used. It takes 8 times as long.
-MAX_WEIGHTS_MEMORY = 0.7e9  # For the whole program with 8-bit weights, on short prompts.
+MAX_WEIGHTS_MEMORY = {"8": 0.7e9, "4": 0.5e9}  # For the whole program with rounded weights, on short prompts.
 
 
 def generate(prompts, count, *extra, model=MODEL):
@@ -52,28 +53,28 @@ def generate(prompts, count, *extra, model=MODEL):
     return answers, seconds, memory
 
 
-def compare_kernels(cases, folder):
-    """The plain version and the SIMD one have to give the same scores with 8-bit weights, to the last bit."""
+def compare_kernels(cases, folder, bits):
+    """The plain version and the SIMD one have to give the same scores with rounded weights, to the last bit."""
     prompts = [case["prompt"] for case in cases if len(case["prompt"]) < 100]
     answers, times = {}, {}
     for kernel in ("scalar", "avx512"):
         (folder / kernel).mkdir()
-        tokens, times[kernel], memory = generate(prompts, 8, "--bits", "8", "--kernel", kernel, "--scores", f"{folder / kernel}/")
+        tokens, times[kernel], memory = generate(prompts, 8, "--bits", bits, "--kernel", kernel, "--scores", f"{folder / kernel}/")
         answers[kernel] = tokens, [(folder / kernel / str(n)).read_bytes() for n in range(len(prompts))]
     size = sum(len(scores) for scores in answers["avx512"][1]) // 4
     return [(answers["scalar"] == answers["avx512"] and size > 5_000_000,
-             f"8 bits: {size:,} scores for {len(prompts)} prompts are the same with the plain kernel"),
+             f"{bits} bits: {size:,} scores for {len(prompts)} prompts are the same with the plain kernel"),
             (times["scalar"] > MIN_KERNEL_RATIO * times["avx512"],
-             f"8 bits: the plain kernel took {times['scalar']:.1f} s instead of {times['avx512']:.1f}"),
-            (memory < MAX_WEIGHTS_MEMORY, f"8 bits: peak memory {memory / 1e9:.2f} GB on short prompts")]  # fmt: skip
+             f"{bits} bits: the plain kernel took {times['scalar']:.1f} s instead of {times['avx512']:.1f}"),
+            (memory < MAX_WEIGHTS_MEMORY[bits], f"{bits} bits: peak memory {memory / 1e9:.2f} GB on short prompts")]  # fmt: skip
 
 
 def compare_text():
-    """Returns whether the program finds a text as likely as Hugging Face does, and how much 8 bits cost."""
+    """Returns whether the program finds a text as likely as Hugging Face does, and how much rounded weights cost."""
     reference = json.loads((REFERENCE / "text.json").read_text())
     text = "".join(" ".join(map(str, piece)) + "\n" for piece in reference["tokens"])
     ours, theirs = {}, {name: np.array(values) for name, values in reference.items() if name != "tokens"}
-    for bits in ("32", "8"):
+    for bits in ("32", "8", "4"):
         result = subprocess.run([ROOT / "build/release/llm", MODEL, "likelihood", "--bits", bits], input=text,
                                 capture_output=True, text=True, check=True)  # fmt: skip
         lines = np.array([[float(value) for value in line.split()] for line in result.stdout.splitlines()])
@@ -81,17 +82,19 @@ def compare_text():
         assert ours[bits].shape == theirs[bits].shape
     perplexity = {name: float(np.exp(-values.mean())) for name, values in ours.items()}
     worst = float(np.abs(ours["32"] - theirs["32"]).max())
-    change = perplexity["8"] / perplexity["32"]
-    ratio = float(np.abs(ours["8"] - theirs["8"]).mean() / np.abs(theirs["8 nudged"] - theirs["8"]).mean())
-    drift = float((ours["8"] - theirs["8"]).mean())
-    return [(worst < MAX_LIKELIHOOD_ERROR,
-             f"32 bits: each of {ours['32'].size:,} tokens is as likely as for Hugging Face, up to {worst:.1e}"),
-            (change < MAX_PERPLEXITY,
-             f"8 bits: perplexity {perplexity['8']:.3f} instead of {perplexity['32']:.3f}, {100 * (change - 1):+.2f}%"),
-            (0 < ratio < MAX_LIKELIHOOD_RATIO,
-             f"8 bits: differs from the reference {ratio:.2f}x as much as that does from itself"),
-            (abs(drift) < MAX_LIKELIHOOD_DRIFT,
-             f"8 bits: the average token is only {drift:+.5f} from the reference")]  # fmt: skip
+    results = [(worst < MAX_LIKELIHOOD_ERROR,
+                f"32 bits: each of {ours['32'].size:,} tokens is as likely as for Hugging Face, up to {worst:.1e}")]
+    for bits, most in MAX_PERPLEXITY.items():
+        change = perplexity[bits] / perplexity["32"]
+        ratio = float(np.abs(ours[bits] - theirs[bits]).mean() / np.abs(theirs[f"{bits} nudged"] - theirs[bits]).mean())
+        drift = float((ours[bits] - theirs[bits]).mean())
+        results += [(change < most, f"{bits} bits: perplexity {perplexity[bits]:.3f} instead of {perplexity['32']:.3f}, "
+                                    f"{100 * (change - 1):+.2f}%"),
+                    (0 < ratio < MAX_LIKELIHOOD_RATIO,
+                     f"{bits} bits: differs from the reference {ratio:.2f}x as much as that does from itself"),
+                    (abs(drift) < MAX_LIKELIHOOD_DRIFT,
+                     f"{bits} bits: the average token is only {drift:+.5f} from the reference")]  # fmt: skip
+    return results
 
 
 def cache_ratio(folder):
@@ -160,8 +163,10 @@ def main():
     good = MIN_CACHE_RATIO < ratio < MAX_CACHE_RATIO
     ok &= good
     print(f"{'pass' if good else 'FAIL'}  long prompts in a row use {ratio:.2f}x the memory that the longest one needs")
-    with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
-        results = compare_kernels(cases, Path(folder))
+    results = []
+    for bits in MAX_WEIGHTS_MEMORY:
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
+            results += compare_kernels(cases, Path(folder), bits)
     for good, detail in results + compare_text():
         ok &= good
         print(f"{'pass' if good else 'FAIL'}  {detail}")

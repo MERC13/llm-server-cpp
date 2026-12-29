@@ -1,4 +1,4 @@
-#include "kernels/eight_bit.h"
+#include "kernels/rounded.h"
 
 #include <gtest/gtest.h>
 

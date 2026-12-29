@@ -1,5 +1,6 @@
 // Feeds damaged weight files and configs to the loader. Any crash or memory error is a bug.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -35,8 +36,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
       }
     };
     static llm::Workers workers(1);
-    // The last byte of the weights picks the format, so the fuzzer can reach both.
-    const auto bits = size != 0 && data[size - 1] % 2 == 0 ? llm::WeightBits::k8 : llm::WeightBits::k32;
+    // The last byte of the weights picks the format, so the fuzzer can reach all of them.
+    constexpr std::array kFormats = {llm::WeightBits::k32, llm::WeightBits::k8, llm::WeightBits::k4};
+    const llm::WeightBits bits = kFormats[size == 0 ? 0 : data[size - 1] % kFormats.size()];
     const llm::Model model(config, file, bits, done_with);
     llm::Generate(model, std::vector<int>{1}, 1, {.workers = workers}, [](int, std::span<const float>) { return true; });
   } catch (const std::runtime_error&) {

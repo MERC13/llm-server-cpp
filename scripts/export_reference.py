@@ -4,8 +4,9 @@
   .venv/bin/python scripts/export_reference.py tiny   writes tests/data/tiny (committed)
   .venv/bin/python scripts/export_reference.py chat   adds a tokenizer and chats to it (committed)
   .venv/bin/python scripts/export_reference.py eight  adds the answers with 8-bit weights to it (committed)
+  .venv/bin/python scripts/export_reference.py four   adds the answers with 4-bit weights to it (committed)
   .venv/bin/python scripts/export_reference.py real   writes models/reference (about 300 MB)
-  .venv/bin/python scripts/export_reference.py text   adds how likely the model finds a text, with 32 and 8 bits
+  .venv/bin/python scripts/export_reference.py text   adds how likely the model finds a text, with 32, 8 and 4 bits
 
 The reference is a 64-bit run, so its rounding error is negligible next to any 32-bit run. The
 normal 32-bit run is compared with it too, which shows how much error 32-bit math has anyway.
@@ -145,36 +146,53 @@ def round_to_8_bits(x):
     return (numbers * largest / 127).flatten(-2)[..., : x.shape[-1]]
 
 
-def use_8_bits(model):
-    """Rounds every matrix, and also what it's multiplied with, inside Hugging Face's own model."""
+def round_to_4_bits(x):
+    """Like above, but the numbers go from -8 to 7, and the first of the values furthest from zero always becomes -8."""
+    padded = torch.nn.functional.pad(x, (0, -x.shape[-1] % 32)).unflatten(-1, (-1, 32))
+    furthest = padded.gather(-1, padded.abs().argmax(-1, keepdim=True))
+    numbers = torch.where(furthest != 0, -8 * padded / furthest, 0).round().clamp(max=7)
+    return (numbers * furthest / -8).flatten(-2)[..., : x.shape[-1]]
+
+
+def use_rounded_weights(model, bits):
+    """Rounds every matrix, and also what it's multiplied with, inside Hugging Face's own model. With 4 bits, the
+    table of words keeps 8, both for looking them up and for scoring them. The inputs always have 8."""
     for module in model.modules():
         if isinstance(module, (torch.nn.Linear, torch.nn.Embedding)):
-            module.weight = torch.nn.Parameter(round_to_8_bits(module.weight), requires_grad=False)
+            words = isinstance(module, torch.nn.Embedding) or module is model.lm_head
+            change = round_to_4_bits if bits == 4 and not words else round_to_8_bits
+            module.weight = torch.nn.Parameter(change(module.weight), requires_grad=False)
         if isinstance(module, torch.nn.Linear):
             module.register_forward_pre_hook(lambda _, inputs: (round_to_8_bits(inputs[0]),))
     return model
 
 
-def export_eight():
-    """The same questions as in expected.json, answered with 8-bit weights and 64-bit math for the rest."""
+def export_rounded(bits):
+    """The same questions as in expected.json, answered with rounded weights and 64-bit math for the rest."""
     questions = json.loads((TINY / "expected.json").read_text())
     exact = np.array(questions["logits"])
-    model = use_8_bits(load(TINY, 64))
+    model = use_rounded_weights(load(TINY, 64), bits)
     logits = all_logits(model, questions["tokens"])
     answers = {"logits": logits.tolist(), "greedy": greedy(model, questions["prompt"])}
     tokenizer = Tokenizer.from_file(str(TINY / "tokenizer.json"))
     stops = [tokenizer.token_to_id(token) for token in ("<|endoftext|>", "<|im_end|>")]
+
+    def text_from(model, chat):
+        tokens = greedy(model, chat["prompt"], model.config.max_position_embeddings - len(chat["prompt"]))
+        tokens = tokens[: next((n for n, token in enumerate(tokens) if token in stops), None)]
+        return tokenizer.decode(tokens, skip_special_tokens=True)
+
+    finer = use_rounded_weights(load(TINY, 64), 8) if bits == 4 else None
     for chat in json.loads((TINY / "chats.json").read_text())["chats"]:  # Looks for one that ends differently.
         if "tokens" not in chat:
             continue
-        tokens = greedy(model, chat["prompt"], model.config.max_position_embeddings - len(chat["prompt"]))
-        tokens = tokens[: next((n for n, token in enumerate(tokens) if token in stops), None)]
-        text = tokenizer.decode(tokens, skip_special_tokens=True)
-        if text != chat["text"]:
-            answers["chat"] = {"messages": chat["messages"], "text": text, "text_32": chat["text"]}
+        others = {"text_32": chat["text"]} | ({"text_8": text_from(finer, chat)} if finer else {})
+        text = text_from(model, chat)
+        if text not in others.values():
+            answers["chat"] = {"messages": chat["messages"], "text": text, **others}
             break
-    (TINY / "eight_bit.json").write_text(json.dumps(answers) + "\n")
-    print(f"8-bit weights change the logits by up to {np.abs(logits - exact).max():.2e}")
+    (TINY / {8: "eight_bit.json", 4: "four_bit.json"}[bits]).write_text(json.dumps(answers) + "\n")
+    print(f"{bits}-bit weights change the logits by up to {np.abs(logits - exact).max():.2e}")
     print("greedy:", answers["greedy"], "the same" if answers["greedy"] == questions["greedy"] else "different")
 
 
@@ -330,13 +348,13 @@ def export_text():
     pieces = [tokens[start : start + CHUNK] for start in range(0, len(tokens) - CHUNK, CHUNK * EVERY)][:CHUNKS]
     assert len(pieces) == CHUNKS
     found = {"tokens": pieces}
-    # The third run starts from values that differ by about as much as a rounding error. Rounding to 8 bits makes
+    # The nudged runs start from values that differ by about as much as a rounding error. Rounding to 8 bits makes
     # that grow, so this shows how much two correct versions can differ.
-    for name in ("32", "8", "8 nudged"):
+    for name in ("32", "8", "8 nudged", "4", "4 nudged"):
         model = load(MODEL, 32)
         if name != "32":
-            use_8_bits(model)
-        if name == "8 nudged":
+            use_rounded_weights(model, int(name.split()[0]))
+        if name.endswith("nudged"):
             torch.manual_seed(1)
             model.model.embed_tokens.register_forward_hook(lambda _, inputs, x: x * (1 + 1e-7 * torch.randn_like(x)))
         found[name] = likelihoods = []
@@ -353,4 +371,5 @@ def export_text():
 if __name__ == "__main__":
     if sys.argv[1] not in ("real", "text"):
         torch.set_num_threads(1)  # More only slow the tiny model down.
-    {"tiny": export_tiny, "chat": export_chat, "eight": export_eight, "real": export_real, "text": export_text}[sys.argv[1]]()
+    {"tiny": export_tiny, "chat": export_chat, "eight": lambda: export_rounded(8), "four": lambda: export_rounded(4),
+     "real": export_real, "text": export_text}[sys.argv[1]]()  # fmt: skip

@@ -8,8 +8,8 @@
 #include <variant>
 #include <vector>
 
-#include "kernels/eight_bit.h"
 #include "kernels/kernels.h"
+#include "kernels/rounded.h"
 #include "kernels/workers.h"
 #include "model/config.h"
 #include "model/kv_cache.h"
@@ -28,8 +28,9 @@ struct Compute {
 };
 
 // How the matrices are stored, which is almost all of the weights. The rest always has 32 bits. With 8 bits, the
-// answers are slightly different, but every token reads 3.5 times less memory.
-enum class WeightBits : std::uint8_t { k32, k8 };
+// answers are slightly different, but every token reads 3.5 times less memory. With 4, it's 5 times less, and the
+// answers are clearly worse, although the table of words keeps 8 bits.
+enum class WeightBits : std::uint8_t { k32, k8, k4 };
 
 // The next few tokens of one sequence.
 struct Piece {
@@ -65,7 +66,7 @@ class Model {
   void Forward(std::span<const Piece> pieces, const Compute& compute, std::vector<float>& scores) const;
 
  private:
-  using Matrix = std::variant<Floats, EightBitMatrix>;
+  using Matrix = std::variant<Floats, EightBitMatrix, FourBitMatrix>;
   struct Layer {
     Floats attention_norm;
     Matrix q;

@@ -289,9 +289,9 @@ def check_real_model():
     if code:
         return False, "does not build", tail(output)
     results = []
-    for name in ("check_model", "check_server"):  # One after the other, because each needs 3 GB of memory.
-        with MEMORY_FOR.reserve(REAL_MEMORY):
-            results.append(run([str(python), f"scripts/{name}.py"]))
+    for command in (["check_model.py"], ["check_server.py"], ["check_server.py", "--bits", "4"]):
+        with MEMORY_FOR.reserve(REAL_MEMORY):  # One after the other, because each needs 3 GB.
+            results.append(run([str(python), f"scripts/{command[0]}", *command[1:]]))
     output = "\n".join(text for _, text in results)
     passed = len(re.findall(r"^pass ", output, re.M))
     detail = f"{passed} of {len(re.findall('^(?:pass|FAIL) ', output, re.M))} targets met"

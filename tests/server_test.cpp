@@ -738,10 +738,13 @@ TEST(ServerProgram, CanBeToldNotToShare) {
 TEST(ServerProgram, RoundsTheWeightsTo8BitsUnlessToldOtherwise) {
   const Deadline deadline;
   const std::string folder = kTinyModel.string();
-  const json expected = ExpectedEightBitAnswers()["chat"];
-  const std::string chat = json{{"messages", expected["messages"]}}.dump();
-  ASSERT_NE(expected["text"], expected["text_32"]);
-  for (const std::string bits : {"", "8", "32"}) {
+  const json eight = ExpectedEightBitAnswers()["chat"], four = ExpectedFourBitAnswers()["chat"];
+  ASSERT_NE(eight["text"], eight["text_32"]);
+  ASSERT_NE(four["text"], four["text_32"]);
+  ASSERT_NE(four["text"], four["text_8"]);
+  for (const auto& [bits, expected, text_name] : std::vector<std::tuple<std::string, json, std::string>>{
+           {"", eight, "text"}, {"8", eight, "text"}, {"32", eight, "text_32"}, {"4", four, "text"}}) {
+    const std::string chat = json{{"messages", expected["messages"]}}.dump();
     std::vector<const char*> command = {"llm-server", folder.c_str(), "--threads", "1", "--port", "0"};
     if (!bits.empty()) command.insert(command.end(), {"--bits", bits.c_str()});
     Ready ready;
@@ -753,7 +756,7 @@ TEST(ServerProgram, RoundsTheWeightsTo8BitsUnlessToldOtherwise) {
     const httplib::Result answer = httplib::Client("127.0.0.1", std::stoi(address.substr(address.rfind(':') + 1))).Post(kChat, chat, kJson);
     EXPECT_TRUE(answer);
     if (answer) {
-      EXPECT_EQ(json::parse(answer->body)["choices"][0]["message"]["content"], expected[bits == "32" ? "text_32" : "text"]) << bits;
+      EXPECT_EQ(json::parse(answer->body)["choices"][0]["message"]["content"], expected[text_name]) << bits;
     }
     pthread_kill(program.native_handle(), SIGINT);
     program.join();
