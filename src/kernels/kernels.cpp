@@ -10,18 +10,20 @@
 namespace llm {
 
 float Dot(const float* a, const float* b, std::size_t size) {
-  // One running sum per lane lets the compiler use vector instructions without reordering any
-  // additions, and it loses less to rounding than a single sum.
+  // The same steps in the same order as the AVX-512 kernel, so both give exactly the same result: 16 running
+  // sums, one rounding for each multiplication with its addition, and then halves that are added to each other.
+  // That also loses less to rounding than a single sum.
   constexpr std::size_t kLanes = 16;
   std::array<float, kLanes> sums{};
-  std::size_t i = 0;
-  for (; i + kLanes <= size; i += kLanes) {
-    for (std::size_t lane = 0; lane < kLanes; ++lane) sums[lane] += a[i + lane] * b[i + lane];
+  const std::size_t left = size % kLanes, end = size - left;
+  for (std::size_t i = 0; i < end; i += kLanes) {
+    for (std::size_t lane = 0; lane < kLanes; ++lane) sums[lane] = std::fma(a[i + lane], b[i + lane], sums[lane]);
   }
-  float total = 0.0f;
-  for (const float sum : sums) total += sum;
-  for (; i < size; ++i) total += a[i] * b[i];
-  return total;
+  for (std::size_t lane = 0; lane < left; ++lane) sums[lane] = std::fma(a[end + lane], b[end + lane], sums[lane]);
+  for (std::size_t half = kLanes / 2; half != 0; half /= 2) {
+    for (std::size_t lane = 0; lane < half; ++lane) sums[lane] += sums[lane + half];
+  }
+  return sums[0];
 }
 
 void Softmax(std::span<float> x) {

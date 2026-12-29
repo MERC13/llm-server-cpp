@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compare the release build with Hugging Face on the real model. Exits 1 if a target is missed.
 
-Needs models/reference, which export_reference.py writes.
+The answers are compared with 32-bit weights, because Hugging Face has no 8-bit version of its own that rounds like
+ours. For 8 bits, the text has to stay almost as likely. Needs models/reference, which export_reference.py writes.
 """
 
 import json
@@ -22,6 +23,11 @@ LONGEST = 8256  # Tokens that one request to the server can have by default, wit
 # Memory for the longest prompt divided by what its keys and values need. A lower ratio is impossible,
 # so it means that the measurement is broken.
 MIN_CACHE_RATIO, MAX_CACHE_RATIO = 0.95, 1.1
+MAX_PERPLEXITY = 1.01  # With 8-bit weights, divided by the one with 32-bit weights.
+MAX_LIKELIHOOD_ERROR = 1e-3  # For any token of the text with 32-bit weights, next to Hugging Face.
+# With 8-bit weights, our difference from the reference divided by the reference's own after a tiny change.
+MAX_LIKELIHOOD_RATIO = 1.2
+MAX_WEIGHTS_MEMORY = 0.7e9  # For the whole program with 8-bit weights, on short prompts.
 
 
 def generate(prompts, count, *extra, model=MODEL):
@@ -40,6 +46,43 @@ def generate(prompts, count, *extra, model=MODEL):
         memory = int(report.read()) * 1024
     answers = [[int(token) for token in line.split()] for line in result.stdout.splitlines()]
     return answers, seconds, memory
+
+
+def compare_kernels(cases, folder):
+    """The plain version and the SIMD one have to give the same scores with 8-bit weights, to the last bit."""
+    prompts = [case["prompt"] for case in cases if len(case["prompt"]) < 100]
+    answers = {}
+    for kernel in ("scalar", "avx512"):
+        (folder / kernel).mkdir()
+        tokens, _, memory = generate(prompts, 8, "--bits", "8", "--kernel", kernel, "--scores", f"{folder / kernel}/")
+        answers[kernel] = tokens, [(folder / kernel / str(n)).read_bytes() for n in range(len(prompts))]
+    size = sum(len(scores) for scores in answers["avx512"][1]) // 4
+    return [(answers["scalar"] == answers["avx512"] and size > 5_000_000,
+             f"8 bits: {size:,} scores for {len(prompts)} prompts are the same with the plain kernel"),
+            (memory < MAX_WEIGHTS_MEMORY, f"8 bits: peak memory {memory / 1e9:.2f} GB on short prompts")]  # fmt: skip
+
+
+def compare_text():
+    """Returns whether the program finds a text as likely as Hugging Face does, and how much 8 bits cost."""
+    reference = json.loads((REFERENCE / "text.json").read_text())
+    text = "".join(" ".join(map(str, piece)) + "\n" for piece in reference["tokens"])
+    ours, theirs = {}, {name: np.array(values) for name, values in reference.items() if name != "tokens"}
+    for bits in ("32", "8"):
+        result = subprocess.run([ROOT / "build/release/llm", MODEL, "likelihood", "--bits", bits], input=text,
+                                capture_output=True, text=True, check=True)  # fmt: skip
+        lines = np.array([[float(value) for value in line.split()] for line in result.stdout.splitlines()])
+        ours[bits] = lines[:, -theirs[bits].shape[1] :]  # Like llama.cpp, only the second half counts.
+        assert ours[bits].shape == theirs[bits].shape
+    perplexity = {name: float(np.exp(-values.mean())) for name, values in ours.items()}
+    worst = float(np.abs(ours["32"] - theirs["32"]).max())
+    change = perplexity["8"] / perplexity["32"]
+    ratio = float(np.abs(ours["8"] - theirs["8"]).mean() / np.abs(theirs["8 nudged"] - theirs["8"]).mean())
+    return [(worst < MAX_LIKELIHOOD_ERROR,
+             f"32 bits: each of {ours['32'].size:,} tokens is as likely as for Hugging Face, up to {worst:.1e}"),
+            (change < MAX_PERPLEXITY,
+             f"8 bits: perplexity {perplexity['8']:.3f} instead of {perplexity['32']:.3f}, {100 * (change - 1):+.2f}%"),
+            (0 < ratio < MAX_LIKELIHOOD_RATIO,
+             f"8 bits: differs from the reference {ratio:.2f}x as much as that does from itself")]  # fmt: skip
 
 
 def cache_ratio(folder):
@@ -89,7 +132,7 @@ def main():
         print("FAIL  no prompt is as long as the server allows: run export_reference.py real again")
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
         # The same run gives the answers and the memory, so neither can be measured on an easier case.
-        answers, seconds, memory = generate(prompts, count, "--scores", f"{folder}/")
+        answers, seconds, memory = generate(prompts, count, "--bits", "32", "--scores", f"{folder}/")
         for n, (case, answer, truth) in enumerate(zip(cases, answers, exact, strict=True)):
             ours = np.fromfile(f"{folder}/{n}", dtype="<f4").reshape(truth.shape)
             same = answer == case["greedy"]
@@ -108,6 +151,11 @@ def main():
     good = MIN_CACHE_RATIO < ratio < MAX_CACHE_RATIO
     ok &= good
     print(f"{'pass' if good else 'FAIL'}  long prompts in a row use {ratio:.2f}x the memory that the longest one needs")
+    with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
+        results = compare_kernels(cases, Path(folder))
+    for good, detail in results + compare_text():
+        ok &= good
+        print(f"{'pass' if good else 'FAIL'}  {detail}")
     print(f"{len(cases)} prompts in {seconds:.0f}s")
     sys.exit(not ok)
 

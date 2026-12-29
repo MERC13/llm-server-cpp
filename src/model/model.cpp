@@ -13,6 +13,8 @@
 namespace llm {
 namespace {
 
+constexpr auto kNotFinite = "the model's scores are not finite numbers";
+
 void Add(std::span<const float> x, std::span<float> total) {
   for (std::size_t i = 0; i < x.size(); ++i) total[i] += x[i];
 }
@@ -22,70 +24,87 @@ void AddToEach(std::span<const float> x, std::span<float> rows) {
   for (; !rows.empty(); rows = rows.subspan(x.size())) Add(x, rows.first(x.size()));
 }
 
-void MultiplyOnAllThreads(const Compute& compute, const Product& product) {
-  compute.workers.ForEach(product.matrix.size() / product.columns, [&](std::size_t first, std::size_t last) {
-    Multiply(compute.kernel, product, first, last);
-  });
-}
-
+// Calls `use` with the number and the weights of each row. Only one row at a time exists as floats, because the
+// largest tensor would take 544 MB.
 // Catches damage that leaves the file's structure intact, such as a download that was never finished
 // and is zeros from some point on. It can't catch changes that leave plausible numbers.
-void CheckValues(const std::string& name, std::span<const float> weights) {
-  if (!std::ranges::all_of(weights, [](float x) { return std::isfinite(x); })) {
-    throw std::runtime_error(name + " has values that are not finite numbers");
+void ReadRows(const std::string& name, const FileTensor& tensor, const std::function<void(std::size_t, std::span<const float>)>& use) {
+  Floats row(tensor.shape.back());
+  const std::size_t size = 2 * row.size();
+  bool all_zeros = true;
+  for (std::size_t n = 0; n < tensor.bytes.size() / size; ++n) {
+    WidenBf16(tensor.bytes.subspan(n * size, size), row);
+    if (!std::ranges::all_of(row, [](float x) { return std::isfinite(x); })) {
+      throw std::runtime_error(name + " has values that are not finite numbers");
+    }
+    all_zeros = all_zeros && std::ranges::all_of(row, [](float x) { return x == 0.0f; });
+    use(n, row);
   }
-  if (std::ranges::all_of(weights, [](float x) { return x == 0.0f; })) {
-    throw std::runtime_error(name + " is all zeros");
-  }
+  if (all_zeros) throw std::runtime_error(name + " is all zeros");
 }
 
 }  // namespace
 
-Model Model::Load(const std::filesystem::path& folder) {
+Model Model::Load(const std::filesystem::path& folder, WeightBits bits) {
   const MappedFile config(folder / "config.json");
   const MappedFile weights(folder / "model.safetensors");
   const std::string_view text(reinterpret_cast<const char*>(config.bytes().data()), config.bytes().size());
   // Without this, the whole file would be in memory next to the floats made from it.
-  return {ParseConfig(text), weights.bytes(), [&](std::span<const std::byte> part) { weights.Forget(part); }};
+  return {ParseConfig(text), weights.bytes(), bits, [&](std::span<const std::byte> part) { weights.Forget(part); }};
 }
 
-Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file,
+Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file, WeightBits bits,
              const std::function<void(std::span<const std::byte>)>& done_with)
     : config_(config) {
-  const std::map<std::string, FileTensor> tensors = ParseSafetensors(weight_file);
+  std::map<std::string, FileTensor> tensors = ParseSafetensors(weight_file);
+  // Also compares the sizes from config.json with the file, before any memory is set aside for them.
   const auto take = [&](const std::string& name, const std::vector<std::size_t>& shape) {
     const auto found = tensors.find(name);
     if (found == tensors.end()) throw std::runtime_error("the weight file has no " + name);
-    const FileTensor& tensor = found->second;
-    if (tensor.shape != shape) throw std::runtime_error(name + " does not have the shape config.json needs");
-    Floats& weights = weights_.emplace_back(tensor.bytes.size() / 2);
-    WidenBf16(tensor.bytes, weights);
-    CheckValues(name, weights);
+    if (found->second.shape != shape) throw std::runtime_error(name + " does not have the shape config.json needs");
+    return tensors.extract(found).mapped();
+  };
+  const auto read = [&](const std::string& name, const FileTensor& tensor, const auto& use) {
+    ReadRows(name, tensor, use);
     if (done_with) done_with(tensor.bytes);
-    return std::span<const float>(weights);
+  };
+  const auto floats = [&](const std::string& name, const std::vector<std::size_t>& shape) {
+    const FileTensor tensor = take(name, shape);
+    Floats weights(tensor.bytes.size() / 2);
+    read(name, tensor, [&](std::size_t n, std::span<const float> row) {
+      std::ranges::copy(row, std::span(weights).subspan(n * row.size()).begin());
+    });
+    return weights;
+  };
+  const auto matrix = [&](const std::string& name, const std::vector<std::size_t>& shape) -> Matrix {
+    if (bits == WeightBits::k32) return floats(name, shape);
+    const FileTensor tensor = take(name, shape);
+    EightBitMatrix weights(shape[0], shape[1]);
+    read(name, tensor, [&](std::size_t n, std::span<const float> row) { weights.SetRow(n, row); });
+    return weights;
   };
 
   const std::size_t hidden = config.hidden_size, kv = config.kv_size(), mlp = config.intermediate_size;
-  embeddings_ = take("model.embed_tokens.weight", {config.vocab_size, hidden});
-  final_norm_ = take("model.norm.weight", {hidden});
+  embeddings_ = matrix("model.embed_tokens.weight", {config.vocab_size, hidden});
+  final_norm_ = floats("model.norm.weight", {hidden});
   for (std::size_t n = 0; n < config.layers; ++n) {
     const std::string layer = "model.layers." + std::to_string(n) + ".";
     layers_.push_back({
-        .attention_norm = take(layer + "input_layernorm.weight", {hidden}),
-        .q = take(layer + "self_attn.q_proj.weight", {hidden, hidden}),
-        .q_bias = take(layer + "self_attn.q_proj.bias", {hidden}),
-        .k = take(layer + "self_attn.k_proj.weight", {kv, hidden}),
-        .k_bias = take(layer + "self_attn.k_proj.bias", {kv}),
-        .v = take(layer + "self_attn.v_proj.weight", {kv, hidden}),
-        .v_bias = take(layer + "self_attn.v_proj.bias", {kv}),
-        .attention_out = take(layer + "self_attn.o_proj.weight", {hidden, hidden}),
-        .mlp_norm = take(layer + "post_attention_layernorm.weight", {hidden}),
-        .gate = take(layer + "mlp.gate_proj.weight", {mlp, hidden}),
-        .up = take(layer + "mlp.up_proj.weight", {mlp, hidden}),
-        .mlp_out = take(layer + "mlp.down_proj.weight", {hidden, mlp}),
+        .attention_norm = floats(layer + "input_layernorm.weight", {hidden}),
+        .q = matrix(layer + "self_attn.q_proj.weight", {hidden, hidden}),
+        .q_bias = floats(layer + "self_attn.q_proj.bias", {hidden}),
+        .k = matrix(layer + "self_attn.k_proj.weight", {kv, hidden}),
+        .k_bias = floats(layer + "self_attn.k_proj.bias", {kv}),
+        .v = matrix(layer + "self_attn.v_proj.weight", {kv, hidden}),
+        .v_bias = floats(layer + "self_attn.v_proj.bias", {kv}),
+        .attention_out = matrix(layer + "self_attn.o_proj.weight", {hidden, hidden}),
+        .mlp_norm = floats(layer + "post_attention_layernorm.weight", {hidden}),
+        .gate = matrix(layer + "mlp.gate_proj.weight", {mlp, hidden}),
+        .up = matrix(layer + "mlp.up_proj.weight", {mlp, hidden}),
+        .mlp_out = matrix(layer + "mlp.down_proj.weight", {hidden, mlp}),
     });
   }
-  if (weights_.size() != tensors.size()) throw std::runtime_error("the weight file has tensors this model does not use");
+  if (!tensors.empty()) throw std::runtime_error("the weight file has tensors this model does not use");
 }
 
 void Model::CheckTokens(std::span<const int> tokens) const {
@@ -95,6 +114,31 @@ void Model::CheckTokens(std::span<const int> tokens) const {
       throw std::invalid_argument("token " + std::to_string(token) + " is not in the vocabulary");
     }
   }
+}
+
+void Model::Embed(int token, std::span<float> out) const {
+  const auto row = static_cast<std::size_t>(token);
+  if (const auto* rounded = std::get_if<EightBitMatrix>(&embeddings_)) return rounded->GetRow(row, out);
+  std::ranges::copy(std::span(std::get<Floats>(embeddings_)).subspan(row * out.size(), out.size()), out.begin());
+}
+
+Model::Inputs Model::Prepare(const Compute& compute, std::span<const float> values, std::size_t columns, EightBitInputs& rounded) const {
+  if (std::holds_alternative<Floats>(embeddings_)) return {.values = values, .columns = columns, .rounded = nullptr};
+  rounded.Set(values, columns, compute.workers);
+  return {.values = values, .columns = columns, .rounded = &rounded};
+}
+
+void Model::Multiply(const Compute& compute, const Matrix& matrix, const Inputs& inputs, std::span<float> outputs) {
+  if (const auto* rounded = std::get_if<EightBitMatrix>(&matrix)) {
+    return compute.workers.ForEach(rounded->strips(), [&](std::size_t first, std::size_t last) {
+      llm::Multiply(compute.kernel, *rounded, *inputs.rounded, outputs, first, last);
+    });
+  }
+  const Product product{
+      .matrix = std::get<Floats>(matrix), .inputs = inputs.values, .outputs = outputs, .columns = inputs.columns};
+  compute.workers.ForEach(product.matrix.size() / product.columns, [&](std::size_t first, std::size_t last) {
+    llm::Multiply(compute.kernel, product, first, last);
+  });
 }
 
 std::vector<float> Model::Forward(std::span<const int> tokens, KvCache& cache, const Compute& compute) const {
@@ -120,8 +164,8 @@ void Model::Forward(std::span<const Piece> pieces, const Compute& compute, std::
     for (const int token : piece.tokens) {
       places.push_back({.cache = piece.cache, .position = position, .rotation = RotationAt(position)});
       ++position;
-      const auto embedding = embeddings_.subspan(static_cast<std::size_t>(token) * hidden, hidden);
-      x.insert(x.end(), embedding.begin(), embedding.end());
+      x.resize(x.size() + hidden);
+      Embed(token, std::span(x).last(hidden));
     }
   }
   RunLayers(x, places, compute);
@@ -138,7 +182,8 @@ void Model::Forward(std::span<const Piece> pieces, const Compute& compute, std::
   scores.resize(last.size() / hidden * config_.vocab_size);
   if (last.empty()) return;
   // This model reuses its embeddings as the output layer.
-  MultiplyOnAllThreads(compute, {.matrix = embeddings_, .inputs = last, .outputs = scores, .columns = hidden});
+  EightBitInputs rounded;
+  Multiply(compute, embeddings_, Prepare(compute, last, hidden, rounded), scores);
 }
 
 void Model::RunLayers(std::span<float> x, std::span<const Place> places, const Compute& compute) const {
@@ -179,9 +224,10 @@ Model::Rotation Model::RotationAt(std::size_t position) const {
 void Model::Attention(std::size_t layer, std::span<const Place> places, const Compute& compute, Scratch& scratch) const {
   const Layer& weights = layers_[layer];
   const std::size_t hidden = config_.hidden_size, size = config_.head_size, tokens = places.size();
-  const auto project = [&](std::span<const float> matrix, std::span<const float> bias, Floats& y) {
+  const Inputs normed = Prepare(compute, scratch.normed, hidden, scratch.rounded);
+  const auto project = [&](const Matrix& matrix, std::span<const float> bias, Floats& y) {
     y.resize(tokens * bias.size());
-    MultiplyOnAllThreads(compute, {.matrix = matrix, .inputs = scratch.normed, .outputs = y, .columns = hidden});
+    Multiply(compute, matrix, normed, y);
     AddToEach(bias, y);
   };
   const auto rotate = [&](std::span<float> heads) {
@@ -225,13 +271,13 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
       scores.resize(together * length);
       const std::span<const float> queries = std::span(scratch.queries).subspan(item * size, together * size);
       for (std::size_t start = 0; start < length; start += KvBlock::kTokens) {
-        Multiply(compute.kernel,
-                 {.matrix = place.cache->Keys(layer, head, start),
-                  .inputs = queries,
-                  .outputs = std::span(scores).subspan(start),
-                  .columns = size,
-                  .output_step = length},
-                 0, std::min(KvBlock::kTokens, length - start));
+        llm::Multiply(compute.kernel,
+                      {.matrix = place.cache->Keys(layer, head, start),
+                       .inputs = queries,
+                       .outputs = std::span(scores).subspan(start),
+                       .columns = size,
+                       .output_step = length},
+                      0, std::min(KvBlock::kTokens, length - start));
       }
       for (float& score : scores) score *= scale;
       for (std::size_t n = 0; n < together; ++n) Softmax(std::span(scores).subspan(n * length, length));
@@ -246,23 +292,22 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
       item += together;
     }
   });
-  MultiplyOnAllThreads(compute,
-                       {.matrix = weights.attention_out, .inputs = mixed, .outputs = scratch.change, .columns = hidden});
+  Multiply(compute, weights.attention_out, Prepare(compute, mixed, hidden, scratch.rounded), scratch.change);
 }
 
 void Model::Mlp(const Layer& layer, const Compute& compute, Scratch& scratch) const {
   const std::size_t hidden = config_.hidden_size, size = config_.intermediate_size;
-  const std::span<const float> x = scratch.normed;
+  const Inputs normed = Prepare(compute, scratch.normed, hidden, scratch.rounded);
   Floats &gate = scratch.gate, &up = scratch.up;
-  gate.resize(x.size() / hidden * size);
+  gate.resize(scratch.normed.size() / hidden * size);
   up.resize(gate.size());
-  MultiplyOnAllThreads(compute, {.matrix = layer.gate, .inputs = x, .outputs = gate, .columns = hidden});
-  MultiplyOnAllThreads(compute, {.matrix = layer.up, .inputs = x, .outputs = up, .columns = hidden});
+  Multiply(compute, layer.gate, normed, gate);
+  Multiply(compute, layer.up, normed, up);
   // The SiLU function, x / (1 + e^-x), decides how much of each value passes.
   compute.workers.ForEach(up.size(), [&](std::size_t first, std::size_t last) {
     for (std::size_t i = first; i < last; ++i) up[i] *= gate[i] / (1.0f + std::exp(-gate[i]));
   });
-  MultiplyOnAllThreads(compute, {.matrix = layer.mlp_out, .inputs = up, .outputs = scratch.change, .columns = size});
+  Multiply(compute, layer.mlp_out, Prepare(compute, up, size, scratch.rounded), scratch.change);
 }
 
 void CheckLength(const ModelConfig& config, std::size_t prompt, std::size_t count) {
@@ -275,9 +320,49 @@ void CheckLength(const ModelConfig& config, std::size_t prompt, std::size_t coun
   }
 }
 
+std::vector<std::vector<double>> LogLikelihoods(const Model& model, const std::vector<std::vector<int>>& texts, const Compute& compute) {
+  if (compute.block == 0) throw std::invalid_argument("a block needs at least one text, not 0");
+  for (const std::vector<int>& text : texts) model.CheckTokens(text);
+  std::vector<std::vector<double>> likelihoods(texts.size());
+  std::vector<float> scores;
+  for (std::size_t first = 0; first < texts.size(); first += compute.block) {
+    const std::size_t last = std::min(first + compute.block, texts.size());
+    std::vector<KvCache> caches;
+    std::size_t longest = 0;
+    for (std::size_t n = first; n < last; ++n) {
+      caches.emplace_back(model.config(), texts[n].size());
+      longest = std::max(longest, texts[n].size());
+    }
+    for (std::size_t position = 1; position < longest; ++position) {
+      std::vector<std::size_t> unfinished;
+      std::vector<Piece> pieces;
+      for (std::size_t n = first; n < last; ++n) {
+        if (position >= texts[n].size()) continue;
+        unfinished.push_back(n);
+        pieces.push_back({.tokens = std::span(texts[n]).subspan(position - 1, 1), .cache = &caches[n - first], .wants_scores = true});
+      }
+      model.Forward(pieces, compute, scores);
+      const std::size_t size = model.config().vocab_size;
+      compute.workers.ForEach(unfinished.size(), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+          const std::span<const float> all = std::span(scores).subspan(i * size, size);
+          const double chosen = all[static_cast<std::size_t>(texts[unfinished[i]][position])];
+          double total = 0.0;
+          for (const float score : all) total += std::exp(score - chosen);
+          likelihoods[unfinished[i]].push_back(-std::log(total));
+        }
+      });
+    }
+  }
+  for (const std::vector<double>& text : likelihoods) {
+    if (!std::ranges::all_of(text, [](double x) { return std::isfinite(x); })) throw std::runtime_error(kNotFinite);
+  }
+  return likelihoods;
+}
+
 int Likeliest(std::span<const float> scores) {
   const auto best = std::max_element(scores.begin(), scores.end());
-  if (!std::isfinite(*best)) throw std::runtime_error("the model's scores are not finite numbers");
+  if (!std::isfinite(*best)) throw std::runtime_error(kNotFinite);
   return static_cast<int>(best - scores.begin());
 }
 

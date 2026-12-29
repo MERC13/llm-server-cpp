@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "kernels/kernels.h"
+#include "model/model.h"
 #include "tiny_model.h"
 
 namespace {
@@ -22,9 +23,10 @@ struct Result {
   std::string error;
 };
 
-// Adds "--threads 2" to a full command, because more would only slow this tiny model down.
+// Adds "--threads 2" to a full command, because more would only slow this tiny model down, and "--bits 32",
+// because most expected answers come from the original weights.
 Result RunProgram(std::vector<std::string> arguments, const std::string& input) {
-  if (arguments.size() >= 2) arguments.insert(arguments.begin() + 2, {"--threads", "2"});
+  if (arguments.size() >= 2) arguments.insert(arguments.begin() + 2, {"--threads", "2", "--bits", "32"});
   std::istringstream in(input);
   std::ostringstream out, error;
   std::vector<const char*> argv = {"llm"};
@@ -68,6 +70,47 @@ TEST(Cli, OptionsDoNotChangeTheAnswer) {
   }
 }
 
+TEST(Cli, RoundsTheWeightsTo8BitsUnlessToldOtherwise) {
+  const std::string model = kTinyModel.string();
+  const std::string exact = Join(ExpectedAnswers()["greedy"]) + "\n", rounded = Join(ExpectedEightBitAnswers()["greedy"]) + "\n";
+  ASSERT_NE(exact, rounded);
+  for (const auto& [options, expected] : std::vector<std::pair<std::vector<const char*>, std::string>>{
+           {{}, rounded}, {{"--bits", "8"}, rounded}, {{"--bits", "32"}, exact}}) {
+    std::vector<const char*> command = {"llm", model.c_str(), "32", "--threads", "2"};
+    command.insert(command.end(), options.begin(), options.end());
+    std::istringstream in(Join(ExpectedAnswers()["prompt"]));
+    std::ostringstream out, error;
+    EXPECT_EQ(llm::RunCli(command, in, out, error), 0) << error.str();
+    EXPECT_EQ(out.str(), expected);
+  }
+}
+
+TEST(Cli, PrintsHowLikelyEachTokenOfATextIs) {
+  const std::vector<std::vector<int>> texts = {{5, 9, 2}, {7}, {40, 0, 12, 7}};
+  std::string input;
+  for (const std::vector<int>& text : texts) input += Join(text) + "\n";
+
+  const Result result = RunProgram({kTinyModel.string(), "likelihood"}, input);
+
+  EXPECT_EQ(result.error, "");
+  EXPECT_EQ(result.code, 0);
+  llm::Workers workers(2);
+  const auto expected = llm::LogLikelihoods(llm::Model::Load(kTinyModel), texts, {.workers = workers});
+  std::istringstream lines(result.out);
+  std::string line;
+  for (const std::vector<double>& likelihoods : expected) {
+    ASSERT_TRUE(std::getline(lines, line));
+    std::istringstream numbers(line);
+    for (const double likelihood : likelihoods) {
+      double found{};
+      ASSERT_TRUE(numbers >> found);
+      EXPECT_NEAR(found, likelihood, 1e-8);
+    }
+    EXPECT_FALSE(numbers >> line);
+  }
+  EXPECT_FALSE(std::getline(lines, line));
+}
+
 TEST(Cli, AcceptsTheMostThreadsAndTheDefault) {
   const Result result = RunProgram({kTinyModel.string(), "1", "--threads", "256"}, "1");
   EXPECT_EQ(result.code, 0) << result.error;
@@ -84,7 +127,7 @@ TEST(Cli, ReportsTimesWhenAsked) {
 
   EXPECT_EQ(result.code, 0);
   const std::string time = "([0-9.e-]+)";
-  const std::regex expected("threads=2 block=48 load_seconds=" + time + "\n" +
+  const std::regex expected("threads=2 block=96 load_seconds=" + time + "\n" +
                             "prompt_tokens=4 first_token_seconds=" + time + " tokens=3 last_token_seconds=" + time +
                             "\nprompt_tokens=1 first_token_seconds=" + time + " tokens=3 last_token_seconds=" + time +
                             "\n");
@@ -147,7 +190,7 @@ TEST(Cli, ExplainsMistakes) {
   EXPECT_EQ(RunProgram({model}, "1").code, 2);
   for (const std::vector<std::string>& options : std::vector<std::vector<std::string>>{
            {"extra"}, {"--unknown"}, {"--threads"}, {"--threads", "0"}, {"--threads", "257"}, {"--threads", "x"},
-           {"--block", "0"}, {"--kernel", "gpu"}, {"--stats", "extra"}}) {
+           {"--block", "0"}, {"--kernel", "gpu"}, {"--stats", "extra"}, {"--bits", "16"}, {"--bits"}}) {
     std::vector<std::string> arguments = {model, "1"};
     arguments.insert(arguments.end(), options.begin(), options.end());
     const Result result = RunProgram(arguments, "1");
@@ -156,6 +199,8 @@ TEST(Cli, ExplainsMistakes) {
     EXPECT_EQ(result.out, "");
   }
   EXPECT_NE(RunProgram({model, "1", "--scores", ""}, "1").error.find("--scores needs a value"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "likelihood", "--scores", "x"}, "1 2").error.find("--scores"), std::string::npos);
+  EXPECT_NE(RunProgram({model, "likelihood"}, "").error.find("no prompts"), std::string::npos);
   EXPECT_NE(RunProgram({model, "1"}, "").error.find("no prompts"), std::string::npos);
   EXPECT_NE(RunProgram({model, "0"}, "1").error.find("0 tokens"), std::string::npos);
   EXPECT_NE(RunProgram({"/nowhere", "1"}, "1").error.find("/nowhere"), std::string::npos);

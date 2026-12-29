@@ -3,7 +3,9 @@
 
   .venv/bin/python scripts/export_reference.py tiny   writes tests/data/tiny (committed)
   .venv/bin/python scripts/export_reference.py chat   adds a tokenizer and chats to it (committed)
+  .venv/bin/python scripts/export_reference.py eight  adds the answers with 8-bit weights to it (committed)
   .venv/bin/python scripts/export_reference.py real   writes models/reference (about 300 MB)
+  .venv/bin/python scripts/export_reference.py text   adds how likely the model finds a text, with 32 and 8 bits
 
 The reference is a 64-bit run, so its rounding error is negligible next to any 32-bit run. The
 normal 32-bit run is compared with it too, which shows how much error 32-bit math has anyway.
@@ -14,6 +16,7 @@ import json
 import random
 import sys
 import unicodedata
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -132,6 +135,36 @@ def export_tiny(seed=0):
     (TINY / "expected.json").write_text(json.dumps(expected) + "\n")
     print(f"tiny, seed {seed}: largest logit {np.abs(exact).max():.2f}, 32-bit error {error:.2e}")
     print("greedy:", expected["greedy"])
+
+
+def round_to_8_bits(x):
+    """Every 32 neighbours in a row become whole numbers from -127 to 127 times a scale that they share."""
+    padded = torch.nn.functional.pad(x, (0, -x.shape[-1] % 32)).unflatten(-1, (-1, 32))
+    largest = padded.abs().amax(-1, keepdim=True)
+    numbers = torch.where(largest > 0, 127 * padded / largest, 0).round()  # Halves go to the even number.
+    return (numbers * largest / 127).flatten(-2)[..., : x.shape[-1]]
+
+
+def use_8_bits(model):
+    """Rounds every matrix, and also what it's multiplied with, inside Hugging Face's own model."""
+    for module in model.modules():
+        if isinstance(module, (torch.nn.Linear, torch.nn.Embedding)):
+            module.weight = torch.nn.Parameter(round_to_8_bits(module.weight), requires_grad=False)
+        if isinstance(module, torch.nn.Linear):
+            module.register_forward_pre_hook(lambda _, inputs: (round_to_8_bits(inputs[0]),))
+    return model
+
+
+def export_eight():
+    """The same questions as in expected.json, answered with 8-bit weights and 64-bit math for the rest."""
+    questions = json.loads((TINY / "expected.json").read_text())
+    exact = np.array(questions["logits"])
+    model = use_8_bits(load(TINY, 64))
+    logits = all_logits(model, questions["tokens"])
+    answers = {"logits": logits.tolist(), "greedy": greedy(model, questions["prompt"])}
+    (TINY / "eight_bit.json").write_text(json.dumps(answers) + "\n")
+    print(f"8-bit weights change the logits by up to {np.abs(logits - exact).max():.2e}")
+    print("greedy:", answers["greedy"], "the same" if answers["greedy"] == questions["greedy"] else "different")
 
 
 # Characters whose bytes are separate tokens, so an answer can stop in the middle of one.
@@ -273,7 +306,40 @@ def export_real():
     (REFERENCE / "cases.json").write_text(json.dumps(cases, indent=1) + "\n")
 
 
+TEXT = ROOT / "models/text/wikitext-2-raw-v1.zip"
+CHUNK, CHUNKS, EVERY = 512, 48, 11  # Tokens in each piece of the text, and which pieces to use: every 11th.
+
+
+@torch.inference_mode()
+def export_text():
+    """Like llama.cpp's perplexity, this scores the second half of each piece, given everything before it there."""
+    with zipfile.ZipFile(TEXT) as archive:
+        text = archive.read("wikitext-2-raw/wiki.test.raw").decode()
+    tokens = Tokenizer.from_file(str(MODEL / "tokenizer.json")).encode(text, add_special_tokens=False).ids
+    pieces = [tokens[start : start + CHUNK] for start in range(0, len(tokens) - CHUNK, CHUNK * EVERY)][:CHUNKS]
+    assert len(pieces) == CHUNKS
+    found = {"tokens": pieces}
+    # The third run starts from values that differ by about as much as a rounding error. Rounding to 8 bits makes
+    # that grow, so this shows how much two correct versions can differ.
+    for name in ("32", "8", "8 nudged"):
+        model = load(MODEL, 32)
+        if name != "32":
+            use_8_bits(model)
+        if name == "8 nudged":
+            torch.manual_seed(1)
+            model.model.embed_tokens.register_forward_hook(lambda _, inputs, x: x * (1 + 1e-7 * torch.randn_like(x)))
+        found[name] = likelihoods = []
+        for piece in pieces:
+            logits = model(torch.tensor([piece[:-1]]), logits_to_keep=CHUNK // 2 - 1).logits[0].double()
+            chosen = torch.tensor(piece[CHUNK // 2 + 1 :])
+            likelihoods.append(logits.log_softmax(-1).gather(-1, chosen[:, None])[:, 0].tolist())
+        print(f"{name} bits: perplexity {np.exp(-np.mean(likelihoods)):.4f} on {np.size(likelihoods):,} tokens")
+        del model, logits
+        gc.collect()
+    (REFERENCE / "text.json").write_text(json.dumps(found) + "\n")
+
+
 if __name__ == "__main__":
-    if sys.argv[1] != "real":
+    if sys.argv[1] not in ("real", "text"):
         torch.set_num_threads(1)  # More only slow the tiny model down.
-    {"tiny": export_tiny, "chat": export_chat, "real": export_real}[sys.argv[1]]()
+    {"tiny": export_tiny, "chat": export_chat, "eight": export_eight, "real": export_real, "text": export_text}[sys.argv[1]]()

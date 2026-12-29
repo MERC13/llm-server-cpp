@@ -29,7 +29,8 @@ using Floats = std::vector<float, CacheAligned<float>>;  // For everything that 
 
 float Dot(const float* a, const float* b, std::size_t size);
 
-// Versions of the matrix multiplication. The scalar one is the reference for the other.
+// Versions of the matrix multiplication. The scalar one is the reference for the other, and both give exactly the
+// same results.
 enum class Kernel : std::uint8_t { kScalar, kAvx512 };
 std::map<std::string, Kernel> SupportedKernels();  // The ones this processor can run, by name.
 Kernel BestKernel();

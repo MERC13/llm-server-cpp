@@ -68,7 +68,8 @@ void MultiplyRows(const Product& p, std::size_t row) {
   }
 }
 
-bool HasAvx512() { return __builtin_cpu_supports("avx512f"); }
+// The kernel for 8-bit numbers also needs VNNI, a later addition.
+bool HasAvx512() { return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vnni"); }
 
 }  // namespace
 

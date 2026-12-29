@@ -19,6 +19,11 @@ inline nlohmann::json ExpectedAnswers() {
   return nlohmann::json::parse(ReadFile(kTinyModel / "expected.json"));
 }
 
+// The answers to the same questions when the weights are rounded to 8 bits.
+inline nlohmann::json ExpectedEightBitAnswers() {
+  return nlohmann::json::parse(ReadFile(kTinyModel / "eight_bit.json"));
+}
+
 // Hugging Face's tokens for some texts, and its answers to some chats. Some chats have no answer because
 // their prompt already fills all the space.
 inline nlohmann::json ExpectedTexts() { return nlohmann::json::parse(ReadFile(kTinyModel / "chats.json"))["texts"]; }

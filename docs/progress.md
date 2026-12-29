@@ -64,6 +64,8 @@
 | 2026-12-28 | Set aside memory for a whole answer before it starts. 16 run, 64 wait, and the rest are told that the server is busy. The alternative was to start everyone and pause someone when memory runs out. | Predictable: no answer that has started can run out of memory. Costs memory that is set aside but not used. |
 | 2026-12-28 | Text stays in memory after an answer is done, until the space is needed. What wasn't used for the longest time goes first. The alternative was to forget it when the last agent that uses it is done. | An agent that comes back gets its next answer at once. Costs memory: the server stays near its limit even when nobody asks for anything. |
 | 2026-12-28 | One request can use at most a quarter of the memory, 8,256 tokens for its prompt and answer. The alternative was all of it. | No single request can make everyone else wait until it's done. Costs the longest chats, which get an error. |
+| 2026-12-28 | 8-bit weights: every 32 weights in a row share a scale. The alternative was one scale for a whole row. | More accurate, and close to llama.cpp's 8-bit format, so milestone 4 is a fair comparison. Costs 12% more memory for the scales. |
+| 2026-12-28 | The word table is 8-bit too. The alternative was to keep it exact. | Every token reads all of it, and it's 28% of the weights. Costs some accuracy. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.

@@ -34,8 +34,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         std::abort();  // The real program would give back memory that isn't part of the file.
       }
     };
-    const llm::Model model(config, file, done_with);
     static llm::Workers workers(1);
+    // The last byte of the weights picks the format, so the fuzzer can reach both.
+    const auto bits = size != 0 && data[size - 1] % 2 == 0 ? llm::WeightBits::k8 : llm::WeightBits::k32;
+    const llm::Model model(config, file, bits, done_with);
     llm::Generate(model, std::vector<int>{1}, 1, {.workers = workers}, [](int, std::span<const float>) { return true; });
   } catch (const std::runtime_error&) {
     // A clear error is the right answer for a damaged file.

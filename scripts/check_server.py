@@ -25,7 +25,7 @@ from transformers import AutoTokenizer
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = ROOT / "models/qwen2.5-0.5b-instruct"
 COUNT = 32  # Tokens for each answer.
-MAX_MEMORY = 3e9
+MAX_MEMORY = 1.7e9
 MIN_CHARACTERS = 5_000_000  # Less text than this means that some of it wasn't found.
 PIECE = 30_000  # Characters in one request, which is close to the most bytes if each one takes four.
 REPEATS = 3  # The fastest of these counts, because other programs can only slow one down.

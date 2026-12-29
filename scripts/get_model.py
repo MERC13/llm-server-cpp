@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download the model and check it against known checksums. Run from anywhere.
+"""Download the model, and the text that its quality is measured on, and check them against known checksums.
 
   scripts/get_model.py            downloads what is missing
   scripts/get_model.py --verify   also checks the files that are already there
@@ -23,6 +23,10 @@ CHECKSUMS = {
     "tokenizer.json": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
     "tokenizer_config.json": "5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583",
 }
+# WikiText-2, parts of Wikipedia articles that llama.cpp's perplexity is usually measured on too.
+TEXT_FOLDER = FOLDER.parent / "text"
+TEXT_SOURCE = "https://huggingface.co/datasets/ggml-org/ci/resolve/927b3642933080f1b0e811e2f916e14c292992f9/"
+TEXT_CHECKSUMS = {"wikitext-2-raw-v1.zip": "ef7edb566e3e2b2d31b29c1fdb0c89a4cc683597484c3dc2517919c615435a11"}
 
 
 def checksum(path):
@@ -58,8 +62,10 @@ def get(name, source, folder, expected, verify=False):
 
 
 def main():
-    errors = [get(name, SOURCE, FOLDER, expected, "--verify" in sys.argv) for name, expected in CHECKSUMS.items()]
-    print("\n".join(filter(None, errors)) or f"all {len(CHECKSUMS)} files are in {FOLDER}")
+    errors = [get(name, source, folder, expected, "--verify" in sys.argv)
+              for folder, source, checksums in ((FOLDER, SOURCE, CHECKSUMS), (TEXT_FOLDER, TEXT_SOURCE, TEXT_CHECKSUMS))
+              for name, expected in checksums.items()]  # fmt: skip
+    print("\n".join(filter(None, errors)) or f"all {len(errors)} files are in {FOLDER.parent}")
     sys.exit(any(errors))
 
 
