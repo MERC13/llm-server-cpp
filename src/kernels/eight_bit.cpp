@@ -14,7 +14,7 @@ namespace llm {
 namespace {
 
 constexpr std::size_t kStripRows = EightBitMatrix::kStripRows;
-constexpr std::int32_t kAdded = 128;  // To every number in a matrix.
+constexpr std::int32_t kAdded = 128;  // To every number in a matrix. In 8 bits, that only flips the highest one.
 
 // Rounds up to 32 values to whole numbers from -127 to 127 and returns their scale. An infinite value or NaN
 // makes the scale infinite or NaN, so nothing that is computed with it looks usable.
@@ -24,11 +24,12 @@ float Round(std::span<const float> values, std::array<std::int8_t, kSharingScale
   for (const float value : values) bits = std::max(bits, std::bit_cast<std::uint32_t>(std::abs(value)));
   const auto largest = std::bit_cast<float>(bits);
   numbers = {};
-  if (!(largest > 0.0f && 127.0f * largest <= std::numeric_limits<float>::max())) return 127.0f * largest;
+  if (const float product = 127.0f * largest; !std::isfinite(product)) return product;
   for (std::size_t i = 0; i < values.size(); ++i) {
     // Multiplying first is exact for weights from the file, so one in the middle between two numbers always goes
     // to the even one. Floats around 1.5 x 2^23 have no room for digits after the point, so adding that number
     // rounds, and the lowest bits then hold the result. Unlike std::lrint, this can be done for 16 values at once.
+    // If all values are zero, this gives NaN, but the scale is zero then, so the numbers don't matter.
     numbers[i] = static_cast<std::int8_t>(std::bit_cast<std::int32_t>(127.0f * values[i] / largest + 12582912.0f));
   }
   return largest / 127.0f;
@@ -88,7 +89,7 @@ void EightBitMatrix::SetRow(std::size_t row, std::span<const float> values) {
     const std::size_t lane = row % kStripRows, start = t * kSharingScale;
     tile.scales[lane] = Round(values.subspan(start, std::min(kSharingScale, columns_ - start)), numbers);
     for (std::size_t i = 0; i < kSharingScale; ++i) {
-      tile.numbers[i / 4][lane][i % 4] = static_cast<std::uint8_t>(numbers[i] + kAdded);
+      tile.numbers[i / 4][lane][i % 4] = static_cast<std::uint8_t>(numbers[i] ^ kAdded);
     }
   }
 }

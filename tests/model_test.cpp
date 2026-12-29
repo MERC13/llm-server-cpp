@@ -218,9 +218,7 @@ TEST(Model, FindsATextAsLikelyNextToOthersAsAlone) {
     alone.push_back(llm::LogLikelihoods(model, {text}, {.workers = workers})[0]);
     EXPECT_EQ(alone.back().size(), text.size() - 1);
   }
-  for (const std::size_t block : {1, 2, 3, 48}) {
-    EXPECT_EQ(llm::LogLikelihoods(model, texts, {.workers = workers, .block = block}), alone) << block;
-  }
+  EXPECT_EQ(llm::LogLikelihoods(model, texts, {.workers = workers}), alone);
   const auto fails_for = [&](const std::vector<int>& text) {
     EXPECT_THROW(llm::LogLikelihoods(model, {{1, 2}, text}, {.workers = workers}), std::invalid_argument);
   };
@@ -229,7 +227,6 @@ TEST(Model, FindsATextAsLikelyNextToOthersAsAlone) {
   fails_for({1, -1});
   EXPECT_EQ(llm::LogLikelihoods(model, {std::vector<int>(64, 1)}, {.workers = workers})[0].size(), 63u);
   EXPECT_THROW(llm::LogLikelihoods(model, {std::vector<int>(65, 1)}, {.workers = workers}), std::length_error);
-  EXPECT_THROW(llm::LogLikelihoods(model, texts, {.workers = workers, .block = 0}), std::invalid_argument);
 }
 
 TEST(Model, StopsGeneratingWhenToldTo) {

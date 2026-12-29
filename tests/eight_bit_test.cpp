@@ -220,6 +220,17 @@ TEST(EightBit, UnusableInputsGiveUnusableResults) {
   }
 }
 
+// 127 times the largest value has to fit in a float. Just below that limit, everything still works.
+TEST(EightBit, TheLargestUsableNumber) {
+  const float largest = std::nextafter(std::numeric_limits<float>::max() / 127.0f, 0.0f);
+  std::vector<float> values(32, largest);
+  values[1] = -largest;
+  const std::vector<float> found = Row(MakeMatrix(values, 32), 0, 32);
+  EXPECT_FLOAT_EQ(found[0], largest);
+  EXPECT_FLOAT_EQ(found[1], -largest);
+  EXPECT_FALSE(std::isfinite(Row(MakeMatrix(std::vector<float>(32, largest * 1.01f), 32), 0, 32)[0]));
+}
+
 // Dividing by the largest value fails if that is zero, and is less exact if it's close to zero.
 TEST(EightBit, NumbersCloseToZeroAreHarmless) {
   for (const float tiny : {0.0f, std::numeric_limits<float>::denorm_min(), std::numeric_limits<float>::min()}) {

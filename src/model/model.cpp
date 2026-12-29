@@ -321,38 +321,33 @@ void CheckLength(const ModelConfig& config, std::size_t prompt, std::size_t coun
 }
 
 std::vector<std::vector<double>> LogLikelihoods(const Model& model, const std::vector<std::vector<int>>& texts, const Compute& compute) {
-  if (compute.block == 0) throw std::invalid_argument("a block needs at least one text, not 0");
-  for (const std::vector<int>& text : texts) model.CheckTokens(text);
+  std::vector<KvCache> caches;
+  for (const std::vector<int>& text : texts) {
+    model.CheckTokens(text);
+    caches.emplace_back(model.config(), text.size());
+  }
   std::vector<std::vector<double>> likelihoods(texts.size());
   std::vector<float> scores;
-  for (std::size_t first = 0; first < texts.size(); first += compute.block) {
-    const std::size_t last = std::min(first + compute.block, texts.size());
-    std::vector<KvCache> caches;
-    std::size_t longest = 0;
-    for (std::size_t n = first; n < last; ++n) {
-      caches.emplace_back(model.config(), texts[n].size());
-      longest = std::max(longest, texts[n].size());
+  for (std::size_t position = 1;; ++position) {
+    std::vector<std::size_t> unfinished;
+    std::vector<Piece> pieces;
+    for (std::size_t n = 0; n < texts.size(); ++n) {
+      if (position >= texts[n].size()) continue;
+      unfinished.push_back(n);
+      pieces.push_back({.tokens = std::span(texts[n]).subspan(position - 1, 1), .cache = &caches[n], .wants_scores = true});
     }
-    for (std::size_t position = 1; position < longest; ++position) {
-      std::vector<std::size_t> unfinished;
-      std::vector<Piece> pieces;
-      for (std::size_t n = first; n < last; ++n) {
-        if (position >= texts[n].size()) continue;
-        unfinished.push_back(n);
-        pieces.push_back({.tokens = std::span(texts[n]).subspan(position - 1, 1), .cache = &caches[n - first], .wants_scores = true});
+    if (pieces.empty()) break;
+    model.Forward(pieces, compute, scores);
+    const std::size_t size = model.config().vocab_size;
+    compute.workers.ForEach(unfinished.size(), [&](std::size_t first, std::size_t last) {
+      for (std::size_t i = first; i < last; ++i) {
+        const std::span<const float> all = std::span(scores).subspan(i * size, size);
+        const double chosen = all[static_cast<std::size_t>(texts[unfinished[i]][position])];
+        double total = 0.0;
+        for (const float score : all) total += std::exp(score - chosen);
+        likelihoods[unfinished[i]].push_back(-std::log(total));
       }
-      model.Forward(pieces, compute, scores);
-      const std::size_t size = model.config().vocab_size;
-      compute.workers.ForEach(unfinished.size(), [&](std::size_t begin, std::size_t end) {
-        for (std::size_t i = begin; i < end; ++i) {
-          const std::span<const float> all = std::span(scores).subspan(i * size, size);
-          const double chosen = all[static_cast<std::size_t>(texts[unfinished[i]][position])];
-          double total = 0.0;
-          for (const float score : all) total += std::exp(score - chosen);
-          likelihoods[unfinished[i]].push_back(-std::log(total));
-        }
-      });
-    }
+    });
   }
   for (const std::vector<double>& text : likelihoods) {
     if (!std::ranges::all_of(text, [](double x) { return std::isfinite(x); })) throw std::runtime_error(kNotFinite);

@@ -130,7 +130,7 @@ void Generate(const Model& model, std::span<const int> prompt, std::size_t count
               const std::function<bool(int token, std::span<const float> scores)>& on_token);
 
 // Returns the natural logarithm of the probability that the model gives each token of each text, except for the
-// first ones. compute.block texts go through the model side by side, one token of each at a time.
+// first ones. All texts go through the model side by side, one token of each at a time, so all need memory at once.
 std::vector<std::vector<double>> LogLikelihoods(const Model& model, const std::vector<std::vector<int>>& texts, const Compute& compute);
 
 }  // namespace llm
