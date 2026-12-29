@@ -233,8 +233,8 @@ TEST(MappedFile, GivesBackMemoryButCanStillBeRead) {
   std::string contents;
   for (int n = 0; n < 40; ++n) contents += MakeContents(n);
   path.Write(contents);
-  // When memory is short, the system also takes pages back on its own. That gives wrong sizes now and then, so try
-  // again. A mapping that gives back the wrong part never has the right ones.
+  // When memory is short, the system also takes pages back on its own. So if less is in memory than expected, try
+  // again. More than expected is always a mistake.
   std::vector<std::size_t> found;
   const std::size_t pages = (contents.size() + 4095) / 4096;
   const std::vector<std::size_t> expected = {pages * 4096, (pages - 26) * 4096, 0};
@@ -251,6 +251,7 @@ TEST(MappedFile, GivesBackMemoryButCanStillBeRead) {
 
     file.Forget(file.bytes());
     found.push_back(InMemory(path.get()));
+    for (std::size_t i = 0; i < expected.size(); ++i) ASSERT_LE(found[i], expected[i]) << i;
   }
   EXPECT_EQ(found, expected);
 }
