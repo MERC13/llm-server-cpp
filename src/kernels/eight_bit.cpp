@@ -129,19 +129,19 @@ void Multiply(Kernel kernel, const EightBitMatrix& matrix, const EightBitInputs&
           outputs[n * matrix.rows() + first_row + row] = Dot(tiles, row, inputs.Input(n));
         }
       }
-      continue;
-    }
-    for (std::size_t n = 0; n < inputs.size(); n += 8) {
-      float* out = &outputs[n * matrix.rows() + first_row];
-      switch (inputs.size() - n) {
-        case 1: MultiplyStrip<1>(tiles, inputs, n, out, matrix.rows(), rows); break;
-        case 2: MultiplyStrip<2>(tiles, inputs, n, out, matrix.rows(), rows); break;
-        case 3: MultiplyStrip<3>(tiles, inputs, n, out, matrix.rows(), rows); break;
-        case 4: MultiplyStrip<4>(tiles, inputs, n, out, matrix.rows(), rows); break;
-        case 5: MultiplyStrip<5>(tiles, inputs, n, out, matrix.rows(), rows); break;
-        case 6: MultiplyStrip<6>(tiles, inputs, n, out, matrix.rows(), rows); break;
-        case 7: MultiplyStrip<7>(tiles, inputs, n, out, matrix.rows(), rows); break;
-        default: MultiplyStrip<8>(tiles, inputs, n, out, matrix.rows(), rows);
+    } else {
+      for (std::size_t n = 0; n < inputs.size(); n += 8) {
+        float* out = &outputs[n * matrix.rows() + first_row];
+        switch (inputs.size() - n) {
+          case 1: MultiplyStrip<1>(tiles, inputs, n, out, matrix.rows(), rows); break;
+          case 2: MultiplyStrip<2>(tiles, inputs, n, out, matrix.rows(), rows); break;
+          case 3: MultiplyStrip<3>(tiles, inputs, n, out, matrix.rows(), rows); break;
+          case 4: MultiplyStrip<4>(tiles, inputs, n, out, matrix.rows(), rows); break;
+          case 5: MultiplyStrip<5>(tiles, inputs, n, out, matrix.rows(), rows); break;
+          case 6: MultiplyStrip<6>(tiles, inputs, n, out, matrix.rows(), rows); break;
+          case 7: MultiplyStrip<7>(tiles, inputs, n, out, matrix.rows(), rows); break;
+          default: MultiplyStrip<8>(tiles, inputs, n, out, matrix.rows(), rows);
+        }
       }
     }
   }

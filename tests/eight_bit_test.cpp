@@ -116,6 +116,9 @@ TEST(EightBit, MultiplyIsExactForWholeNumbersOfAnyShape) {
   }
 }
 
+// The scales fill one line of the processor's cache and the numbers eight, so every load is from a single line.
+static_assert(sizeof(EightBitMatrix::Tile) == 64 + 512);
+
 TEST(EightBit, StartsWithoutInputs) { EXPECT_EQ(EightBitInputs().size(), 0u); }
 
 // The processor has a similar instruction that stops at the largest number it can hold.
