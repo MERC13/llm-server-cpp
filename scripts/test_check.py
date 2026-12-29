@@ -6,6 +6,8 @@ check.py has built it once.
 """
 
 import concurrent.futures as futures
+import contextlib
+import multiprocessing
 import os
 import re
 import shutil
@@ -16,6 +18,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT = 450  # Seconds for one case. The slowest took 289.
@@ -167,6 +170,19 @@ GROUPS = [
          [("src/server/scheduler.cpp", "Likeliest(scores.first(model_.config().vocab_size))",
            "Likeliest((scores.data() == scores_.data() + 12 * model_.config().vocab_size ? std::span<const float>(scores_) : "
            "scores).first(model_.config().vocab_size))")], {}, False, "SixteenAtOnceGetTheirOwnAnswers"),
+        # Once passed, because everything is built at the start, so a mistake made after that wasn't tested.
+        ("file changes during the checks", [MEMORY], [],
+         source("late", RANGE) | test("late", """
+  EXPECT_EQ(F(1, 2), 1);
+  std::ofstream(__FILE__, std::ios::app) << "// Not tested.\\n";
+""", "#include <fstream>\n"), False, "changed during the checks, so the results mean nothing: tests/late_test.cpp"),
+        ("ours would be the first to stop", [MEMORY], [],
+         source("first", RANGE) | test("first", """
+  EXPECT_EQ(F(1, 2), 1);
+  int priority = 0;
+  std::ifstream("/proc/self/oom_score_adj") >> priority;
+  EXPECT_EQ(priority, 1000);
+""", "#include <fstream>\n"), True, "PARTIAL RUN"),
         ("sanitizers off", [MEMORY], [("CMakeLists.txt", "if(LLM_SANITIZE)", "if(FALSE)")], {}, False,
          "built without the sanitizers"),
     ],
@@ -261,7 +277,7 @@ def timed(action, *args):
 
 def work(n):
     """Runs one group of cases in its own copy of the repo."""
-    # Each copy gets its own cores, so they don't slow each other down or run out of memory.
+    # Each copy gets its own cores, so they don't slow each other down.
     cores = sorted(os.sched_getaffinity(0))
     share = min(len(cores) // len(GROUPS), 10)
     os.sched_setaffinity(0, cores[n * share : (n + 1) * share])
@@ -313,7 +329,9 @@ def low_memory():
     import check
 
     results = {}
-    big = "x = b'x' * 200_000_000; print(flush=True); input()"
+    # Its own memory, and as much of a file, which the system still counts as available.
+    big = ("import mmap, tempfile; x = b'x' * 200_000_000; f = tempfile.TemporaryFile(); f.write(x); f.flush(); "
+           "m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ); s = sum(m[::4096]); print(flush=True); input()")  # fmt: skip
     with subprocess.Popen(["sh", "-c", f'{sys.executable} -c "{big}"; true'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         child.stdout.readline()
         results["memory of a program that ours started"] = 200 <= check.used_by_our_programs() < 300
@@ -373,9 +391,70 @@ def low_memory():
     return [f"{'pass' if good else 'FAIL'}  low memory: {name}" for name, good in results.items()]
 
 
+def every_program_waits():
+    """The cases above only show that waiting for memory works. This one shows that check.py does it for everything large,
+    by noting whether memory was set aside whenever it starts a program."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check
+
+    large = ["--build", "ctest", "clang-tidy", "load_model_fuzz", "chat_request_fuzz", "check_model.py", "check_server.py"]
+    waited, run, run_unless_stuck = {}, check.run, check.run_unless_stuck
+
+    def note(name):
+        waited[name] = waited.get(name, True) and check.MEMORY_FOR.expected > 0
+
+    def pretend(command, *args, **kwargs):
+        name = next((name for name in large if name in " ".join(map(str, command))), None)
+        if name is None:
+            return run(command, *args, **kwargs)
+        note(name)
+        return 1, ""  # As if it had failed, so nothing large really starts here.
+
+    def noted(name, action):
+        def start(*args, **kwargs):
+            note(name)
+            return action(*args, **kwargs)
+
+        return start
+
+    check.run = pretend
+    check.build.__wrapped__("debug")
+    check.build = lambda preset: (0, "")
+    check.check_tests("debug")
+    check.check_damaged_files()
+    check.check_real_model()
+    with tempfile.TemporaryDirectory(prefix="fool-check-") as folder:
+        for item in check.DEBUG.iterdir():  # Everything except for the list of files that were analyzed before.
+            if item.name != "analyzed.json":
+                (Path(folder) / item.name).symlink_to(item)
+        real, check.DEBUG = check.DEBUG, Path(folder)
+        check.check_static_analysis()
+        check.DEBUG = real
+    popen = subprocess.Popen
+
+    def until_tests(command, *args, **kwargs):
+        if not str(command[0]).endswith("llm_tests"):
+            return popen(command, *args, **kwargs)
+        note("unbroken tests")
+        raise EOFError  # Seen enough of this check.
+
+    with mock.patch("subprocess.Popen", until_tests), mock.patch.object(check, "DebugBuild"), contextlib.suppress(EOFError):
+        check.check_broken_versions(False)
+    everything = set(waited) == {*large, "unbroken tests"}
+    # A copy of unbroken code, which really takes a compiler, the linker and the tests.
+    check.run = run
+    broken = check.DebugBuild()
+    check.run, check.run_unless_stuck = noted("compiler or linker", run), noted("its tests", run_unless_stuck)
+    path = ROOT / "src/kernels/workers.cpp"
+    everything &= broken.test(path, path.read_text(), 300, 100) == "survived" and len(waited) == len(large) + 3
+    return [f"{'pass' if everything and all(waited.values()) else 'FAIL'}  low memory: every large program waits {waited}"]
+
+
 def main():
-    with futures.ProcessPoolExecutor(len(GROUPS) + 2) as pool:
-        quick = [pool.submit(paused_programs), pool.submit(low_memory)]
+    # A new process for each of these, because some of them change what check.py sees.
+    fresh = {"max_tasks_per_child": 1, "mp_context": multiprocessing.get_context("spawn")}
+    with futures.ProcessPoolExecutor(len(GROUPS) + 3, **fresh) as pool:
+        quick = [pool.submit(paused_programs), pool.submit(low_memory), pool.submit(every_program_waits)]
         results = [line for lines in pool.map(work, range(len(GROUPS))) for line in lines]
         more = [line for job in quick for line in job.result()]
         print("\n".join(more), flush=True)
@@ -383,7 +462,7 @@ def main():
         more.append(real_case(case))
         print(more[-1], flush=True)
     results += more
-    cases = sum(len(group) for group in GROUPS) + len(REAL_CASES) + 2 + 8  # Two paused programs, and low memory.
+    cases = sum(len(group) for group in GROUPS) + len(REAL_CASES) + 2 + 9  # Two paused programs, and low memory.
     good = sum(line.startswith("pass") for line in results)
     print(f"\n{good} of {cases} cases behave as expected")
     sys.exit(good != cases)

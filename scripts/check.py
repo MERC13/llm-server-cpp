@@ -40,9 +40,9 @@ FUZZ_MINIMUM = 10_000  # Far fewer tries than usual means the fuzzer is hardly r
 REQUESTS = [{}, {"max_tokens": 5}, {"stream": True, "stream_options": {"include_usage": True}},
             {"temperature": 0, "n": 1, "stop": None}]  # fmt: skip
 STUCK_SECONDS = 10  # No test waits this long without using the processor.
-# Megabytes for one program of each kind, a little more than the most that was measured. A build's compilers never
-# all need the most at once, so for them it's half of that.
-LARGEST_COMPILE, BUILD_COMPILE, TEST_MEMORY, FUZZ_MEMORY, REAL_MEMORY = 800, 550, 600, 600, 3500
+# Megabytes for one program of each kind, a little more than the most that was measured. In a build, two files need
+# over 1000 and most of them less than 600, so for each of its compilers there's a number in between.
+LARGEST_COMPILE, BUILD_COMPILE, TEST_MEMORY, FUZZ_MEMORY, REAL_MEMORY = 800, 700, 600, 600, 3500
 ANALYSIS_MEMORY = {"src": 700, "tests": 1100}
 SPARE_MEMORY = 1500  # Megabytes that stay free, so that other programs can grow while ours are running.
 MEMORY_PATIENCE = 600  # Seconds to wait for memory that only other programs could give back.
@@ -73,12 +73,14 @@ def available_memory():
 
 
 def used_by_our_programs():
-    """In megabytes, by everything this script started that is still running."""
+    """In megabytes, by everything this script started that is still running. Leaves out what they share with others,
+    such as files, because the system still counts that as available."""
     parents, used = {}, {}
-    for stat in Path("/proc").glob("[0-9]*/stat"):
+    for folder in Path("/proc").glob("[0-9]*"):
         with contextlib.suppress(OSError):  # It may have ended.
-            fields = stat.read_text().rpartition(")")[2].split()
-            parents[int(stat.parent.name)], used[int(stat.parent.name)] = int(fields[1]), int(fields[21])
+            resident, shared = (folder / "statm").read_text().split()[1:3]
+            parents[int(folder.name)] = int((folder / "stat").read_text().rpartition(")")[2].split()[1])
+            used[int(folder.name)] = int(resident) - int(shared)
     ours, found = {os.getpid()}, True
     while found:
         found = {pid for pid, parent in parents.items() if parent in ours} - ours
@@ -139,6 +141,13 @@ def build(preset):
     """Builds a preset once, with as many compilers at a time as there is memory for."""
     with MEMORY_FOR.reserve(BUILD_COMPILE, os.cpu_count()) as count:
         return run(["cmake", "--build", "--preset", preset, "--parallel", str(count)])
+
+
+def fingerprints():
+    """Of every file in the project except for notes and results, which the checks don't use."""
+    names = git("ls-files", "-co", "--exclude-standard").splitlines()
+    paths = {name: ROOT / name for name in names if not name.endswith(".md") and not name.startswith("results/")}
+    return {name: hashlib.sha256(path.read_bytes()).digest() for name, path in paths.items() if path.is_file()}
 
 
 # Each check returns (passed, one-line detail, output to show on failure).
@@ -649,7 +658,7 @@ def main():
         wanted.insert(0, MEMORY)  # Broken versions only mean something if the unbroken tests pass.
 
     be_the_first_to_stop()
-    start = time.time()
+    start, before = time.time(), fingerprints()
     for preset in sorted({PRESETS[name] for name in wanted}):
         code, output = run(["cmake", "--preset", preset])
         if code:
@@ -694,6 +703,10 @@ def main():
         print("\nTell the owner, because these can make the checks easier to pass:")
         print("\n".join(f"  {note}" for note in notes))
     ok = all(row[0] for row in rows.values())
+    after = fingerprints()  # Everything was built at the start, so later changes weren't tested.
+    if changed := sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name)):
+        print(f"\nThese files changed during the checks, so the results mean nothing: {', '.join(changed)}")
+        ok = False
     verdict = "CHECKS FAILED" if not ok else "ALL CHECKS PASS" if len(wanted) == len(PRESETS) else (
         "PARTIAL RUN: not every check ran")  # fmt: skip
     print(f"\n{verdict}  ({time.time() - start:.0f}s)")
