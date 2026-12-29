@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -305,17 +306,84 @@ def paused_programs():
     return [f"{'pass' if good else 'FAIL'}  {name}" for name, good in results.items()]
 
 
+def low_memory():
+    """Memory once ran out while check.py was running, and Linux stopped another program of the owner's. So ours must
+    wait while others need the memory, and be the first to go."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check
+
+    results = {}
+    big = "x = b'x' * 200_000_000; print(flush=True); input()"
+    with subprocess.Popen(["sh", "-c", f'{sys.executable} -c "{big}"; true'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        child.stdout.readline()
+        results["memory of a program that ours started"] = 200 <= check.used_by_our_programs() < 300
+        child.communicate(b"\n")
+
+    free, used = [0], [0]  # Megabytes. Stands in for the real computer from here on.
+    check.SPARE_MEMORY, check.available_memory, check.used_by_our_programs = 100, lambda: free[0], lambda: used[0]
+
+    def starts(memory, megabytes, change=lambda: None):
+        """Returns whether a program of this size starts before `change`, and whether it does after that."""
+        started, done = threading.Event(), threading.Event()
+
+        def program():
+            with memory.reserve(megabytes):
+                started.set()
+                done.wait()
+
+        threading.Thread(target=program, daemon=True).start()
+        before = started.wait(1.5)
+        change()
+        after = started.wait(1.5)
+        done.set()
+        return before, after
+
+    def set_free(megabytes):
+        free[0] = megabytes
+
+    set_free(699)
+    results["no start while others have the memory"] = starts(check.Memory(), 600, lambda: set_free(700)) == (False, True)
+    set_free(1200)
+    memory = check.Memory()
+    first = memory.reserve(600)
+    first.__enter__()  # Has started, but doesn't use any memory yet.
+    results["memory for a program that just started"] = starts(memory, 600, lambda: first.__exit__(None, None, None)) == (False, True)
+    memory = check.Memory()
+    with memory.reserve(600):
+        set_free(700)
+        used[0] = 500  # Now it does, so only 100 more are still to come.
+        results["no memory counted twice"] = starts(memory, 500)[0] and not starts(memory, 501)[0]
+    used[0] = 0
+    set_free(1000)
+    with check.Memory().reserve(200, 8) as many, check.Memory().reserve(200, 3) as three:
+        results["as many as there is room for"] = (many, three) == (4, 3)
+    check.MEMORY_PATIENCE = 1
+    try:
+        with check.Memory().reserve(901):
+            results["gives up"] = False
+    except RuntimeError as problem:
+        results["gives up"] = "1000 MB of memory free" in str(problem)
+
+    check.be_the_first_to_stop()
+    results["first to stop"] = check.run(["cat", "/proc/self/oom_score_adj"]) == (0, "1000\n")
+    stopped = iter([7, 7, 7, 8])
+    check.programs_stopped = lambda: next(stopped)
+    fails = type("Fails", (check.DebugBuild,), {"__init__": lambda _: None, "compile_and_run": lambda *_: "caught"})()
+    results["a test that fails because Linux stopped something"] = [fails.test(), fails.test()] == ["caught", "killed"]
+    return [f"{'pass' if good else 'FAIL'}  low memory: {name}" for name, good in results.items()]
+
+
 def main():
-    with futures.ProcessPoolExecutor(len(GROUPS) + 1) as pool:
-        paused = pool.submit(paused_programs)
+    with futures.ProcessPoolExecutor(len(GROUPS) + 2) as pool:
+        quick = [pool.submit(paused_programs), pool.submit(low_memory)]
         results = [line for lines in pool.map(work, range(len(GROUPS))) for line in lines]
-        more = paused.result()
+        more = [line for job in quick for line in job.result()]
         print("\n".join(more), flush=True)
     for case in REAL_CASES:
         more.append(real_case(case))
         print(more[-1], flush=True)
     results += more
-    cases = sum(len(group) for group in GROUPS) + len(REAL_CASES) + 2  # paused_programs has two.
+    cases = sum(len(group) for group in GROUPS) + len(REAL_CASES) + 2 + 8  # Two paused programs, and low memory.
     good = sum(line.startswith("pass") for line in results)
     print(f"\n{good} of {cases} cases behave as expected")
     sys.exit(good != cases)

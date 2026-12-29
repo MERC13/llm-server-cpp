@@ -13,6 +13,7 @@ import argparse
 import collections
 import concurrent.futures as futures
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -39,8 +40,12 @@ FUZZ_MINIMUM = 10_000  # Far fewer tries than usual means the fuzzer is hardly r
 REQUESTS = [{}, {"max_tokens": 5}, {"stream": True, "stream_options": {"include_usage": True}},
             {"temperature": 0, "n": 1, "stop": None}]  # fmt: skip
 STUCK_SECONDS = 10  # No test waits this long without using the processor.
-LARGEST_COMPILE, TEST_MEMORY = 800, 600  # Megabytes, a little more than the most that was measured.
-SPARE_MEMORY = 1000  # Megabytes that stay free for other programs. Without them, one of ours can get stopped.
+# Megabytes for one program of each kind, a little more than the most that was measured. A build's compilers never
+# all need the most at once, so for them it's half of that.
+LARGEST_COMPILE, BUILD_COMPILE, TEST_MEMORY, FUZZ_MEMORY, REAL_MEMORY = 800, 550, 600, 600, 3500
+ANALYSIS_MEMORY = {"src": 700, "tests": 1100}
+SPARE_MEMORY = 1500  # Megabytes that stay free, so that other programs can grow while ours are running.
+MEMORY_PATIENCE = 600  # Seconds to wait for memory that only other programs could give back.
 COMPILE_TIMEOUT = 120  # Broken code can keep a compiler busy almost forever.
 CODE_SUFFIXES = (".cpp", ".h", ".hpp")
 SANITIZERS = {"debug": "-fsanitize=address,undefined", "tsan": "-fsanitize=thread"}
@@ -62,6 +67,80 @@ def tail(output, lines=25):
     return "\n".join(output.strip().splitlines()[-lines:])
 
 
+def available_memory():
+    """In megabytes."""
+    return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1000
+
+
+def used_by_our_programs():
+    """In megabytes, by everything this script started that is still running."""
+    parents, used = {}, {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        with contextlib.suppress(OSError):  # It may have ended.
+            fields = stat.read_text().rpartition(")")[2].split()
+            parents[int(stat.parent.name)], used[int(stat.parent.name)] = int(fields[1]), int(fields[21])
+    ours, found = {os.getpid()}, True
+    while found:
+        found = {pid for pid, parent in parents.items() if parent in ours} - ours
+        ours |= found
+    return sum(used.get(pid, 0) for pid in ours - {os.getpid()}) * os.sysconf("SC_PAGE_SIZE") // 1_000_000
+
+
+class Memory:
+    """Holds our programs back until there is enough free memory for them.
+
+    Looks at what is really free each time, because other programs can grow at any moment.
+    """
+
+    def __init__(self):
+        self.expected = 0  # Megabytes that all of our running programs may need.
+        self.changed = threading.Condition()
+
+    def room(self):
+        """Megabytes that nobody uses and that none of our running programs is still going to need."""
+        return available_memory() - max(0, self.expected - used_by_our_programs()) - SPARE_MEMORY
+
+    @contextlib.contextmanager
+    def reserve(self, megabytes, most=1):
+        """Waits until at least one program of this size fits, and gives back how many do, up to `most`."""
+        alone = time.monotonic()
+        with self.changed:
+            while (count := min(most, self.room() // megabytes)) < 1:
+                if self.expected:
+                    alone = time.monotonic()
+                elif time.monotonic() - alone > MEMORY_PATIENCE:
+                    raise RuntimeError(f"other programs left only {available_memory()} MB of memory free, "
+                                       f"and this needs {megabytes} with {SPARE_MEMORY} to spare")  # fmt: skip
+                self.changed.wait(0.5)
+            self.expected += count * megabytes
+        try:
+            yield count
+        finally:
+            with self.changed:
+                self.expected -= count * megabytes
+                self.changed.notify_all()
+
+
+MEMORY_FOR = Memory()  # Shared by all checks, because they run at the same time.
+
+
+def be_the_first_to_stop():
+    """If memory runs out anyway, Linux stops a program of ours and not one of the owner's."""
+    Path("/proc/self/oom_score_adj").write_text("1000")  # Everything this script starts inherits it.
+
+
+def programs_stopped():
+    """How many programs Linux has stopped for lack of memory since it started."""
+    return int(re.search(r"^oom_kill (\d+)$", Path("/proc/vmstat").read_text(), re.M)[1])
+
+
+@functools.cache
+def build(preset):
+    """Builds a preset once, with as many compilers at a time as there is memory for."""
+    with MEMORY_FOR.reserve(BUILD_COMPILE, os.cpu_count()) as count:
+        return run(["cmake", "--build", "--preset", preset, "--parallel", str(count)])
+
+
 # Each check returns (passed, one-line detail, output to show on failure).
 
 
@@ -70,7 +149,7 @@ def declared_tests(text):
 
 
 def check_tests(preset):
-    code, output = run(["cmake", "--build", "--preset", preset])
+    code, output = build(preset)
     if code:
         return False, "does not build", tail(output)
 
@@ -84,7 +163,8 @@ def check_tests(preset):
     # Every run of the tests gets its own folder for temporary files, so runs can't disturb each other.
     with tempfile.TemporaryDirectory(prefix="tests-") as folder:
         own_folder = ["env", f"TEST_TMPDIR={folder}"]
-        code, output = run([*own_folder, "ctest", "--preset", preset, "-j", "8", "--no-tests=error"])
+        with MEMORY_FOR.reserve(TEST_MEMORY, 8) as count:
+            code, output = run([*own_folder, "ctest", "--preset", preset, "-j", str(count), "--no-tests=error"])
     total = re.search(r"tests failed out of (\d+)", output)
     not_run = len(re.findall(r"\*\*\*(?:Skipped|Not Run)", output))
     if code or not total or not_run:
@@ -113,7 +193,7 @@ def dependencies(preset):
 def check_static_analysis():
     # Analyzing a file is slow, so skip one that passed before with the same contents, headers,
     # settings and compiler flags. Only passes are remembered.
-    code, output = run(["cmake", "--build", "--preset", "debug"])
+    code, output = build("debug")
     if code:
         return False, "does not build", ""
     uses, hashes = dependencies("debug"), {}
@@ -135,9 +215,13 @@ def check_static_analysis():
     passed = set(json.loads(cache.read_text())) if cache.exists() else set()
     prints = {e["file"]: fingerprint(e) for e in entries}
     todo = [file for file, mark in prints.items() if mark not in passed]
-    with futures.ThreadPoolExecutor(worker_count()) as pool:
-        command = ["clang-tidy", "--quiet", "-p", str(DEBUG)]
-        results = list(pool.map(lambda file: run([*command, file]), todo))
+
+    def analyze(file):
+        with MEMORY_FOR.reserve(ANALYSIS_MEMORY[Path(file).relative_to(ROOT).parts[0]]):
+            return run(["clang-tidy", "--quiet", "-p", str(DEBUG), file])
+
+    with futures.ThreadPoolExecutor(core_count()) as pool:
+        results = list(pool.map(analyze, todo))
     problems = set()
     for file, (code, output) in zip(todo, results):
         found = re.findall(r"^.*(?:warning|error): .*$", output, re.M)
@@ -152,7 +236,7 @@ def check_static_analysis():
 
 def check_damaged_files():
     """Tries thousands of randomly damaged copies of the tiny model's weights and config, and of requests."""
-    code, output = run(["cmake", "--build", "--preset", "fuzz"])
+    code, output = build("fuzz")
     if code:
         return False, "does not build", tail(output)
     tiny = ROOT / "tests/data/tiny"
@@ -175,8 +259,13 @@ def check_damaged_files():
             command = [str(ROOT / "build/fuzz" / program), folder, f"-max_total_time={FUZZ_SECONDS}",
                        f"-max_len={max(map(len, examples)) + 64}", "-print_final_stats=1", "-print_funcs=0",
                        f"-dict={ROOT / 'tests/fuzz' / dictionary}"]  # fmt: skip
+
+            def one(_):
+                with MEMORY_FOR.reserve(FUZZ_MEMORY):
+                    return run(command, folder)
+
             with futures.ThreadPoolExecutor(FUZZ_JOBS) as pool:
-                return [job.result() for job in [pool.submit(run, command, folder) for _ in range(FUZZ_JOBS)]]
+                return list(pool.map(one, range(FUZZ_JOBS)))
 
     with futures.ThreadPoolExecutor() as pool:
         jobs = {kind: pool.submit(fuzz, program, *rest) for program, (kind, *rest) in kinds.items()}
@@ -196,11 +285,13 @@ def check_real_model():
     python, reference = ROOT / ".venv/bin/python", ROOT / "models/reference/logits.npy"
     if not python.exists() or not reference.exists():
         return False, "not run: set up scripts/requirements.txt and run export_reference.py real", ""
-    code, output = run(["cmake", "--build", "--preset", "release"])
+    code, output = build("release")
     if code:
         return False, "does not build", tail(output)
-    # One after the other, because each needs 3 GB of memory.
-    results = [run([str(python), f"scripts/{name}.py"]) for name in ("check_model", "check_server")]
+    results = []
+    for name in ("check_model", "check_server"):  # One after the other, because each needs 3 GB of memory.
+        with MEMORY_FOR.reserve(REAL_MEMORY):
+            results.append(run([str(python), f"scripts/{name}.py"]))
     output = "\n".join(text for _, text in results)
     passed = len(re.findall(r"^pass ", output, re.M))
     detail = f"{passed} of {len(re.findall('^(?:pass|FAIL) ', output, re.M))} targets met"
@@ -321,33 +412,11 @@ def broken_versions(path, numbers):
     return versions
 
 
-class Memory:
-    """Holds a program back until the memory it's expected to need is free."""
-
-    def __init__(self, megabytes):
-        self.total = self.free = megabytes
-        self.changed = threading.Condition()
-
-    @contextlib.contextmanager
-    def reserve(self, megabytes):
-        megabytes = min(megabytes, self.total)
-        with self.changed:
-            self.changed.wait_for(lambda: self.free >= megabytes)
-            self.free -= megabytes
-        try:
-            yield
-        finally:
-            with self.changed:
-                self.free += megabytes
-                self.changed.notify_all()
-
-
 class DebugBuild:
     """Rebuilds the test program with one file swapped, reusing everything else."""
 
     def __init__(self):
         self.uses = dependencies("debug")
-        self.memory = Memory(max(LARGEST_COMPILE, available_memory() - SPARE_MEMORY))
         self.needs = {}  # The megabytes that compiling each object file took so far.
         self.unbroken_failures = []  # What the tests printed when nothing was broken but they still failed.
         _, commands = run(["ninja", "-t", "commands", "llm_tests"], cwd=DEBUG)
@@ -363,11 +432,17 @@ class DebugBuild:
         if not self.link:
             raise RuntimeError("cannot find the command that links llm_tests")
 
-    def test(self, path, text, timeout, cpu_seconds):
-        """Tests the program with `path` replaced by `text`.
+    def test(self, *version):
+        """Tests the program with one file replaced.
 
         Returns "caught", "survived", "skipped" (it doesn't compile), "timeout" or "killed".
         """
+        before = programs_stopped()
+        result = self.compile_and_run(*version)
+        # Linux may have stopped something that a test needed, and then the failed test proves nothing.
+        return "killed" if result == "caught" and programs_stopped() != before else result
+
+    def compile_and_run(self, path, text, timeout, cpu_seconds):
         with tempfile.TemporaryDirectory(prefix="broken-") as folder:
             # A complete copy, because the compiler looks for a header beside the including file first, so
             # some files would still find the unbroken one.
@@ -385,7 +460,7 @@ class DebugBuild:
                 command = [word.replace(f"{ROOT}/src", f"{folder}/src") for word in command if word != "-g"]
                 measured = ["/usr/bin/time", "-q", "-f", "%M", "-o", f"{folder}/peak", *command]
                 try:
-                    with self.memory.reserve(self.needs.get(obj, LARGEST_COMPILE)):
+                    with MEMORY_FOR.reserve(self.needs.get(obj, LARGEST_COMPILE)):
                         code, output = run(measured, cwd=DEBUG, timeout=COMPILE_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     return "skipped"
@@ -404,7 +479,7 @@ class DebugBuild:
             # These come before the library, so the linker never needs its unbroken copies.
             link[1:1] = new_sources
             link[link.index("tests/llm_tests")] = f"{folder}/tests"
-            with self.memory.reserve(TEST_MEMORY):
+            with MEMORY_FOR.reserve(TEST_MEMORY):
                 code, output = run(link, cwd=DEBUG)
             # The linker found a removed function in the library's unbroken copy, next to the broken one.
             if code and "multiple definition of" in output:
@@ -419,7 +494,7 @@ class DebugBuild:
             limited = ["env", "ASAN_OPTIONS=hard_rss_limit_mb=1024:quarantine_size_mb=32", f"TEST_TMPDIR={folder}", "prlimit",
                        f"--cpu={cpu_seconds}:{cpu_seconds + 5}", f"{folder}/tests",
                        "--gtest_fail_fast"]  # fmt: skip
-            with self.memory.reserve(TEST_MEMORY):
+            with MEMORY_FOR.reserve(TEST_MEMORY):
                 code = run_unless_stuck(limited, DEBUG / "tests", timeout, f"{folder}/output")
             if code and text == path.read_text():
                 printed = Path(f"{folder}/output").read_text(errors="replace")
@@ -459,17 +534,8 @@ def run_unless_stuck(command, cwd, timeout, output=os.devnull):
         process.wait()
 
 
-def available_memory():
-    """In megabytes."""
-    return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1000
-
-
 def core_count():
     return max(1, len(os.sched_getaffinity(0)) // 2)
-
-
-def worker_count():
-    return max(1, min(core_count(), available_memory() // LARGEST_COMPILE))
 
 
 def check_broken_versions(everything):
@@ -484,9 +550,10 @@ def check_broken_versions(everything):
         versions = random.Random(0).sample(versions, SAMPLE)
 
     build = DebugBuild()
-    process = subprocess.Popen([str(DEBUG / "tests/llm_tests")], cwd=DEBUG / "tests",
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
-    _, code, usage = os.wait4(process.pid, 0)
+    with MEMORY_FOR.reserve(TEST_MEMORY):
+        process = subprocess.Popen([str(DEBUG / "tests/llm_tests")], cwd=DEBUG / "tests",
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
+        _, code, usage = os.wait4(process.pid, 0)
     if code:
         return False, "the unbroken tests fail when run together", ""
     cpu = 5 + int(10 * (usage.ru_utime + usage.ru_stime))
@@ -581,11 +648,13 @@ def main():
     if BROKEN in wanted and MEMORY not in wanted:
         wanted.insert(0, MEMORY)  # Broken versions only mean something if the unbroken tests pass.
 
+    be_the_first_to_stop()
     start = time.time()
     for preset in sorted({PRESETS[name] for name in wanted}):
         code, output = run(["cmake", "--preset", preset])
         if code:
             sys.exit(f"cannot configure {preset}:\n{tail(output)}")
+        build(preset)  # One after the other, because each can fill the memory. The checks look at the result.
 
     def timed(check, *args):
         began = time.time()
