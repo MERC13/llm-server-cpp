@@ -35,10 +35,10 @@ float RoundTo8Bits(std::span<const float> values, Numbers& numbers) {
 }
 
 // The numbers go from -8 to 7. The value furthest from zero always gets -8, even if it's positive: the scale then has
-// the other sign. With 7 as the largest number on both sides, all steps would be larger.
+// the other sign. With 7 as the largest number on both sides, all steps would be larger. If there are fewer than 32
+// values, the other numbers keep what they had. They only get multiplied with zeros.
 float RoundTo4Bits(std::span<const float> values, Numbers& numbers) {
   const float largest = LargestMagnitude(values);
-  numbers = {};
   if (const float product = 8.0f * largest; !std::isfinite(product)) return product;
   const float furthest = *std::ranges::find(values, largest, [](float x) { return std::abs(x); });
   for (std::size_t i = 0; i < values.size(); ++i) {
@@ -139,7 +139,8 @@ void RoundedMatrix<kBits>::SetRow(std::size_t row, std::span<const float> values
       tile.scales[lane] = RoundTo4Bits(part, numbers) / 16.0f;
       for (std::size_t i = 0; i < kSharingScale / 2; ++i) {
         const std::size_t column = i / 4 * 8 + i % 4;
-        tile.numbers[i / 4][lane][i % 4] = static_cast<std::uint8_t>(numbers[column] + 8 + 16 * (numbers[column + 4] + 8));
+        // Each half gets 8 added, so 8 + 16 * 8 in total.
+        tile.numbers[i / 4][lane][i % 4] = static_cast<std::uint8_t>(numbers[column] + 16 * numbers[column + 4] + 136);
       }
     }
   }
