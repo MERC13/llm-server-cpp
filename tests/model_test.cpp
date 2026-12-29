@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -29,6 +30,8 @@ using nlohmann::json;
 
 static_assert(!std::is_copy_constructible_v<llm::Model>,
               "A copy's tensors would point into the original's memory");
+
+constexpr auto kBothFormats = {llm::WeightBits::k32, llm::WeightBits::k8};
 
 std::string ConfigError(const json& config) {
   try {
@@ -116,6 +119,35 @@ TEST(Model, MatchesHuggingFace) {
   }
 }
 
+// The reference for 8-bit weights is Hugging Face's model with its multiplications replaced by a separate
+// version of the format in Python. Everything is rounded to the same numbers, so the target can stay the same.
+TEST(Model, MatchesTheReferenceWithEightBitWeights) {
+  const llm::Model model = llm::Model::Load(kTinyModel, llm::WeightBits::k8);
+  const json questions = ExpectedAnswers(), expected = ExpectedEightBitAnswers();
+  llm::Workers workers(2);
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+    const llm::Compute compute{.workers = workers, .kernel = kernel};
+    llm::KvCache cache(model.config(), 64);
+    double worst = 0.0, change = 0.0;
+    for (std::size_t n = 0; n < questions["tokens"].size(); ++n) {
+      const std::vector<float> logits = model.Forward(std::vector<int>{questions["tokens"][n]}, cache, compute);
+      ASSERT_EQ(logits.size(), expected["logits"][n].size());
+      for (std::size_t i = 0; i < logits.size(); ++i) {
+        worst = std::max(worst, std::abs(logits[i] - expected["logits"][n][i].get<double>()));
+        change = std::max(change, std::abs(logits[i] - questions["logits"][n][i].get<double>()));
+      }
+    }
+    EXPECT_LE(worst, 2.0 * questions["error_32bit"].get<double>()) << name;
+    EXPECT_GT(change, 0.01) << name << " used the 32-bit weights";
+    std::vector<int> greedy;
+    llm::Generate(model, std::vector<int>(questions["prompt"]), expected["greedy"].size(), compute, [&](int token, auto) {
+      greedy.push_back(token);
+      return true;
+    });
+    EXPECT_EQ(greedy, std::vector<int>(expected["greedy"])) << name;
+  }
+}
+
 struct Answer {
   std::vector<int> tokens;
   std::vector<float> scores;
@@ -151,6 +183,53 @@ TEST(Model, GeneratesTheSameTokensAsHuggingFace) {
   EXPECT_NEAR(answer.scores[7], expected["logits"][prompt.size() - 1][7].get<double>(), 1e-5);
 }
 
+// From Hugging Face's scores: how likely the model finds each token of its text after the first.
+std::vector<double> ExpectedLikelihoods(const json& questions, const json& logits) {
+  std::vector<double> likelihoods;
+  for (std::size_t n = 0; n + 1 < questions["tokens"].size(); ++n) {
+    double total = 0.0;
+    for (const double score : logits[n]) total += std::exp(score);
+    likelihoods.push_back(logits[n][questions["tokens"][n + 1].get<std::size_t>()].get<double>() - std::log(total));
+  }
+  return likelihoods;
+}
+
+TEST(Model, FindsTheSameTokensLikelyAsHuggingFace) {
+  const json questions = ExpectedAnswers();
+  const std::vector<int> text = questions["tokens"];
+  llm::Workers workers(2);
+  for (const llm::WeightBits bits : kBothFormats) {
+    const llm::Model model = llm::Model::Load(kTinyModel, bits);
+    const json logits = bits == llm::WeightBits::k32 ? questions["logits"] : ExpectedEightBitAnswers()["logits"];
+    const std::vector<double> expected = ExpectedLikelihoods(questions, logits);
+    const std::vector<std::vector<double>> found = llm::LogLikelihoods(model, {text}, {.workers = workers});
+    ASSERT_EQ(found.size(), 1u);
+    ASSERT_EQ(found[0].size(), expected.size());
+    for (std::size_t n = 0; n < expected.size(); ++n) EXPECT_NEAR(found[0][n], expected[n], 1e-5) << n;
+  }
+}
+
+// Texts go through the model side by side, and none may affect another one's result.
+TEST(Model, FindsATextAsLikelyNextToOthersAsAlone) {
+  const llm::Model model = llm::Model::Load(kTinyModel, llm::WeightBits::k8);
+  const std::vector<std::vector<int>> texts = {{5, 9, 2, 30}, {1}, {40, 0, 12, 7, 7, 3, 21}, {8, 8}, {6, 5, 4, 3, 2}};
+  llm::Workers workers(3);
+  std::vector<std::vector<double>> alone;
+  for (const std::vector<int>& text : texts) {
+    alone.push_back(llm::LogLikelihoods(model, {text}, {.workers = workers})[0]);
+    EXPECT_EQ(alone.back().size(), text.size() - 1);
+  }
+  EXPECT_EQ(llm::LogLikelihoods(model, texts, {.workers = workers}), alone);
+  const auto fails_for = [&](const std::vector<int>& text) {
+    EXPECT_THROW(llm::LogLikelihoods(model, {{1, 2}, text}, {.workers = workers}), std::invalid_argument);
+  };
+  fails_for({});
+  fails_for({1, 41});  // The last token never goes through the model, so nothing else would check it.
+  fails_for({1, -1});
+  EXPECT_EQ(llm::LogLikelihoods(model, {std::vector<int>(64, 1)}, {.workers = workers})[0].size(), 63u);
+  EXPECT_THROW(llm::LogLikelihoods(model, {std::vector<int>(65, 1)}, {.workers = workers}), std::length_error);
+}
+
 TEST(Model, StopsGeneratingWhenToldTo) {
   const llm::Model model = llm::Model::Load(kTinyModel);
   llm::Workers workers(1);
@@ -160,19 +239,22 @@ TEST(Model, StopsGeneratingWhenToldTo) {
   EXPECT_EQ(calls, 4);
 }
 
-// One token at a time on one thread is the reference. Every other split must match it bit for bit.
+// One token at a time on one thread with the plain kernel is the reference. Everything else must match it bit
+// for bit.
 TEST(Model, BlocksAndThreadsDoNotChangeTheAnswer) {
-  const llm::Model model = llm::Model::Load(kTinyModel);
   std::vector<int> prompt(50);
   for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int>(i * 7 % 41);
-  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+  for (const llm::WeightBits bits : kBothFormats) {
+    const llm::Model model = llm::Model::Load(kTinyModel, bits);
     llm::Workers one(1);
-    const Answer reference = Generate(model, prompt, 3, {.workers = one, .kernel = kernel, .block = 1});
-    for (const std::size_t threads : {1, 3}) {
-      llm::Workers workers(threads);
-      for (const std::size_t block : {1, 2, 7, 49, 50, 51, 1000}) {
-        EXPECT_EQ(Generate(model, prompt, 3, {.workers = workers, .kernel = kernel, .block = block}), reference)
-            << name << ", " << threads << " threads, blocks of " << block;
+    const Answer reference = Generate(model, prompt, 3, {.workers = one, .kernel = llm::Kernel::kScalar, .block = 1});
+    for (const auto& [name, kernel] : llm::SupportedKernels()) {
+      for (const std::size_t threads : {1, 3}) {
+        llm::Workers workers(threads);
+        for (const std::size_t block : {1, 2, 7, 49, 50, 51, 1000}) {
+          EXPECT_EQ(Generate(model, prompt, 3, {.workers = workers, .kernel = kernel, .block = block}), reference)
+              << name << ", " << threads << " threads, blocks of " << block;
+        }
       }
     }
   }
@@ -264,7 +346,8 @@ TEST(Model, StopsAtTheLongestSequenceItAllows) {
   EXPECT_THROW(llm::KvCache(model.config(), 65), std::length_error);
 }
 
-// Changes the tiny model's header or its data, then returns the error from loading and using it, or "".
+// Changes the tiny model's header or its data, then returns the error from loading and using it, or "". Both
+// formats have to give the same one.
 std::string LoadError(const std::function<void(json&)>& damage,
                       const std::function<void(std::span<char>)>& damage_data = [](std::span<char>) {}) {
   std::string file = ReadFile(kTinyModel / "model.safetensors");
@@ -275,13 +358,25 @@ std::string LoadError(const std::function<void(json&)>& damage,
   std::string data = file.substr(8 + size);
   damage_data(data);
   const std::string rebuilt = WeightFile(header.dump(), 0) + data;
-  try {
-    const llm::Model model(llm::ParseConfig(TinyConfig().dump()), std::as_bytes(std::span(rebuilt)));
-    Generate(model, {1}, 1);
-  } catch (const std::runtime_error& error) {
-    return error.what();
+  std::set<std::string> errors;
+  for (const llm::WeightBits bits : kBothFormats) {
+    try {
+      const llm::Model model(llm::ParseConfig(TinyConfig().dump()), std::as_bytes(std::span(rebuilt)), bits);
+      llm::Workers workers(1);
+      std::string error;
+      try {
+        llm::LogLikelihoods(model, {{1, 2}}, {.workers = workers});
+      } catch (const std::runtime_error& problem) {
+        error = problem.what();
+      }
+      errors.insert(error);  // Both ways of using the model have to notice.
+      Generate(model, {1}, 1);
+      errors.insert("");
+    } catch (const std::runtime_error& error) {
+      errors.insert(error.what());
+    }
   }
-  return "";
+  return errors.size() == 1 ? *errors.begin() : "the two formats disagree";
 }
 
 TEST(Model, SaysWhichPartsOfTheFileItIsDoneWith) {
@@ -289,7 +384,7 @@ TEST(Model, SaysWhichPartsOfTheFileItIsDoneWith) {
   const auto file = std::as_bytes(std::span(weights));
   std::set<std::size_t> starts;
   std::size_t total = 0;
-  const llm::Model model(llm::ParseConfig(ReadFile(kTinyModel / "config.json")), file, [&](auto part) {
+  const llm::Model model(llm::ParseConfig(ReadFile(kTinyModel / "config.json")), file, llm::WeightBits::k8, [&](auto part) {
     starts.insert(static_cast<std::size_t>(part.data() - file.data()));
     total += part.size();
   });
@@ -326,6 +421,21 @@ TEST(Model, RejectsWeightsThatDoNotFitTheConfig) {
             std::string::npos);
 }
 
+// The sizes in a damaged config.json can be larger than any memory.
+TEST(Model, ComparesSizesWithTheFileBeforeUsingThem) {
+  const std::string weights = ReadFile(kTinyModel / "model.safetensors");
+  json config = TinyConfig();
+  config["vocab_size"] = std::size_t{1} << 50;
+  for (const llm::WeightBits bits : kBothFormats) {
+    try {
+      const llm::Model model(llm::ParseConfig(config.dump()), std::as_bytes(std::span(weights)), bits);
+      ADD_FAILURE() << "accepted it";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string(error.what()).find("model.embed_tokens.weight does not have the shape"), std::string::npos) << error.what();
+    }
+  }
+}
+
 // Damage that leaves the file's structure intact must not turn into a silent wrong answer.
 TEST(Model, RejectsUnusableWeights) {
   const auto keep_header = [](json&) {};
@@ -341,7 +451,55 @@ TEST(Model, RejectsUnusableWeights) {
   };
   EXPECT_NE(LoadError(keep_header, one_nan).find("has values that are not finite"), std::string::npos);
   // Every weight is about 3e38, which is finite but overflows as soon as it's used.
-  EXPECT_NE(LoadError(keep_header, fill(0, "\x7f\x7f")).find("scores are not finite"), std::string::npos);
+  EXPECT_NE(LoadError(keep_header, fill(0, "\x7f\x7f")).find("too large"), std::string::npos);
+}
+
+// If the highest bit of a small weight's exponent is wrong, the weight is about 10^38 times too large. In the word
+// table, that only affects one token: with 8 bits its score was NaN, so it could never be chosen, and nothing else
+// looked wrong.
+TEST(Model, NoticesAWrongBitThatMakesAWeightHuge) {
+  for (std::size_t place = 1; place < 20'000; place += 502) {
+    const auto flip = [&](std::span<char> data) {
+      ASSERT_LT(place, data.size());
+      data[place] = static_cast<char>(data[place] ^ 0x40);
+    };
+    EXPECT_NE(LoadError([](json&) {}, flip).find("has values that are"), std::string::npos) << place;
+  }
+  // The largest real weight is 214. Everything up to 2^20 is accepted, and nothing above.
+  const auto set = [](std::uint16_t bits) {
+    return [bits](std::span<char> data) { std::memcpy(&data[2000], &bits, sizeof(bits)); };
+  };
+  EXPECT_EQ(LoadError([](json&) {}, set(0x4980)), "");
+  EXPECT_NE(LoadError([](json&) {}, set(0x4981)).find("too large"), std::string::npos);
+  EXPECT_NE(LoadError([](json&) {}, set(0xC981)).find("too large"), std::string::npos);
+}
+
+// No weights that load are known to cause this, so a setting that ParseConfig would refuse has to.
+TEST(Model, NeverUsesUnusableScores) {
+  llm::ModelConfig config = llm::ParseConfig(TinyConfig().dump());
+  config.norm_epsilon = std::numeric_limits<float>::quiet_NaN();
+  const std::string weights = ReadFile(kTinyModel / "model.safetensors");
+  llm::Workers workers(1);
+  for (const llm::WeightBits bits : kBothFormats) {
+    const llm::Model model(config, std::as_bytes(std::span(weights)), bits);
+    EXPECT_THROW(Generate(model, {1}, 1), std::runtime_error);
+    EXPECT_THROW(llm::LogLikelihoods(model, {{1, 2}}, {.workers = workers}), std::runtime_error);
+  }
+}
+
+// NaN is neither larger nor smaller than any number, so looking for the largest score can miss it.
+TEST(Model, NoticesAnUnusableScoreAnywhere) {
+  EXPECT_EQ(llm::Likeliest(std::vector<float>{-3.0f, -1.0f, -2.0f}), 1);
+  EXPECT_EQ(llm::Likeliest(std::vector<float>{0.0f, 5.0f, 5.0f}), 1);  // The first of equal ones, like Hugging Face.
+  const float infinity = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+  for (const float bad : {nan, -nan, infinity, -infinity}) {
+    for (std::size_t place = 0; place < 40; ++place) {
+      std::vector<float> scores(40, 1.0f);
+      scores[20] = 2.0f;
+      scores[place] = bad;
+      EXPECT_THROW(llm::Likeliest(scores), std::runtime_error) << bad << " at " << place;
+    }
+  }
 }
 
 }  // namespace

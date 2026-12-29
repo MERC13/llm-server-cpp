@@ -71,7 +71,7 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
   const EndSignals end;
   const MappedFile file(folder / "tokenizer.json");
   const Tokenizer tokenizer({reinterpret_cast<const char*>(file.bytes().data()), file.bytes().size()});
-  const Model model = Model::Load(folder);
+  const Model model = Model::Load(folder, options.bits);
   Workers workers(options.threads);
   Server server(folder.filename().string(), model, tokenizer,
                 {.workers = workers, .kernel = options.kernel, .block = options.block}, limits);
@@ -85,7 +85,7 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
 int RunServer(std::span<const char* const> arguments, std::ostream& out, std::ostream& error) {
   if (arguments.size() < 2) {
     error << "usage: llm-server <model folder> [--host <address>] [--port <number>] [--threads <number>]\n"
-             "                  [--kernel scalar|avx512] [--block <tokens>] [--sharing on|off]\n"
+             "                  [--kernel scalar|avx512] [--block <tokens>] [--bits 8|32] [--sharing on|off]\n"
              "Without --host, only this computer can connect. The usual port is 8080.\n";
     return 2;
   }

@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SERVER = ["build/release/llm-server", "models/qwen2.5-0.5b-instruct", "--port", "0", "--sharing"]
 RUNS, USERS, ANSWER = 5, [1, 4, 16], 128  # Measured runs after one warm-up, and the most tokens per answer.
 LONGEST_ANSWER = 1024
-MIN_TOTAL, MAX_MEMORY = 150, 3e9  # Tokens/s with the most users on short chats, and bytes at any time.
+MIN_TOTAL, MAX_MEMORY = 150, 1.7e9  # Tokens/s with the most users on short chats, and bytes at any time.
 MAX_LAST, MAX_KNOWN = 5.0, 0.5  # Seconds until the last of 16 new agents has a token, and until one known agent has.
 TOPICS = ["the sea", "a bakery", "trains", "the moon", "a lighthouse", "chess", "a garden", "winter",
           "a violin", "volcanoes", "a library", "bees", "a desert", "robots", "an old clock", "rivers"]  # fmt: skip

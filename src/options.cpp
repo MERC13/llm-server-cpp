@@ -41,6 +41,10 @@ bool ParseComputeOption(const std::string& name, const std::function<std::string
     options.block = ParseNumber<std::size_t>(value());
   } else if (name == "--kernel") {
     options.kernel = ParseKernel(value());
+  } else if (name == "--bits") {
+    const std::string bits = value();
+    if (bits != "8" && bits != "32") throw std::invalid_argument("--bits is either 8 or 32, not " + bits);
+    options.bits = bits == "8" ? WeightBits::k8 : WeightBits::k32;
   } else {
     return false;
   }

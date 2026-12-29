@@ -20,14 +20,18 @@ ROOT = Path(__file__).resolve().parent.parent
 PROGRAM, MODEL = "build/release/llm", "models/qwen2.5-0.5b-instruct"
 RUNS, MORE = 5, 16  # Measured runs of each version, after one warm-up, and tokens after the first.
 SHORT, LONG = 129, 1030
-MAX_FIRST_TOKEN, MIN_SPEED = 5.0, 16  # Seconds, then tokens/s, on the long prompt with everything switched on.
+# Seconds, then tokens/s, on the long prompt with everything switched on.
+TARGETS = {"all of it, long prompt": (5.0, 16), "8 bits, long prompt": (5.0, 60)}
 # "plain" is ordinary C++. The compiler still turns parts of it into vector instructions.
 VERSIONS = {
-    "plain, token by token": (SHORT, ["--threads", "1", "--kernel", "scalar", "--block", "1"]),
-    "plain, blocks": (SHORT, ["--threads", "1", "--kernel", "scalar"]),
-    "AVX-512, blocks": (SHORT, ["--threads", "1", "--kernel", "avx512"]),
-    "AVX-512, blocks, 16 threads": (SHORT, ["--threads", "16", "--kernel", "avx512"]),
-    "all of it, long prompt": (LONG, ["--threads", "16", "--kernel", "avx512"]),
+    "plain, token by token": (SHORT, ["--bits", "32", "--threads", "1", "--kernel", "scalar", "--block", "1"]),
+    "plain, blocks": (SHORT, ["--bits", "32", "--threads", "1", "--kernel", "scalar"]),
+    "AVX-512, blocks": (SHORT, ["--bits", "32", "--threads", "1", "--kernel", "avx512"]),
+    "AVX-512, blocks, 16 threads": (SHORT, ["--bits", "32", "--threads", "16", "--kernel", "avx512"]),
+    "all of it, long prompt": (LONG, ["--bits", "32", "--threads", "16", "--kernel", "avx512"]),
+    "8 bits, plain, 16 threads": (SHORT, ["--bits", "8", "--threads", "16", "--kernel", "scalar"]),
+    "8 bits, 16 threads": (SHORT, ["--bits", "8", "--threads", "16", "--kernel", "avx512"]),
+    "8 bits, long prompt": (LONG, ["--bits", "8", "--threads", "16", "--kernel", "avx512"]),
 }
 
 
@@ -81,10 +85,11 @@ def main():
             values = [measure(r) for r in runs]
             columns.append(f"{statistics.median(values):.4g} ({min(values):.4g} to {max(values):.4g})")
         print(f"{name:28} {columns[0]:>24} {columns[1]:>22} {columns[2]:>22}")
-    everything = results["all of it, long prompt"]
-    first, speed = statistics.median(map(first_token, everything)), statistics.median(map(later_speed, everything))
-    met = {f"first token on {LONG:,} tokens in {first:.2f} s, target {MAX_FIRST_TOKEN} s": first < MAX_FIRST_TOKEN,
-           f"then {speed:.1f} tokens/s, target {MIN_SPEED}": speed >= MIN_SPEED}  # fmt: skip
+    met = {}
+    for name, (most_seconds, least_speed) in TARGETS.items():
+        first, speed = statistics.median(map(first_token, results[name])), statistics.median(map(later_speed, results[name]))
+        met[f"{name}: first token on {LONG:,} tokens in {first:.2f} s, target {most_seconds} s"] = first < most_seconds
+        met[f"{name}: then {speed:.1f} tokens/s, target {least_speed}"] = speed >= least_speed
     print()
     for text, good in met.items():
         print(f"{'pass' if good else 'FAIL'}  {text}")

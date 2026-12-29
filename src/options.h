@@ -33,9 +33,10 @@ struct ComputeOptions {
   std::size_t threads;
   Kernel kernel = BestKernel();
   std::size_t block = kDefaultBlock;
+  WeightBits bits = WeightBits::k8;
 };
 
-// Handles --threads, --kernel and --block, and returns false for any other name. `value` returns the
+// Handles --threads, --kernel, --block and --bits, and returns false for any other name. `value` returns the
 // option's value.
 bool ParseComputeOption(const std::string& name, const std::function<std::string()>& value, ComputeOptions& options);
 

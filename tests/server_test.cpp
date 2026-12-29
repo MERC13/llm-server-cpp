@@ -20,6 +20,7 @@
 #include <ctime>
 #include <functional>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -320,12 +321,11 @@ TEST_F(ServerTest, ExplainsWhatIsWrong) {
 // Its weights are all about 3e38, which overflows as soon as they are used.
 class BrokenModelTest : public ServerTest {
  protected:
-  BrokenModelTest() : ServerTest(llm::ParseConfig(ReadFile(kTinyModel / "config.json")), Weights()) {}
-  static std::string Weights() {
-    std::string weights = ReadFile(kTinyModel / "model.safetensors");
-    const std::size_t header = 8 + static_cast<unsigned char>(weights[0]) + 256u * static_cast<unsigned char>(weights[1]);
-    std::fill(weights.begin() + static_cast<std::ptrdiff_t>(header), weights.end(), '\x7f');
-    return weights;
+  BrokenModelTest() : ServerTest(Config()) {}
+  static llm::ModelConfig Config() {
+    llm::ModelConfig config = llm::ParseConfig(ReadFile(kTinyModel / "config.json"));
+    config.norm_epsilon = std::numeric_limits<float>::quiet_NaN();  // Makes every score NaN.
+    return config;
   }
 };
 
@@ -729,6 +729,31 @@ TEST(ServerProgram, CanBeToldNotToShare) {
     if (second) {
       const json known = json::parse(second->body)["usage"]["prompt_tokens_details"]["cached_tokens"];
       EXPECT_EQ(known > 0, sharing != "off") << sharing << ": " << known;
+    }
+    pthread_kill(program.native_handle(), SIGINT);
+    program.join();
+  }
+}
+
+TEST(ServerProgram, RoundsTheWeightsTo8BitsUnlessToldOtherwise) {
+  const Deadline deadline;
+  const std::string folder = kTinyModel.string();
+  const json expected = ExpectedEightBitAnswers()["chat"];
+  const std::string chat = json{{"messages", expected["messages"]}}.dump();
+  ASSERT_NE(expected["text"], expected["text_32"]);
+  for (const std::string bits : {"", "8", "32"}) {
+    std::vector<const char*> command = {"llm-server", folder.c_str(), "--threads", "1", "--port", "0"};
+    if (!bits.empty()) command.insert(command.end(), {"--bits", bits.c_str()});
+    Ready ready;
+    std::ostream out(&ready);
+    std::ostringstream error;
+    auto text = ready.text();
+    std::thread program([&] { llm::RunServer(command, out, error); });
+    const std::string address = text.get();
+    const httplib::Result answer = httplib::Client("127.0.0.1", std::stoi(address.substr(address.rfind(':') + 1))).Post(kChat, chat, kJson);
+    EXPECT_TRUE(answer);
+    if (answer) {
+      EXPECT_EQ(json::parse(answer->body)["choices"][0]["message"]["content"], expected[bits == "32" ? "text_32" : "text"]) << bits;
     }
     pthread_kill(program.native_handle(), SIGINT);
     program.join();

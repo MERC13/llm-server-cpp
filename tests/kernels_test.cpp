@@ -3,17 +3,23 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <span>
 #include <string>
 #include <vector>
+
+#include "kernels/eight_bit.h"
+#include "kernels/workers.h"
 
 namespace {
 
@@ -24,7 +30,9 @@ TEST(Kernels, KnowsWhatTheProcessorSupports) {
   std::ifstream file("/proc/cpuinfo");
   const std::string info{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
   std::map<std::string, Kernel> expected = {{"scalar", Kernel::kScalar}};
-  if (info.find(" avx512f ") != std::string::npos) expected["avx512"] = Kernel::kAvx512;
+  // The kernel needs the basic instructions, and the ones for 8-bit numbers.
+  const bool fast = info.find(" avx512f ") != std::string::npos && info.find(" avx512_vnni ") != std::string::npos;
+  if (fast) expected["avx512"] = Kernel::kAvx512;
 
   EXPECT_EQ(llm::SupportedKernels(), expected);
   EXPECT_EQ(llm::BestKernel(), expected.contains("avx512") ? Kernel::kAvx512 : Kernel::kScalar);
@@ -112,38 +120,67 @@ TEST(Kernels, MultiplyGivesTheSameBitsInAnyBlock) {
   }
 }
 
-// The scalar version is the reference for the fast one. They round differently, but only slightly.
-TEST(Kernels, FastKernelAgreesWithScalar) {
-  constexpr std::size_t kColumns = 4864;
-  std::vector<float> matrix(kColumns), x(kColumns);
-  float size = 0.0f;
-  for (std::size_t i = 0; i < kColumns; ++i) {
-    matrix[i] = std::sin(static_cast<float>(i));
-    x[i] = std::cos(static_cast<float>(3 * i));
-    size += std::abs(matrix[i] * x[i]);
-  }
-  const float expected = llm::Dot(matrix.data(), x.data(), kColumns);
-  for (const auto& [name, kernel] : llm::SupportedKernels()) {
-    std::vector<float> y(1);
-    llm::Multiply(kernel, {.matrix = matrix, .inputs = x, .outputs = y, .columns = kColumns}, 0, 1);
-    EXPECT_NEAR(y[0], expected, size * 1e-6f);
+// The scalar version is the reference for the fast one, and they agree to the last bit. With 8-bit weights, even
+// the smallest difference would grow: it can push a value over the middle between two numbers.
+TEST(Kernels, AllKernelsGiveTheSameBits) {
+  for (const std::size_t columns : {1, 7, 15, 16, 17, 24, 64, 100, 896, 4864}) {
+    std::vector<float> matrix(5 * columns), x(7 * columns), expected(35);
+    for (std::size_t i = 0; i < matrix.size(); ++i) matrix[i] = std::sin(static_cast<float>(i));
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::cos(static_cast<float>(3 * i));
+    llm::Multiply(Kernel::kScalar, {.matrix = matrix, .inputs = x, .outputs = expected, .columns = columns}, 0, 5);
+    for (const auto& [name, kernel] : llm::SupportedKernels()) {
+      std::vector<float> y(35);
+      llm::Multiply(kernel, {.matrix = matrix, .inputs = x, .outputs = y, .columns = columns}, 0, 5);
+      EXPECT_EQ(y, expected) << name << ", " << columns << " columns";
+    }
+    // And it's the right result, up to a little rounding.
+    double exact = 0.0, size = 0.0;
+    for (std::size_t i = 0; i < columns; ++i) {
+      exact += static_cast<double>(matrix[4 * columns + i]) * x[6 * columns + i];
+      size += std::abs(static_cast<double>(matrix[4 * columns + i]) * x[6 * columns + i]);
+    }
+    EXPECT_NEAR(expected[34], exact, size * 1e-6) << columns << " columns";
   }
 }
 
-// The kernels give nearly the same answers, so nothing else would notice if they were swapped. The
-// product 1.000244140625^2 has one bit too many for a float. The scalar kernel rounds it away before
-// adding, and AVX-512 adds first and rounds once.
-TEST(Kernels, EachKernelRoundsInItsOwnWay) {
-  const float x = 1.0f + std::ldexp(1.0f, -12);
-  std::vector<float> a(32, 0.0f), b(32, 0.0f);
-  a[0] = -1.0f;
-  b[0] = 1.0f + std::ldexp(1.0f, -11);
-  a[16] = b[16] = x;
-  for (const auto& [name, kernel] : llm::SupportedKernels()) {
-    std::vector<float> y(1);
-    llm::Multiply(kernel, {.matrix = a, .inputs = b, .outputs = y, .columns = 32}, 0, 1);
-    EXPECT_EQ(y[0], name == "avx512" ? std::ldexp(1.0f, -24) : 0.0f) << name;
+// Returns the shortest time of several runs, because other programs can only make a run longer.
+double Seconds(const std::function<void()>& work) {
+  double shortest = 1e9;
+  for (int n = 0; n < 20; ++n) {
+    const auto start = std::chrono::steady_clock::now();
+    work();
+    shortest = std::min(shortest, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
   }
+  return shortest;
+}
+
+// The results are the same, so only the time shows whether the fast kernel really runs. It's over 10 times as fast,
+// unless the compiler may use AVX-512 for the plain version too, as in a release build. That one is then only 3 times
+// slower with 32 bits.
+TEST(Kernels, TheFastKernelIsFast) {
+  if (!llm::SupportedKernels().contains("avx512")) GTEST_SKIP();
+  constexpr std::size_t kColumns = 512, kRows = 32;
+  const std::vector<float> weights(kRows * kColumns, 0.5f), x(8 * kColumns, 2.0f);
+  std::vector<float> y(8 * kRows);
+  llm::EightBitMatrix rounded(kRows, kColumns);
+  for (std::size_t row = 0; row < kRows; ++row) rounded.SetRow(row, std::span(weights).first(kColumns));
+  llm::Workers workers(1);
+  llm::EightBitInputs inputs;
+  inputs.Set(x, kColumns, workers);
+  std::map<Kernel, double> in_32_bits, in_8_bits;
+  for (const Kernel kernel : {Kernel::kScalar, Kernel::kAvx512}) {
+    in_32_bits[kernel] = Seconds([&] { llm::Multiply(kernel, {.matrix = weights, .inputs = x, .outputs = y, .columns = kColumns}, 0, kRows); });
+    in_8_bits[kernel] = Seconds([&] { llm::Multiply(kernel, rounded, inputs, y, 0, rounded.strips()); });
+  }
+#ifdef __AVX512F__
+  constexpr double kFaster = 1.5;
+#else
+  constexpr double kFaster = 3;
+#endif
+  EXPECT_LT(kFaster * in_32_bits[Kernel::kAvx512], in_32_bits[Kernel::kScalar]);
+  EXPECT_LT(3 * in_8_bits[Kernel::kAvx512], in_8_bits[Kernel::kScalar]);
+  std::printf("%.1f and %.1f times as fast\n", in_32_bits[Kernel::kScalar] / in_32_bits[Kernel::kAvx512],
+              in_8_bits[Kernel::kScalar] / in_8_bits[Kernel::kAvx512]);
 }
 
 // Sixteen separate running sums lose less to rounding than one: the 1 survives here because it
@@ -180,6 +217,24 @@ TEST(Kernels, SoftmaxHandlesLargeValues) {
   llm::Softmax(x);
 
   EXPECT_EQ(x, (std::vector<float>{0.5f, 0.5f, 0.0f}));
+}
+
+TEST(Kernels, FindsTheLargestMagnitude) {
+  EXPECT_EQ(llm::LargestMagnitude(std::vector<float>{}), 0.0f);
+  EXPECT_EQ(llm::LargestMagnitude(std::vector<float>{0.0f, -0.0f}), 0.0f);
+  const float infinity = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+  for (std::size_t place = 0; place < 35; ++place) {
+    std::vector<float> x(35, 0.5f);
+    for (const float value : {3.0f, -3.0f, infinity, -infinity}) {
+      x[place] = value;
+      EXPECT_EQ(llm::LargestMagnitude(x), std::abs(value)) << place;
+    }
+    x[(place + 7) % 35] = infinity;
+    for (const float value : {nan, -nan}) {
+      x[place] = value;
+      EXPECT_TRUE(std::isnan(llm::LargestMagnitude(x))) << place;
+    }
+  }
 }
 
 TEST(Kernels, WidenBf16KeepsEveryValue) {

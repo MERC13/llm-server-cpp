@@ -1,11 +1,14 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <span>
+#include <variant>
 #include <vector>
 
+#include "kernels/eight_bit.h"
 #include "kernels/kernels.h"
 #include "kernels/workers.h"
 #include "model/config.h"
@@ -13,9 +16,9 @@
 
 namespace llm {
 
-constexpr std::size_t kDefaultBlock = 48;
+constexpr std::size_t kDefaultBlock = 96;
 
-// How to run the math. None of this changes the answer, except that the kernels round differently.
+// How to run the math. None of this changes the answer.
 struct Compute {
   Workers& workers;
   Kernel kernel = BestKernel();
@@ -24,6 +27,10 @@ struct Compute {
   std::size_t block = kDefaultBlock;
 };
 
+// How the matrices are stored, which is almost all of the weights. The rest always has 32 bits. With 8 bits, the
+// answers are slightly different, but every token reads 3.5 times less memory.
+enum class WeightBits : std::uint8_t { k32, k8 };
+
 // The next few tokens of one sequence.
 struct Piece {
   std::span<const int> tokens;
@@ -31,20 +38,23 @@ struct Piece {
   bool wants_scores;  // Computing them takes a quarter of the weights, so skip it if there's more to read.
 };
 
-// A Qwen2 model with its weights as 32-bit floats. Nothing changes after loading, so any number of
-// threads can use one model at the same time, each with its own cache and workers.
+// A Qwen2 model. Nothing changes after loading, so any number of threads can use one model at the same time,
+// each with its own cache and workers.
 class Model {
  public:
   // Loads config.json and model.safetensors. Throws std::runtime_error if either is unusable.
-  static Model Load(const std::filesystem::path& folder);
+  static Model Load(const std::filesystem::path& folder, WeightBits bits = WeightBits::k32);
 
   // Calls `done_with` for each part of the file once it's no longer needed.
-  Model(const ModelConfig& config, std::span<const std::byte> weight_file,
+  Model(const ModelConfig& config, std::span<const std::byte> weight_file, WeightBits bits = WeightBits::k32,
         const std::function<void(std::span<const std::byte>)>& done_with = {});
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
   const ModelConfig& config() const { return config_; }
+
+  // Throws std::invalid_argument unless there are tokens and the vocabulary has all of them.
+  void CheckTokens(std::span<const int> tokens) const;
 
   // Adds tokens to the sequence in `cache`, block by block. Returns a score for every token that could
   // be next.
@@ -55,9 +65,18 @@ class Model {
   void Forward(std::span<const Piece> pieces, const Compute& compute, std::vector<float>& scores) const;
 
  private:
+  using Matrix = std::variant<Floats, EightBitMatrix>;
   struct Layer {
-    std::span<const float> attention_norm, q, q_bias, k, k_bias, v, v_bias, attention_out;
-    std::span<const float> mlp_norm, gate, up, mlp_out;
+    Floats attention_norm;
+    Matrix q;
+    Floats q_bias;
+    Matrix k;
+    Floats k_bias;
+    Matrix v;
+    Floats v_bias;
+    Matrix attention_out;
+    Floats mlp_norm;
+    Matrix gate, up, mlp_out;
   };
   struct Rotation {
     std::vector<float> cos, sin;
@@ -71,9 +90,21 @@ class Model {
   // Space for one block's intermediate results, kept because allocating it for every layer is slow.
   struct Scratch {
     Floats normed, change, queries, keys, values, mixed, gate, up;
+    EightBitInputs rounded;
   };
+  // One list of `columns` values after another.
+  struct FloatInputs {
+    std::span<const float> values;
+    std::size_t columns;
+  };
+  // What to multiply with matrices, in the same format as those.
+  using Inputs = std::variant<FloatInputs, const EightBitInputs*>;
 
-  void CheckTokens(std::span<const int> tokens) const;
+  void Embed(int token, std::span<float> out) const;
+  // Rounds the values if the matrices need that. The result is good until the next call.
+  Inputs Prepare(const Compute& compute, std::span<const float> values, std::size_t columns, EightBitInputs& rounded) const;
+  // Multiplies on all threads.
+  static void Multiply(const Compute& compute, const Matrix& matrix, const Inputs& inputs, std::span<float> outputs);
   // Runs all layers on a block of tokens, given as their embeddings in `x`, which it changes in place.
   void RunLayers(std::span<float> x, std::span<const Place> places, const Compute& compute) const;
   // These read scratch.normed and write scratch.change, which have hidden_size values for each token.
@@ -82,17 +113,15 @@ class Model {
   Rotation RotationAt(std::size_t position) const;
 
   ModelConfig config_;
-  // Owns every weight, one list per tensor. All the spans here point into these lists, so a copy's
-  // spans would point into the original.
-  std::vector<Floats> weights_;
-  std::span<const float> embeddings_, final_norm_;
+  Matrix embeddings_;
+  Floats final_norm_;
   std::vector<Layer> layers_;
 };
 
 // Throws std::invalid_argument unless the model can add `count` tokens to a prompt of this length.
 void CheckLength(const ModelConfig& config, std::size_t prompt, std::size_t count);
 
-// Returns the token with the highest score. Throws std::runtime_error if that isn't a finite number.
+// Returns the token with the highest score. Throws std::runtime_error if any score isn't a finite number.
 int Likeliest(std::span<const float> scores);
 
 // Continues the prompt by up to `count` tokens, always taking the one with the highest score. Calls
@@ -100,5 +129,9 @@ int Likeliest(std::span<const float> scores);
 // returns false.
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
               const std::function<bool(int token, std::span<const float> scores)>& on_token);
+
+// Returns the natural logarithm of the probability that the model gives each token of each text, except for the
+// first ones. All texts go through the model side by side, one token of each at a time, so all need memory at once.
+std::vector<std::vector<double>> LogLikelihoods(const Model& model, const std::vector<std::vector<int>>& texts, const Compute& compute);
 
 }  // namespace llm

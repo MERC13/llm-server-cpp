@@ -25,7 +25,7 @@ from transformers import AutoTokenizer
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = ROOT / "models/qwen2.5-0.5b-instruct"
 COUNT = 32  # Tokens for each answer.
-MAX_MEMORY = 3e9
+MAX_MEMORY = 1.7e9
 MIN_CHARACTERS = 5_000_000  # Less text than this means that some of it wasn't found.
 PIECE = 30_000  # Characters in one request, which is close to the most bytes if each one takes four.
 REPEATS = 3  # The fastest of these counts, because other programs can only slow one down.
@@ -41,7 +41,7 @@ MAX_LAST, MAX_KNOWN = 5.0, 0.5  # Seconds until the last of many new agents has 
 # 400, because the first answers are done before the last prompt is read. load_test.py uses longer answers.
 MAX_AGENTS_MEMORY = 60e6
 FULL_STEP, FULL_STEPS = 10e6, 16  # Memory is full when 4 more long chats take less than this. It fits about 35 of them.
-MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be about 2.
+MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be over 50.
 STDLIB = Path(json.__file__).parent.parent
 LICENSE = Path("/usr/share/common-licenses/Apache-2.0")
 
@@ -406,7 +406,10 @@ def main():
             sys.exit("the server did not start")
         port = int(address[1])
         client = Client(port)
-        seconds_for(Client(port), CHATS["agent"])  # The first pass takes some memory that stays.
+        first = seconds_for(Client(port), CHATS["agent"])  # The first pass takes some memory that stays.
+        if first > command_line:  # The command line read a prompt that is 20 times as long.
+            print(f"FAIL  {'speed':24} a short prompt took {first:.1f} s, so the other checks would take hours")
+            sys.exit(1)
         results += share_instructions(port, server.pid, agents, follow_up, wanted_next)
         for (name, chat), wanted in zip(CHATS.items(), expected, strict=True):
             request = {"messages": messages(chat), "max_tokens": COUNT, "temperature": 0}
