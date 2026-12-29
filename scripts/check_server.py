@@ -406,7 +406,10 @@ def main():
             sys.exit("the server did not start")
         port = int(address[1])
         client = Client(port)
-        seconds_for(Client(port), CHATS["agent"])  # The first pass takes some memory that stays.
+        first = seconds_for(Client(port), CHATS["agent"])  # The first pass takes some memory that stays.
+        if first > command_line:  # The command line read a prompt that is 20 times as long.
+            print(f"FAIL  {'speed':24} a short prompt took {first:.1f} s, so the other checks would take hours")
+            sys.exit(1)
         results += share_instructions(port, server.pid, agents, follow_up, wanted_next)
         for (name, chat), wanted in zip(CHATS.items(), expected, strict=True):
             request = {"messages": messages(chat), "max_tokens": COUNT, "temperature": 0}

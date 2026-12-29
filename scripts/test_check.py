@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMEOUT = 450  # Seconds for one case. None should need half of this.
+TIMEOUT = 450  # Seconds for one case. The slowest needs about half of this.
 
 FILE, TEST = "src/model/mapped_file.cpp", "tests/mapped_file_test.cpp"
 PIPE_TEST = "TEST(MappedFile, PipeThrows) {"
@@ -170,14 +170,18 @@ GROUPS = [
          "built without the sanitizers"),
     ],
 ]  # fmt: skip
-# The first two bugs once got past every check. This runs alone, because the real model needs the memory.
-REAL_CASE = ("server slow, leaking and blocking", [REAL],
-             [("src/server/program.cpp", ".kernel = options.kernel", ".kernel = Kernel::kScalar"),
-              ("src/server/server.cpp", "tokens = Read([&] {", "tokens = std::invoke([&] {"),
-              ("src/server/server.cpp", "http_.set_keep_alive_parking(true);", ""),
-              ("src/server/server.cpp", "kMoreRequests = 128;", "kMoreRequests = 0;"),
-              ("src/server/scheduler.cpp", "std::min(job->unread(), room)", "job->unread()")],
-             {}, False, "FAIL  speed", "FAIL  peak memory", "FAIL  no pauses", "FAIL  health in a crowd")  # fmt: skip
+# The slow server and the first bug of the other case once got past every check. These run alone, because the real
+# model needs the memory. The slow server has a case of its own: with 8-bit weights, it's 50 times slower.
+REAL_CASES = [
+    ("server slow", [REAL], [("src/server/program.cpp", ".kernel = options.kernel", ".kernel = Kernel::kScalar")],
+     {}, False, "FAIL  speed"),
+    ("server leaking and blocking", [REAL],
+     [("src/server/server.cpp", "tokens = Read([&] {", "tokens = std::invoke([&] {"),
+      ("src/server/server.cpp", "http_.set_keep_alive_parking(true);", ""),
+      ("src/server/server.cpp", "kMoreRequests = 128;", "kMoreRequests = 0;"),
+      ("src/server/scheduler.cpp", "std::min(job->unread(), room)", "job->unread()")],
+     {}, False, "FAIL  peak memory", "FAIL  no pauses", "FAIL  health in a crowd"),
+]  # fmt: skip
 
 
 def sh(command, cwd):
@@ -236,7 +240,7 @@ def try_case(folder, case):
         (folder / path).write_text(text)
     only = " ".join(f"--only '{check}'" for check in checks)
     try:
-        code, output, errors = in_copy(f"scripts/check.py {only}", folder, case is REAL_CASE)
+        code, output, errors = in_copy(f"scripts/check.py {only}", folder, case in REAL_CASES)
     except subprocess.TimeoutExpired:
         return f"FAIL  {name}: check.py took longer than {TIMEOUT} s"
     finally:
@@ -272,10 +276,10 @@ def work(n):
         return lines
 
 
-def real_case():
+def real_case(case):
     with tempfile.TemporaryDirectory(prefix="fool-check-") as folder:
         make_copy(Path(folder))
-        line, seconds = timed(try_case, Path(folder), REAL_CASE)
+        line, seconds = timed(try_case, Path(folder), case)
         return f"{line}  [{seconds}]"
 
 
@@ -307,10 +311,11 @@ def main():
         results = [line for lines in pool.map(work, range(len(GROUPS))) for line in lines]
         more = paused.result()
         print("\n".join(more), flush=True)
-    more.append(real_case())
-    print(more[-1])
+    for case in REAL_CASES:
+        more.append(real_case(case))
+        print(more[-1], flush=True)
     results += more
-    cases = sum(len(group) for group in GROUPS) + 3  # paused_programs has two, and real_case is one.
+    cases = sum(len(group) for group in GROUPS) + len(REAL_CASES) + 2  # paused_programs has two.
     good = sum(line.startswith("pass") for line in results)
     print(f"\n{good} of {cases} cases behave as expected")
     sys.exit(good != cases)

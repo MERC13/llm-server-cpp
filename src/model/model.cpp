@@ -14,7 +14,7 @@ namespace llm {
 namespace {
 
 constexpr auto kNotFinite = "the model's scores are not finite numbers";
-constexpr float kLargestWeight = 1e6f;  // In the real model, it's 214.
+constexpr auto kLargestWeight = static_cast<float>(1u << 20u);  // In the real model, it's 214.
 
 void Add(std::span<const float> x, std::span<float> total) {
   for (std::size_t i = 0; i < x.size(); ++i) total[i] += x[i];
@@ -124,19 +124,19 @@ void Model::Embed(int token, std::span<float> out) const {
 }
 
 Model::Inputs Model::Prepare(const Compute& compute, std::span<const float> values, std::size_t columns, EightBitInputs& rounded) const {
-  if (std::holds_alternative<Floats>(embeddings_)) return {.values = values, .columns = columns, .rounded = nullptr};
+  if (std::holds_alternative<Floats>(embeddings_)) return FloatInputs{.values = values, .columns = columns};
   rounded.Set(values, columns, compute.workers);
-  return {.values = values, .columns = columns, .rounded = &rounded};
+  return &rounded;
 }
 
 void Model::Multiply(const Compute& compute, const Matrix& matrix, const Inputs& inputs, std::span<float> outputs) {
   if (const auto* rounded = std::get_if<EightBitMatrix>(&matrix)) {
     return compute.workers.ForEach(rounded->strips(), [&](std::size_t first, std::size_t last) {
-      llm::Multiply(compute.kernel, *rounded, *inputs.rounded, outputs, first, last);
+      llm::Multiply(compute.kernel, *rounded, *std::get<const EightBitInputs*>(inputs), outputs, first, last);
     });
   }
-  const Product product{
-      .matrix = std::get<Floats>(matrix), .inputs = inputs.values, .outputs = outputs, .columns = inputs.columns};
+  const auto& [values, columns] = std::get<FloatInputs>(inputs);
+  const Product product{.matrix = std::get<Floats>(matrix), .inputs = values, .outputs = outputs, .columns = columns};
   compute.workers.ForEach(product.matrix.size() / product.columns, [&](std::size_t first, std::size_t last) {
     llm::Multiply(compute.kernel, product, first, last);
   });

@@ -123,17 +123,25 @@ void Multiply(Kernel kernel, const EightBitMatrix& matrix, const EightBitInputs&
   for (std::size_t strip = first_strip; strip < last_strip; ++strip) {
     const std::span<const EightBitMatrix::Tile> tiles = matrix.Strip(strip);
     const std::size_t first_row = strip * kStripRows, rows = std::min(kStripRows, matrix.rows() - first_row);
-    for (std::size_t n = 0; n < inputs.size();) {
+    if (kernel == Kernel::kScalar) {
+      for (std::size_t n = 0; n < inputs.size(); ++n) {
+        for (std::size_t row = 0; row < rows; ++row) {
+          outputs[n * matrix.rows() + first_row + row] = Dot(tiles, row, inputs.Input(n));
+        }
+      }
+      continue;
+    }
+    for (std::size_t n = 0; n < inputs.size(); n += 8) {
       float* out = &outputs[n * matrix.rows() + first_row];
-      if (kernel == Kernel::kScalar) {
-        for (std::size_t row = 0; row < rows; ++row) out[row] = Dot(tiles, row, inputs.Input(n));
-        ++n;
-      } else if (inputs.size() - n >= 8) {
-        MultiplyStrip<8>(tiles, inputs, n, out, matrix.rows(), rows);
-        n += 8;
-      } else {
-        MultiplyStrip<1>(tiles, inputs, n, out, matrix.rows(), rows);
-        ++n;
+      switch (inputs.size() - n) {
+        case 1: MultiplyStrip<1>(tiles, inputs, n, out, matrix.rows(), rows); break;
+        case 2: MultiplyStrip<2>(tiles, inputs, n, out, matrix.rows(), rows); break;
+        case 3: MultiplyStrip<3>(tiles, inputs, n, out, matrix.rows(), rows); break;
+        case 4: MultiplyStrip<4>(tiles, inputs, n, out, matrix.rows(), rows); break;
+        case 5: MultiplyStrip<5>(tiles, inputs, n, out, matrix.rows(), rows); break;
+        case 6: MultiplyStrip<6>(tiles, inputs, n, out, matrix.rows(), rows); break;
+        case 7: MultiplyStrip<7>(tiles, inputs, n, out, matrix.rows(), rows); break;
+        default: MultiplyStrip<8>(tiles, inputs, n, out, matrix.rows(), rows);
       }
     }
   }

@@ -97,19 +97,13 @@ TEST(Cli, PrintsHowLikelyEachTokenOfATextIs) {
     EXPECT_EQ(result.error, "");
     EXPECT_EQ(result.code, 0);
     const auto expected = llm::LogLikelihoods(llm::Model::Load(kTinyModel, bits), texts, {.workers = workers});
-    std::istringstream lines(result.out);
-    std::string line;
+    std::ostringstream lines;
+    lines.precision(10);
     for (const std::vector<double>& likelihoods : expected) {
-      ASSERT_TRUE(std::getline(lines, line));
-      std::istringstream numbers(line);
-      for (const double likelihood : likelihoods) {
-        double found{};
-        ASSERT_TRUE(numbers >> found);
-        EXPECT_NEAR(found, likelihood, 1e-8) << name << " bits";
-      }
-      EXPECT_FALSE(numbers >> line);
+      for (const double likelihood : likelihoods) lines << likelihood << " ";
+      lines << "\n";
     }
-    EXPECT_FALSE(std::getline(lines, line));
+    EXPECT_EQ(result.out, lines.str()) << name << " bits";
   }
 }
 

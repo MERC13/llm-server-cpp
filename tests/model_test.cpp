@@ -465,12 +465,13 @@ TEST(Model, NoticesAWrongBitThatMakesAWeightHuge) {
     };
     EXPECT_NE(LoadError([](json&) {}, flip).find("has values that are"), std::string::npos) << place;
   }
-  // The largest real weight is 214, and a million is still accepted.
+  // The largest real weight is 214. Everything up to 2^20 is accepted, and nothing above.
   const auto set = [](std::uint16_t bits) {
     return [bits](std::span<char> data) { std::memcpy(&data[2000], &bits, sizeof(bits)); };
   };
-  EXPECT_EQ(LoadError([](json&) {}, set(0x4974)), "");                                     // 999,424
-  EXPECT_NE(LoadError([](json&) {}, set(0xC975)).find("too large"), std::string::npos);    // -1,003,520
+  EXPECT_EQ(LoadError([](json&) {}, set(0x4980)), "");
+  EXPECT_NE(LoadError([](json&) {}, set(0x4981)).find("too large"), std::string::npos);
+  EXPECT_NE(LoadError([](json&) {}, set(0xC981)).find("too large"), std::string::npos);
 }
 
 // No weights that load are known to cause this, so a setting that ParseConfig would refuse has to.

@@ -92,12 +92,13 @@ class Model {
     Floats normed, change, queries, keys, values, mixed, gate, up;
     EightBitInputs rounded;
   };
-  // What to multiply with matrices, one list of `columns` values after another.
-  struct Inputs {
+  // One list of `columns` values after another.
+  struct FloatInputs {
     std::span<const float> values;
     std::size_t columns;
-    const EightBitInputs* rounded;  // The same values, only if the matrices have 8 bits.
   };
+  // What to multiply with matrices, in the same format as those.
+  using Inputs = std::variant<FloatInputs, const EightBitInputs*>;
 
   void Embed(int token, std::span<float> out) const;
   // Rounds the values if the matrices need that. The result is good until the next call.

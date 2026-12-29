@@ -43,6 +43,9 @@ class EightBitMatrix {
   std::vector<Tile, CacheAligned<Tile>> tiles_;
 };
 
+// The scales fill one line of the processor's cache and the numbers eight, so every load is from a single line.
+static_assert(sizeof(EightBitMatrix::Tile) == 64 + 512);
+
 // What a matrix is multiplied with: one input after another, each with a value for every column.
 class EightBitInputs {
  public:

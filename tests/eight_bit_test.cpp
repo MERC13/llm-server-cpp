@@ -116,6 +116,8 @@ TEST(EightBit, MultiplyIsExactForWholeNumbersOfAnyShape) {
   }
 }
 
+TEST(EightBit, StartsWithoutInputs) { EXPECT_EQ(EightBitInputs().size(), 0u); }
+
 // The processor has a similar instruction that stops at the largest number it can hold.
 TEST(EightBit, TheLargestNumbersDoNotOverflow) {
   constexpr std::size_t kColumns = 4864;
