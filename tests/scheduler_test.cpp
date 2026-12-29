@@ -477,6 +477,46 @@ TEST_F(SharingTest, WaitsForAPromptWithOneTokenLeft) {
   EXPECT_EQ(c->known(), 48u);
 }
 
+// Room for 47 tokens in each pass. Without sharing, c can't use what b reads, so both read everything in the same
+// pass. With sharing, c would wait for b.
+TEST_F(SharingTest, NobodyWaitsForTextThatIsNotShared) {
+  compute_.block = 48;
+  llm::Scheduler scheduler(model_, compute_, {.sharing = false});
+  const auto a = StartAndHold(scheduler, 'a', 4);
+  const auto b = Start(scheduler, 'b', Text(1, 20), 1), c = Start(scheduler, 'c', Text(1, 20), 1);
+  go_on_.release();
+  for (const auto& answer : {a, b, c}) All(*answer);
+  EXPECT_EQ(order_, "a" "abc" "aa");
+}
+
+// In passes with room for 4, d and b first read 2 tokens each. Then the shorter c comes, which is the first block of
+// b, and gets b's share until d's client leaves. By then c has read 6 tokens of the block and b only 2, but b can't
+// use a block that it has started, so it goes on itself: 2 tokens in each of the 5 passes that c still needs, and
+// then its last 8 in 2 passes.
+TEST_F(SharingTest, FinishesABlockThatItHasStarted) {
+  compute_.block = 5;
+  llm::Scheduler scheduler(model_, compute_, {});
+  std::shared_ptr<llm::Answer> b, c, d;
+  int passes = 0;
+  const auto a = scheduler.Start({1}, 16, [&](int) {
+    order_ += 'a';
+    if (++passes == 1) {
+      holding_.release();
+      go_on_.acquire();
+    }
+    if (passes == 2) c = Start(scheduler, 'c', Text(1, 16), 1);
+    if (passes == 5) d.reset();
+    return false;
+  });
+  holding_.acquire();
+  d = Start(scheduler, 'd', Text(20, 21), 1);
+  b = Start(scheduler, 'b', Text(1, 20), 1);
+  go_on_.release();
+  All(*a);
+  for (const auto& answer : {b, c}) All(*answer);
+  EXPECT_EQ(order_, "a" "a" "aaa" "aaaa" "ac" "a" "ab" "aaaa");
+}
+
 // Their second blocks are the same, but not their first ones, so neither can use what the other one reads. Each
 // pass reads one block of both.
 TEST_F(SharingTest, DoesNotWaitForSomeoneWithAnotherStart) {

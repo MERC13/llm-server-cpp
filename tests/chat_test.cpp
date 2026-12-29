@@ -30,6 +30,8 @@ TEST(Chat, PromptsMatchHuggingFace) {
     const llm::ChatRequest request = Parse({{"messages", expected["messages"]}});
     EXPECT_EQ(format.Prompt(request.messages), expected["prompt"].get<std::vector<int>>()) << expected["messages"];
   }
+  const std::vector<llm::Message> usual = {{"system", "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."}};
+  EXPECT_EQ(format.Prompt({}), format.Prompt(usual));
 }
 
 TEST(Chat, AMessageCannotPretendToBeAnother) {
@@ -106,7 +108,8 @@ TEST(ChatRequest, RejectsWhatItCannotDo) {
            {{"modalities", json::array({"audio"})}}, {{"repetition_penalty", 1.1}}, {{"something_new", 1}},
            {{"stream", 1}}, {{"stream", "true"}}, {{"stream_options", true}}, {{"stream_options", {{"other", 1}}}},
            {{"stream_options", {{"include_usage", 1}}}}, {{"messages", nullptr}}, {{"messages", "hi"}},
-           {{"messages", json::array()}}, {{"messages", {{"role", "user"}, {"content", "x"}}}}}) {
+           {{"messages", json::array()}}, {{"messages", {{"role", "user"}, {"content", "x"}}}},
+           {{"messages", {{"first", kHello[0]}}}}}) {
     try {
       Parse(changes);
       ADD_FAILURE() << "accepted " << changes;
@@ -123,6 +126,7 @@ TEST(ChatRequest, RejectsUnusableMessages) {
         R"({"role": "user", "content": 5})", R"({"role": 5, "content": "x"})", R"({"role": "tool", "content": "x"})",
         R"({"role": "User", "content": "x"})", R"({"role": "user", "content": ["x"]})",
         R"({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]})",
+        R"({"role": "user", "content": [{"type": "image_url", "text": "x"}]})",
         R"({"role": "user", "content": [{"type": "text"}]})",
         R"({"role": "user", "content": [{"type": "text", "text": "x", "other": 1}]})",
         R"({"role": "assistant", "content": "x", "tool_calls": [{"id": "1"}]})",
@@ -149,6 +153,9 @@ TEST(ChatRequest, LimitsNesting) {
     EXPECT_THROW(llm::ParseChatRequest(hello + "\"" + name + "\": " + nested(400000) + "}"), std::invalid_argument);
   }
   EXPECT_THROW(llm::ParseTokenizeRequest("{\"content\": " + nested(400000) + "}"), std::invalid_argument);
+  std::string hidden;  // Each level has a text that seems to close it.
+  for (int n = 0; n < 200; ++n) hidden += R"(["]",)";
+  EXPECT_THROW(llm::ParseChatRequest(hello + "\"metadata\": " + hidden + "1" + std::string(200, ']') + "}"), std::invalid_argument);
 }
 
 // Brackets in text aren't levels.

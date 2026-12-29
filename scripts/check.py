@@ -258,6 +258,17 @@ def code_part(line):
     return ("" if code.lstrip().startswith("#") else code), in_string
 
 
+def condition_edge(code, at, step):
+    """Goes from `at` to where this part of a condition ends, to the left or the right, and returns the place after."""
+    depth, stops = 0, (r"(?:&& |\|\| |return | = |\? |, )$" if step < 0 else r" (?:&&|\|\||\?)(?: |$)|[;,]")
+    while 0 <= at < len(code):
+        depth += step * ((code[at] in "([{") - (code[at] in ")]}"))
+        if depth < 0 or depth == 0 and (re.search(stops, code[: at + 1]) if step < 0 else re.match(stops, code[at:])):
+            break
+        at += step
+    return at
+
+
 def broken_lines(line):
     """Yields broken versions of one line of C++. Some won't compile; those are counted later."""
     code, in_string = code_part(line)
@@ -272,6 +283,10 @@ def broken_lines(line):
         for m in re.finditer(pattern, code):
             if not in_string(m):
                 yield code[: m.start()] + replacement + code[m.end() :]
+    for m in re.finditer(r" (?:&&|\|\|) ", code):
+        if not in_string(m):
+            yield code[: condition_edge(code, m.start() - 1, -1) + 1] + code[m.end() :]
+            yield code[: m.start()] + code[condition_edge(code, m.end(), 1) :]
     for m in re.finditer(NUMBER, code):
         if not in_string(m):
             changed = str(int(m[0]) + 1) if m[0].isdigit() else f"({m[0]} + 1)"

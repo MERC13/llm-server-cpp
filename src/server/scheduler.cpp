@@ -132,17 +132,18 @@ bool Scheduler::HasMemoryFor(const Job& next) const {
 }
 
 auto Scheduler::ReaderFor(Jobs::iterator job) -> Jobs::iterator {
-  const std::size_t block = job->cache.length() / KvBlock::kTokens, end = (block + 1) * KvBlock::kTokens;
+  const std::size_t end = (job->cache.length() / KvBlock::kTokens + 1) * KvBlock::kTokens;  // Of its next block.
   // It has to read the last token itself, and the rest of a block that it has started.
   if (!limits_.sharing || job->cache.length() % KvBlock::kTokens != 0 || end >= job->tokens.size()) return job;
   std::vector<Jobs::iterator> same;
   for (auto other = running_.begin(); other != running_.end(); ++other) {
-    if (other->cache.length() / KvBlock::kTokens == block && other->tokens.size() >= end &&
+    if (other->tokens.size() >= end &&
         std::ranges::equal(std::span(other->tokens).first(end), std::span(job->tokens).first(end))) {
       same.push_back(other);
     }
   }
-  // Whoever has read the most of it, or the first of them if they are equally far.
+  // Whoever has read the most of it, or the first of them if they are equally far. Nobody has read all of it, because
+  // then this request would have it too.
   return *std::ranges::max_element(same, {}, [](const auto other) { return other->cache.length(); });
 }
 

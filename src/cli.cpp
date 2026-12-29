@@ -81,8 +81,8 @@ void Run(const Options& options, std::istream& in, std::ostream& out, std::ostre
     });
     out << "\n";
     file.flush();
-    if (!options.score_prefix.empty() && !file) throw std::runtime_error("cannot write " + path);
-    if (options.stats && !times.empty()) {
+    if (!file) throw std::runtime_error("cannot write " + path);
+    if (options.stats) {
       error << "prompt_tokens=" << prompt.size() << " first_token_seconds=" << times.front()
             << " tokens=" << times.size() << " last_token_seconds=" << times.back() << "\n";
     }

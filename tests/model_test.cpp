@@ -70,6 +70,7 @@ TEST(Config, RejectsWhatTheModelCodeDoesNotSupport) {
       {"rope_theta", 1.0},          {"max_position_embeddings", 0},
       {"rope_parameters", json{{"rope_type", "linear"}, {"factor", 2.0}}},
       {"a_setting_from_the_future", 1},
+      {"vocab_size", -1},           {"num_hidden_layers", 2.5},
   };
   for (const auto& [key, value] : cases) {
     json config = TinyConfig();

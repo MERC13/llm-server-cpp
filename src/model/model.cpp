@@ -91,7 +91,7 @@ Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file,
 void Model::CheckTokens(std::span<const int> tokens) const {
   if (tokens.empty()) throw std::invalid_argument("there are no tokens to add");
   for (const int token : tokens) {
-    if (token < 0 || static_cast<std::size_t>(token) >= config_.vocab_size) {
+    if (static_cast<std::size_t>(token) >= config_.vocab_size) {  // Negative ones turn into huge ones.
       throw std::invalid_argument("token " + std::to_string(token) + " is not in the vocabulary");
     }
   }
