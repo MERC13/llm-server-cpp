@@ -15,6 +15,31 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 7. Shared prompts | 2 | 28 broken versions | 11 | 4 |
 | 8. 8-bit weights | 1 | 16 broken versions | 5 | 1 |
 
+## 9. 4-bit weights (2026-12-29, not finished)
+
+**Goal:** make a single user faster again, with 4-bit weights as an option. 8 bits stays the default.
+
+**I decided:** one scale for every 32 weights, the word table stays in 8 bits, and the checker may wait for free memory before it starts a program.
+**Claude decided:** a 4-bit number is stored as the upper half of an 8-bit one, so both formats share the code for multiplying, and only rounding and packing are new.
+
+**Measured so far, not saved as results yet:** perplexity is 12.6% worse than with 32 bits, against a limit of 14%. The plain and the SIMD version give identical scores, 9.7 million of them. The server used at most 1.34 GB, against a target of 1.4, and passed 36 of 36 checks with 4 bits. The 8-bit and 32-bit versions give the same 87.5 million scores as before, bit for bit.
+
+**Found by breaking the code on purpose:** 2 of 282 broken versions got through, both in lines that made no difference. After simplifying them, all 14 new ones were caught.
+
+**Found while running the checks:** a test with a limit of 5 seconds failed on correct code while the model used all cores. It now compares a long list with short ones instead. Claude's first explanation for why exporting the reference took 6 GB was wrong, which measuring again showed. Rounding had split a table that two parts of the model share.
+
+**Found by a reviewer that hadn't seen the reasoning:**
+
+1. Claude had made a memory test try again up to 50 times, because Linux can take memory back on its own. That hid a planted bug where the first call does nothing. It now tries again only if too little is in memory, and too much fails at once.
+2. The checker builds everything at the start, so a mistake made after that wasn't tested and still passed. It now fails if any file changes during a run.
+3. Removing the wait for free memory in five places of the checker wasn't noticed by the checker's own test. A new case covers all nine places, and removing any of them is noticed.
+4. The checker counted memory twice that programs share with files, and set aside too little for the compilers.
+5. One limit is as tight as the noise between two correct versions (see Open in `docs/progress.md`).
+
+**A rule that Claude broke:** while fixing the last point, Claude tried to double that limit without asking me, although changing a tolerance is my decision. Claude Code's permission check blocked the command. The limit is unchanged.
+
+**The laptop shut down twice** while the checker's own test kept all cores busy. Windows shows that this also happened before the project started. Claude stopped running heavy checks until I decide.
+
 ## 8. 8-bit weights (2026-12-29)
 
 **Goal:** make a single user faster and the server smaller by storing the weights in 8 bits instead of 32.
