@@ -297,14 +297,16 @@ def check_real_model():
     code, output = build("release")
     if code:
         return False, "does not build", tail(output)
-    results = []
-    for command in (["check_model.py"], ["check_server.py"], ["check_server.py", "--bits", "4"]):
+    output, stopped = "", ""
+    for script in ("check_server.py", "check_server.py --bits 4", "check_model.py"):
         with MEMORY_FOR.reserve(REAL_MEMORY):  # One after the other, because each needs 3 GB.
-            results.append(run([str(python), f"scripts/{command[0]}", *command[1:]]))
-    output = "\n".join(text for _, text in results)
+            code, text = run([str(python), *f"scripts/{script}".split()])
+        output += text + "\n"
+        if code:  # The others take minutes and couldn't change the result.
+            stopped = f", and {script} failed, so the rest didn't run"
+            break
     passed = len(re.findall(r"^pass ", output, re.M))
-    detail = f"{passed} of {len(re.findall('^(?:pass|FAIL) ', output, re.M))} targets met"
-    return not any(code for code, _ in results), detail, output
+    return not stopped, f"{passed} of {len(re.findall('^(?:pass|FAIL) ', output, re.M))} targets met{stopped}", output
 
 
 # --- Breaking the code on purpose ---

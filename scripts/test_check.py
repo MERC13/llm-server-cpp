@@ -397,7 +397,7 @@ def every_program_waits():
     sys.path.insert(0, str(ROOT / "scripts"))
     import check
 
-    large = ["--build", "ctest", "clang-tidy", "load_model_fuzz", "chat_request_fuzz", "check_model.py", "check_server.py"]
+    large = ["--build", "ctest", "clang-tidy", "load_model_fuzz", "chat_request_fuzz", "check_server.py", "check_model.py"]
     waited, run, run_unless_stuck = {}, check.run, check.run_unless_stuck
 
     def note(name):
@@ -408,7 +408,7 @@ def every_program_waits():
         if name is None:
             return run(command, *args, **kwargs)
         note(name)
-        return 1, ""  # As if it had failed, so nothing large really starts here.
+        return int(name not in large[-2:]), ""  # Nothing large really starts here. The last two pretend to work.
 
     def noted(name, action):
         def start(*args, **kwargs):
