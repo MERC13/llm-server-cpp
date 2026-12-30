@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Compare this server with llama.cpp's, on the same model, questions, threads and computer. Saves the raw results.
 
-  scripts/compare.py            speed and memory, about 20 minutes; needs a clean git state
-  scripts/compare.py --quality  perplexity of both on the same tokens, and what the weights take; also saved
-  scripts/compare.py --trial    one round of the speed test without saving
+  scripts/compare.py              speed and memory, about 30 minutes; needs a clean git state
+  scripts/compare.py --quality    perplexity of both on the same tokens, and what the weights take; also saved
+  scripts/compare.py --trial      one round of the speed test without saving
+  scripts/compare.py --show FILE  the table of a saved speed test, and every gap over 20%
 
 It gets llama.cpp at a fixed commit and builds it with its own default options, which use everything that this
 processor has. llama.cpp's own tools make its model files from the same weights that our server reads. Qwen also offers
@@ -39,11 +40,18 @@ THREADS, ROUNDS = 16, 5
 # Like our server's own limits: 16 requests at a time and 33,024 tokens in memory for all of them together.
 # --kv-unified lets requests share the start of their prompts, as ours do. --cache-ram 0 leaves out a second copy of
 # old prompts, which ours doesn't have either. --temp 0 always takes the most likely token, the only thing ours can do.
-SETTINGS = ["--parallel", "16", "--kv-unified", "--ctx-size", "33024", "--cache-ram", "0", "--temp", "0"]
+# --load-mode none saves it up to 200 MB: otherwise it keeps the file in memory next to a rearranged copy.
+SETTINGS = ["--parallel", "16", "--kv-unified", "--ctx-size", "33024", "--cache-ram", "0", "--temp", "0", "--load-mode", "none"]
 SERVERS = {f"{name}, {bits} bits": command for bits in (8, 4) for name, command in {
     "ours": ["build/release/llm-server", MODEL, "--bits", str(bits), "--threads", str(THREADS)],
     "llama.cpp": [str(LLAMA / "build/bin/llama-server"), "--model", str(FILES[bits]),
                   "--threads", str(THREADS), *SETTINGS]}.items()}  # fmt: skip
+# llama.cpp can use another number of threads for prompts. With two for each core it reads them faster. Ours has one
+# setting for both, so this isn't the same number of threads any more, and it's shown on its own.
+MORE = ", 32 threads for prompts"
+SERVERS |= {name + MORE: [*command, "--threads-batch", "32"] for name, command in SERVERS.items() if name.startswith("llama.cpp")}
+AGAIN = "same chats again"
+LONG = "Count from 1 to 2000 for a game about {}. Write only the numbers, separated by spaces."  # Nobody ends early.
 BOOST = "SCHEME_CURRENT SUB_PROCESSOR be337238-0d82-4146-a960-4f3749d470c7"  # Windows' "Processor performance boost mode".
 PIECE, PIECES = 512, 150  # Tokens in each piece of the text, and how many pieces from its start.
 
@@ -119,13 +127,13 @@ def one_round(name, number):
         for users in USERS:
             system = instructions(100 * USERS.index(users) + number + 1)
             found[name_of("chat", users)] = run(server.port, "You are a helpful assistant.", users)
+            if users == USERS[-1]:
+                found[name_of(AGAIN, users)] = run(server.port, "You are a helpful assistant.", users)
             found[name_of("new agents", users)] = run(server.port, system, users)
             found[name_of("known agents", users)] = run(server.port, system, users, question=FACTS)
         memory = server.memory()
     finally:
         server.stop()
-    if name.startswith("llama.cpp") and "prompt sharing between slots is enabled" not in server.log.read_text():
-        sys.exit("llama.cpp didn't share prompts, so this wouldn't be a fair comparison")
     return found, memory
 
 
@@ -133,14 +141,15 @@ def most_memory(name):
     """16 agents with long answers fill the cache. Ours only takes memory for it then, llama.cpp when it starts."""
     server = Running(name)
     try:
-        users = run(server.port, instructions(0), USERS[-1], LONGEST_ANSWER)
-        return server.memory() | {"tokens": sum(user["prompt_tokens"] + user["completion_tokens"] for user in users)}
+        users = run(server.port, instructions(0), USERS[-1], LONGEST_ANSWER, question=LONG)
+        return server.memory() | {"answers": [user["completion_tokens"] for user in users]}
     finally:
         server.stop()
 
 
 def speed(trial):
     results, memory = {name: {} for name in SERVERS}, {name: [] for name in SERVERS}
+    files = {path.name: same_weights(gguf(path), bits) for bits, path in FILES.items()}
     for number in range(1 if trial else ROUNDS):
         for name in list(SERVERS)[:: -1 if number % 2 else 1]:
             found, used = one_round(name, number)
@@ -148,29 +157,63 @@ def speed(trial):
             for workload, users in found.items():
                 results[name].setdefault(workload, []).append(users)
             print(f"{time.strftime('%T')} round {number + 1}: {name}", flush=True)
-    most = {} if trial else {name: most_memory(name) for name in SERVERS}
+    most = {name: most_memory(name) for name in SERVERS if MORE not in name}
+    found = {"files_have_the_original_weights": files, "memory": memory, "memory_long_answers": most, "runs": results}
+    show(found)
+    return found, check_speed(found)
 
-    # The same questions have to be the same tokens, and every answer has to be equally long.
-    prompts = {name: [user["prompt_tokens"] for runs in found.values() for one in runs for user in one] for name, found in results.items()}
-    lengths = {user["completion_tokens"] for found in results.values() for runs in found.values() for one in runs for user in one}
-    for workload in results["ours, 8 bits"]:
-        print(f"\n{workload:22}" + "".join(f"{column:>30}" for column in [*MEASURES, "between tokens, ms: p50", "p99", "tokens known"]))
-        for name, found in results.items():
-            runs, columns = found[workload], []
-            for function in MEASURES.values():
-                values = [function(one) for one in runs]
-                columns.append(f"{statistics.median(values):.4g} ({min(values):.4g} to {max(values):.4g})")
-            pauses = [1000 * (b - a) for one in runs for user in one for a, b in zip(user["times"], user["times"][1:])]
-            known = [user["prompt_tokens_details"]["cached_tokens"] for one in runs for user in one]
-            columns += [*(f"{np.percentile(pauses, percent):.1f}" for percent in (50, 99)), f"{min(known)} to {max(known)}"]
-            print(f"  {name:20}" + "".join(f"{column:>30}" for column in columns))
+
+def check_speed(found):
+    """What has to be true for a fair comparison."""
+    runs, long = found["runs"], [used["answers"] for used in found["memory_long_answers"].values()]
+    users = {name: [user for runs in all_runs.values() for one in runs for user in one] for name, all_runs in runs.items()}
+
+    def known(workload, unknown):
+        """Whether all but some of the requests of each run could use the start of a prompt that was already read."""
+        return all(sum(user["prompt_tokens_details"]["cached_tokens"] < 1000 for user in one) <= unknown
+                   for all_runs in runs.values() for count in USERS[1:] for one in all_runs[name_of(workload, count)])  # fmt: skip
+
+    return {"the files hold the original weights, rounded as their formats say": all(found["files_have_the_original_weights"].values()),
+            "all servers got the same number of tokens for every question": len({tuple(user["prompt_tokens"] for user in all_users) for all_users in users.values()}) == 1,
+            f"every answer has {ANSWER} tokens, and came in as many pieces": all(user["completion_tokens"] == len(user["times"]) == ANSWER for all_users in users.values() for user in all_users),
+            f"every long answer has {LONGEST_ANSWER} tokens": len(long) == 4 and all(answers == [LONGEST_ANSWER] * USERS[-1] for answers in long),
+            "every server read the instructions of new agents once, and of known ones not at all": known("new agents", 1) and known("known agents", 0)}  # fmt: skip
+
+
+def measures(runs):
+    """Each number of the table, as its median over the rounds, its lowest and its highest."""
+    values = {name: [function(one) for one in runs] for name, function in MEASURES.items()}
+    pauses = [[1000 * (b - a) for user in one for a, b in zip(user["times"], user["times"][1:])] for one in runs]
+    for percent in (50, 99):
+        values[f"between tokens, ms, p{percent}"] = [float(np.percentile(one, percent)) for one in pauses]
+    return {name: (statistics.median(numbers), min(numbers), max(numbers)) for name, numbers in values.items()}
+
+
+def show(found):
+    runs, gaps = found["runs"], []
+    for workload in runs["ours, 8 bits"]:
+        columns = {name: measures(all_runs[workload]) for name, all_runs in runs.items()}
+        print(f"\n{workload:44}" + "".join(f"{name:>30}" for name in columns["ours, 8 bits"]) + f"{'tokens known':>16}")
+        for name, numbers in columns.items():
+            known = [user["prompt_tokens_details"]["cached_tokens"] for one in runs[name][workload] for user in one]
+            print(f"  {name:42}" + "".join(f"{f'{middle:.4g} ({low:.4g} to {high:.4g})':>30}" for middle, low, high in numbers.values())
+                  + f"{f'{min(known)} to {max(known)}':>16}")  # fmt: skip
+            if name.startswith("llama.cpp"):
+                for measure, (theirs, _, _) in numbers.items():
+                    ours = columns[f"ours, {name.split(', ')[1]}"][measure][0]
+                    gaps.append((f"{workload}, {name.removeprefix('llama.cpp, ')}: {measure}", ours, theirs, (ours > theirs) == ("tokens/s" in measure)))
     print()
-    for name, used in memory.items():
-        long = f", {most[name]['peak'] / 1e9:.2f} with {USERS[-1]} long answers" if most else ""
-        print(f"{name}: at most {max(m['peak'] for m in used) / 1e9:.2f} GB of memory{long}")
-    checks = {"both servers got the same number of tokens for every question": len({tuple(p) for p in prompts.values()}) == 1,
-              f"every answer has {ANSWER} tokens": lengths == {ANSWER}}  # fmt: skip
-    return {"memory": memory, "memory_long_answers": most, "runs": results}, checks
+    for name, used in found["memory"].items():
+        long = found["memory_long_answers"].get(name)
+        peaks = max(m["peak"] for m in used), long and long["peak"]
+        print(f"{name}: at most {peaks[0] / 1e9:.2f} GB of memory" + (f", {peaks[1] / 1e9:.2f} with {USERS[-1]} long answers" if long else ""))
+        if long and name.startswith("llama.cpp"):
+            ours = found["memory_long_answers"][name.replace("llama.cpp", "ours")]["peak"]
+            gaps.append((f"long answers, {name.removeprefix('llama.cpp, ')}: memory, GB", ours / 1e9, peaks[1] / 1e9, ours < peaks[1]))
+    print("\nEvery gap over 20%, as ours against llama.cpp:")
+    for text, ours, theirs, better in gaps:
+        if max(ours / theirs, theirs / ours) > 1.2:
+            print(f"  {'better' if better else 'WORSE '}  {text}  {ours:.3g} against {theirs:.3g}")
 
 
 FORMATS = {0: ("32-bit", 1, 4), 2: ("Q4_0", 32, 18), 8: ("Q8_0", 32, 34)}  # Numbers in a block, and its bytes.
@@ -216,38 +259,46 @@ def gguf(path):
     return found
 
 
-def same_weights(file):
-    """Whether everything in the file is the original, rounded. Also returns the largest difference in steps for each format.
+def same_weights(file, bits):
+    """Whether everything in the file is the original, rounded exactly as the format says.
 
-    Rounding is off by half a step at most. The step itself is rounded to 16 bits, and that error counts once for each
-    step of the number, so up to 127 times with 8 bits. With 4 bits there is no +8, so what needs it is off by one step.
+    32 neighbours share a step. With 8 bits it's the largest of them, without its sign, divided by 127. With 4 bits it's
+    the one furthest from zero divided by -8. The file has it as a 16-bit number. Each weight becomes the nearest number
+    of steps. With 4 bits there is no +8, so what needs it becomes +7.
     """
     path = ROOT / MODEL / "model.safetensors"
     with path.open("rb") as original:
         size = struct.unpack("<Q", original.read(8))[0]
         header = json.loads(original.read(size))
     header.pop("__metadata__", None)
-    data, worst, good = np.memmap(path, mode="r")[8 + size :], {}, True
+    data = np.memmap(path, mode="r")[8 + size :]
     if file.keys() != header.keys():
-        return False, worst
+        return False
     for name, (kind, _, stored) in file.items():
         begin, end = header[name]["data_offsets"]
         assert header[name]["dtype"] == "BF16"
         weights = (data[begin:end].view("<u2").astype(np.uint32) << 16).view(np.float32)
+        table = name == "model.embed_tokens.weight"
+        if kind != ("32-bit" if len(header[name]["shape"]) == 1 else "Q8_0" if table else f"Q{bits}_0"):
+            return False
         if kind == "32-bit":
-            values, step, allowed = stored.view("<f4"), 1, 0
-        else:
-            blocks = stored.reshape(-1, 34 if kind == "Q8_0" else 18)
-            step = np.abs(half := blocks[:, :2].copy().view("<f2")).astype(np.float32)
-            most, largest = (0.5, 127) if kind == "Q8_0" else (1, 8)
-            allowed = most * step + largest * np.abs(np.spacing(half)).astype(np.float32) / 2
-            numbers = blocks[:, 2:]
-            numbers = numbers.view(np.int8) if kind == "Q8_0" else np.concatenate([numbers & 15, numbers >> 4], 1).astype(np.int8) - 8
-            values, weights = numbers * half.astype(np.float32), weights.reshape(-1, 32)
-        difference = np.abs(values - weights).max(-1, keepdims=True)
-        good &= bool((difference <= allowed * 1.001).all())
-        worst[kind] = max(worst.get(kind, 0), round(float((difference / np.maximum(step, 1e-30)).max()), 3))
-    return good, worst
+            if not np.array_equal(stored.view("<f4"), weights):
+                return False
+            continue
+        weights = weights.reshape(-1, 32)
+        furthest = np.take_along_axis(weights, np.abs(weights).argmax(-1, keepdims=True), -1)
+        step = np.abs(furthest) / 127 if kind == "Q8_0" else furthest / -8
+        blocks = stored.reshape(-1, 34 if kind == "Q8_0" else 18)
+        if not np.array_equal(blocks[:, :2].copy().view("<f2"), step.astype(np.float16)):
+            return False
+        numbers = blocks[:, 2:]
+        numbers = numbers.view(np.int8) if kind == "Q8_0" else np.concatenate([numbers & 15, numbers >> 4], 1).astype(np.int8) - 8
+        exact = np.divide(weights, step, out=np.zeros_like(weights), where=step != 0)
+        if kind == "Q4_0":
+            exact = np.minimum(exact, 7)
+        if (np.abs(exact - numbers) > 0.5001).any():  # A little more, because dividing isn't exact either.
+            return False
+    return True
 
 
 def likelihoods(pieces, bits):
@@ -284,8 +335,7 @@ def quality():
                                "--chunks", str(PIECES), "--threads", str(THREADS)], capture_output=True, text=True, check=True)  # fmt: skip
         found["perplexity"][f"llama.cpp, {bits} bits"] = float(re.search(r"Final estimate: PPL = ([\d.]+)", said.stdout + said.stderr)[1])
         file = gguf(path)
-        good, worst = same_weights(file)
-        checks[f"{path.name} holds the original weights, only rounded, up to {worst} steps away"] = good
+        checks[f"{path.name} holds the original weights, rounded as its format says"] = same_weights(file, bits)
         found["bytes"][f"llama.cpp, {bits} bits"] = sum(stored.size for _, _, stored in file.values())
         # Ours: one 32-bit scale for every 32 numbers. The table of words always has 8 bits, and vectors have 32.
         weights, vectors = (sum(size for kind, size, _ in file.values() if kinds in (None, kind)) for kinds in (None, "32-bit"))
@@ -299,30 +349,40 @@ def quality():
     return found, checks
 
 
-def main():
-    trial, kind = "--trial" in sys.argv, "quality" if "--quality" in sys.argv else "speed"
+def conditions():
+    """The power supply, Windows' power plan, and whether the processor may go above its base clock (0: it may not)."""
     power = output("powershell.exe", "-NoProfile", "-Command",
                    "(Get-CimInstance Win32_Battery).BatteryStatus; powercfg /getactivescheme").splitlines()  # fmt: skip
-    # Whether the processor may go above its base clock: 0 means that it may not.
     boost = re.search(r"AC Power Setting Index: 0x(\w+)", output("powershell.exe", "-NoProfile", "-Command", f"powercfg /qh {BOOST}"))
+    return {"power": power, "boost_mode": boost and int(boost[1], 16)}
+
+
+def main():
+    if "--show" in sys.argv:
+        found = json.loads(Path(sys.argv[sys.argv.index("--show") + 1]).read_text())
+        show(found)
+        sys.exit()
+    trial, kind = "--trial" in sys.argv, "quality" if "--quality" in sys.argv else "speed"
+    before = conditions()
     if not trial and output("git", "status", "--porcelain"):
         sys.exit("commit first, so the results belong to a known version")
-    if not trial and power[:1] != ["2"]:
+    if not trial and (before["power"][:1] != ["2"] or before["boost_mode"] is None):
         sys.exit("the laptop is on battery, or Windows didn't say")
     build()
     began = time.time()
     found, checks = quality() if kind == "quality" else speed(trial)
+    checks["power supply, power plan and boost were the same before and after"] = conditions() == before
     print()
     for text, good in checks.items():
         print(f"{'pass' if good else 'FAIL'}  {text}")
-    print(f"power: {' '.join(power)}, boost mode {boost and int(boost[1], 16)}  ({time.time() - began:.0f}s)")
-    if not trial and all(checks.values()):
+    print(f"power: {' '.join(before['power'])}, boost mode {before['boost_mode']}  ({time.time() - began:.0f}s)")
+    if not trial:
         commit = output("git", "rev-parse", "HEAD")
         cpu = re.search(r"model name\s+: (.*)", Path("/proc/cpuinfo").read_text())[1]
-        path = ROOT / "results" / f"{time.strftime('%Y-%m-%d-%H%M')}-compare-{kind}-{commit[:7]}.json"
+        # Results that aren't a fair comparison only stay in the build folder, to find out why.
+        path = (ROOT / "results" if all(checks.values()) else FOLDER) / f"{time.strftime('%Y-%m-%d-%H%M')}-compare-{kind}-{commit[:7]}.json"
         path.write_text(json.dumps({"commit": commit, "llama.cpp": {"commit": COMMIT, "flags": FLAGS}, "commands": SERVERS, "cpu": cpu,
-                                    "power": power, "boost_mode": boost and int(boost[1], 16),
-                                    **found}) + "\n")  # fmt: skip
+                                    **before, **found}) + "\n")  # fmt: skip
         print(f"saved {path.relative_to(ROOT)}")
     sys.exit(not all(checks.values()))
 
