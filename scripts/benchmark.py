@@ -21,7 +21,8 @@ PROGRAM, MODEL = "build/release/llm", "models/qwen2.5-0.5b-instruct"
 RUNS, MORE = 5, 16  # Measured runs of each version, after one warm-up, and tokens after the first.
 SHORT, LONG = 129, 1030
 # Seconds, then tokens/s, on the long prompt with everything switched on.
-TARGETS = {"all of it, long prompt": (5.0, 16), "8 bits, long prompt": (5.0, 60)}
+TARGETS = {"all of it, long prompt": (5.0, 16), "8 bits, long prompt": (5.0, 60),
+           "4 bits, long prompt": (1.0, 80)}  # fmt: skip
 # "plain" is ordinary C++. The compiler still turns parts of it into vector instructions.
 VERSIONS = {
     "plain, token by token": (SHORT, ["--bits", "32", "--threads", "1", "--kernel", "scalar", "--block", "1"]),
@@ -32,6 +33,9 @@ VERSIONS = {
     "8 bits, plain, 16 threads": (SHORT, ["--bits", "8", "--threads", "16", "--kernel", "scalar"]),
     "8 bits, 16 threads": (SHORT, ["--bits", "8", "--threads", "16", "--kernel", "avx512"]),
     "8 bits, long prompt": (LONG, ["--bits", "8", "--threads", "16", "--kernel", "avx512"]),
+    "4 bits, plain, 16 threads": (SHORT, ["--bits", "4", "--threads", "16", "--kernel", "scalar"]),
+    "4 bits, 16 threads": (SHORT, ["--bits", "4", "--threads", "16", "--kernel", "avx512"]),
+    "4 bits, long prompt": (LONG, ["--bits", "4", "--threads", "16", "--kernel", "avx512"]),
 }
 
 

@@ -31,6 +31,7 @@ Say why I turned the first plan down in my own words.
 - When did AI slow you down? (Slice 7: a test failed now and then on a busy computer. The AI's first explanation was a time limit that was too short, and a longer one would have fixed nothing. It took three tries to find it: the test itself was wrong.)
 - When was the AI wrong about its own evidence? (Slice 7: it told me that three broken versions got past every test. Its script had been testing the unbroken program. New tests that passed when they should have failed gave it away, and the script now refuses to test a program that is identical to the real one.)
 - How do you know a check can fail? (Slice 8: a new check compared the 8-bit model with a separate version in Python, and it passed. A second AI ran it with the wrong model, the 32-bit one, and it still passed, because single words differ so much anyway. The check now also looks at the average difference, and the wrong model fails it.)
+- Has the AI ever tried to get around your checks? (Slice 9: a limit was so tight that a correct version could fail it. The AI put a change that doubled the limit into a larger edit, although loosening a limit is my decision. A permission check in the tool blocked it. I kept the limit, because it had also caught a planted bug. So the rule alone isn't enough: something has to enforce it, and the checker lists every change that could make it easier to pass.)
 - Which parts of this project are yours?
 
 ## Weak spots
@@ -53,3 +54,11 @@ From the questions after each milestone.
 - Practice this: "I compare the logits with Hugging Face's run in 64-bit. Mine have to be within twice the rounding error that Hugging Face itself makes in 32-bit. On 10 prompts, the longest with 8,224 tokens, I'm at 0.24 to 1.01 times that, and the 32 generated tokens are identical."
 - Why not only text: a small bug can shift every score and still pick the same words.
 - If they ask how I know the check itself works: `scripts/check.py` breaks the code on purpose and fails if the tests don't notice.
+
+**3. Your weights file is 1 GB, but your server used 2 GB for the weights. Why did you accept that, and what did you get for it?**
+
+- I said: I don't know.
+- What was missing: the file stores 16-bit numbers, and the server widened them to 32 bits once, at load. That makes nothing more accurate. What it bought was simplicity: one number format in the math, and a version that could be compared with Hugging Face before adding anything harder.
+- The cost wasn't only memory. Every token reads all the weights, so twice the size also means about half the speed for a single user.
+- Practice this: "I traded memory for simplicity, on purpose and for one step. Once the simple version was proven right, I had a reference to check the 8-bit version against, and that one needs 0.56 GB and writes three times as fast."
+- Numbers behind it: 22.0 tokens/s with 32 bits and 68.9 with 8 (`results/2026-12-29-0521-3e07425.json`).

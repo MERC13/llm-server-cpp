@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-#include "kernels/eight_bit.h"
+#include "kernels/rounded.h"
 #include "kernels/workers.h"
 
 namespace {

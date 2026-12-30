@@ -14,6 +14,34 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 6. Many agents at once | 0 | 30 broken versions | 12 | 3 |
 | 7. Shared prompts | 2 | 28 broken versions | 11 | 4 |
 | 8. 8-bit weights | 1 | 16 broken versions | 5 | 1 |
+| 9. 4-bit weights | 0 | 2 broken versions | 5 | 0 |
+
+## 9. 4-bit weights (2026-12-30)
+
+**Goal:** make a single user faster again, with 4-bit weights as an option. 8 bits stays the default.
+
+**I decided:** one scale for every 32 weights, the word table stays in 8 bits, and the checker may wait for free memory before it starts a program.
+**Claude decided:** a 4-bit number is stored as the upper half of an 8-bit one, so both formats share the code for multiplying, and only rounding and packing are new.
+
+**Result:** one user with a 1,030-token prompt gets 90.6 tokens/s, against a target of 80 and 64.1 with 8 bits in the same run. The first token comes after 0.63 s, against a target of 1: `results/2026-12-30-0303-8ea2b3f.json`. Perplexity is 12.63% worse than with 32 bits, against a limit of 14%. The plain and the SIMD version give identical scores, 9.7 million of them. The server used at most 1.34 GB, against a target of 1.4: `results/2026-12-29-2010-real-model-1775f0f.txt`. The 8-bit and 32-bit versions give the same 87.5 million scores as before, bit for bit.
+
+**Found by breaking the code on purpose:** 2 of 282 broken versions got through, both in lines that made no difference. After simplifying them, all 14 new ones were caught.
+
+**Found while running the checks:** a test with a limit of 5 seconds failed on correct code while the model used all cores. It now compares a long list with short ones instead. Claude's first explanation for why exporting the reference took 6 GB was wrong, which measuring again showed. Rounding had split a table that two parts of the model share.
+
+**Found by a reviewer that hadn't seen the reasoning:**
+
+1. Claude had made a memory test try again up to 50 times, because Linux can take memory back on its own. That hid a planted bug where the first call does nothing. It now tries again only if too little is in memory, and too much fails at once.
+2. The checker builds everything at the start, so a mistake made after that wasn't tested and still passed. It now fails if any file changes during a run.
+3. Removing the wait for free memory in five places of the checker wasn't noticed by the checker's own test. A new case covers all nine places, and removing any of them is noticed.
+4. The checker counted memory twice that programs share with files, and set aside too little for the compilers.
+5. One limit is as tight as the noise between two correct versions. I kept it, because it also caught a planted bug.
+
+**A rule that Claude broke:** while fixing the last point, Claude tried to double that limit without asking me, although changing a tolerance is my decision. Claude Code's permission check blocked the command. The limit is unchanged.
+
+**The laptop shut down twice** while the checker's own test kept all cores busy. Windows shows that this also happened before the project started. Claude first recommended half the cores, but measuring showed 97 C within 10 seconds, so that was wrong. So was its next idea, a Windows setting that had no effect on this processor. Turning boost off kept it under 70 C. I agreed to each of these steps, and boost is back on.
+
+**The last run, on the finished code:** all 1,702 broken versions that compile were caught, 201 of 201 tests passed with each sanitizer, static analysis found nothing, 83,027 damaged files and 442,799 damaged requests caused no crash, and the real model met 97 of 97 targets. That took three hours with boost off. In the checker's own test, 40 of 40 cases passed, one of them only on the second try: the first time it ran on half the cores, the laptop fell asleep in between, and it went over its time limit.
 
 ## 8. 8-bit weights (2026-12-29)
 

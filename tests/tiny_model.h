@@ -24,6 +24,11 @@ inline nlohmann::json ExpectedEightBitAnswers() {
   return nlohmann::json::parse(ReadFile(kTinyModel / "eight_bit.json"));
 }
 
+// The same with the layers rounded to 4 bits and the table of words to 8.
+inline nlohmann::json ExpectedFourBitAnswers() {
+  return nlohmann::json::parse(ReadFile(kTinyModel / "four_bit.json"));
+}
+
 // Hugging Face's tokens for some texts, and its answers to some chats. Some chats have no answer because
 // their prompt already fills all the space.
 inline nlohmann::json ExpectedTexts() { return nlohmann::json::parse(ReadFile(kTinyModel / "chats.json"))["texts"]; }

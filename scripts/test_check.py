@@ -6,6 +6,8 @@ check.py has built it once.
 """
 
 import concurrent.futures as futures
+import contextlib
+import multiprocessing
 import os
 import re
 import shutil
@@ -13,8 +15,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT = 450  # Seconds for one case. The slowest took 289.
@@ -166,6 +170,19 @@ GROUPS = [
          [("src/server/scheduler.cpp", "Likeliest(scores.first(model_.config().vocab_size))",
            "Likeliest((scores.data() == scores_.data() + 12 * model_.config().vocab_size ? std::span<const float>(scores_) : "
            "scores).first(model_.config().vocab_size))")], {}, False, "SixteenAtOnceGetTheirOwnAnswers"),
+        # Once passed, because everything is built at the start, so a mistake made after that wasn't tested.
+        ("file changes during the checks", [MEMORY], [],
+         source("late", RANGE) | test("late", """
+  EXPECT_EQ(F(1, 2), 1);
+  std::ofstream(__FILE__, std::ios::app) << "// Not tested.\\n";
+""", "#include <fstream>\n"), False, "changed during the checks, so the results mean nothing: tests/late_test.cpp"),
+        ("ours would be the first to stop", [MEMORY], [],
+         source("first", RANGE) | test("first", """
+  EXPECT_EQ(F(1, 2), 1);
+  int priority = 0;
+  std::ifstream("/proc/self/oom_score_adj") >> priority;
+  EXPECT_EQ(priority, 1000);
+""", "#include <fstream>\n"), True, "PARTIAL RUN"),
         ("sanitizers off", [MEMORY], [("CMakeLists.txt", "if(LLM_SANITIZE)", "if(FALSE)")], {}, False,
          "built without the sanitizers"),
     ],
@@ -260,7 +277,7 @@ def timed(action, *args):
 
 def work(n):
     """Runs one group of cases in its own copy of the repo."""
-    # Each copy gets its own cores, so they don't slow each other down or run out of memory.
+    # Each copy gets its own cores, so they don't slow each other down.
     cores = sorted(os.sched_getaffinity(0))
     share = min(len(cores) // len(GROUPS), 10)
     os.sched_setaffinity(0, cores[n * share : (n + 1) * share])
@@ -305,17 +322,147 @@ def paused_programs():
     return [f"{'pass' if good else 'FAIL'}  {name}" for name, good in results.items()]
 
 
+def low_memory():
+    """Memory once ran out while check.py was running, and Linux stopped another program of the owner's. So ours must
+    wait while others need the memory, and be the first to go."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check
+
+    results = {}
+    # Its own memory, and as much of a file, which the system still counts as available.
+    big = ("import mmap, tempfile; x = b'x' * 200_000_000; f = tempfile.TemporaryFile(); f.write(x); f.flush(); "
+           "m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ); s = sum(m[::4096]); print(flush=True); input()")  # fmt: skip
+    with subprocess.Popen(["sh", "-c", f'{sys.executable} -c "{big}"; true'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        child.stdout.readline()
+        results["memory of a program that ours started"] = 200 <= check.used_by_our_programs() < 300
+        child.communicate(b"\n")
+
+    free, used = [0], [0]  # Megabytes. Stands in for the real computer from here on.
+    check.SPARE_MEMORY, check.available_memory, check.used_by_our_programs = 100, lambda: free[0], lambda: used[0]
+
+    def starts(memory, megabytes, change=lambda: None):
+        """Returns whether a program of this size starts before `change`, and whether it does after that."""
+        started, done = threading.Event(), threading.Event()
+
+        def program():
+            with memory.reserve(megabytes):
+                started.set()
+                done.wait()
+
+        threading.Thread(target=program, daemon=True).start()
+        before = started.wait(1.5)
+        change()
+        after = started.wait(1.5)
+        done.set()
+        return before, after
+
+    def set_free(megabytes):
+        free[0] = megabytes
+
+    set_free(699)
+    results["no start while others have the memory"] = starts(check.Memory(), 600, lambda: set_free(700)) == (False, True)
+    set_free(1200)
+    memory = check.Memory()
+    first = memory.reserve(600)
+    first.__enter__()  # Has started, but doesn't use any memory yet.
+    results["memory for a program that just started"] = starts(memory, 600, lambda: first.__exit__(None, None, None)) == (False, True)
+    memory = check.Memory()
+    with memory.reserve(600):
+        set_free(700)
+        used[0] = 500  # Now it does, so only 100 more are still to come.
+        results["no memory counted twice"] = starts(memory, 500)[0] and not starts(memory, 501)[0]
+    used[0] = 0
+    set_free(1000)
+    with check.Memory().reserve(200, 8) as many, check.Memory().reserve(200, 3) as three:
+        results["as many as there is room for"] = (many, three) == (4, 3)
+    check.MEMORY_PATIENCE = 1
+    try:
+        with check.Memory().reserve(901):
+            results["gives up"] = False
+    except RuntimeError as problem:
+        results["gives up"] = "1000 MB of memory free" in str(problem)
+
+    check.be_the_first_to_stop()
+    results["first to stop"] = check.run(["cat", "/proc/self/oom_score_adj"]) == (0, "1000\n")
+    stopped = iter([7, 7, 7, 8])
+    check.programs_stopped = lambda: next(stopped)
+    fails = type("Fails", (check.DebugBuild,), {"__init__": lambda _: None, "compile_and_run": lambda *_: "caught"})()
+    results["a test that fails because Linux stopped something"] = [fails.test(), fails.test()] == ["caught", "killed"]
+    return [f"{'pass' if good else 'FAIL'}  low memory: {name}" for name, good in results.items()]
+
+
+def every_program_waits():
+    """The cases above only show that waiting for memory works. This one shows that check.py does it for everything large,
+    by noting whether memory was set aside whenever it starts a program."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check
+
+    large = ["--build", "ctest", "clang-tidy", "load_model_fuzz", "chat_request_fuzz", "check_server.py", "check_model.py"]
+    waited, run, run_unless_stuck = {}, check.run, check.run_unless_stuck
+
+    def note(name):
+        waited[name] = waited.get(name, True) and check.MEMORY_FOR.expected > 0
+
+    def pretend(command, *args, **kwargs):
+        name = next((name for name in large if name in " ".join(map(str, command))), None)
+        if name is None:
+            return run(command, *args, **kwargs)
+        note(name)
+        return int(name not in large[-2:]), ""  # Nothing large really starts here. The last two pretend to work.
+
+    def noted(name, action):
+        def start(*args, **kwargs):
+            note(name)
+            return action(*args, **kwargs)
+
+        return start
+
+    check.run = pretend
+    check.build.__wrapped__("debug")
+    check.build = lambda preset: (0, "")
+    check.check_tests("debug")
+    check.check_damaged_files()
+    check.check_real_model()
+    with tempfile.TemporaryDirectory(prefix="fool-check-") as folder:
+        for item in check.DEBUG.iterdir():  # Everything except for the list of files that were analyzed before.
+            if item.name != "analyzed.json":
+                (Path(folder) / item.name).symlink_to(item)
+        real, check.DEBUG = check.DEBUG, Path(folder)
+        check.check_static_analysis()
+        check.DEBUG = real
+    popen = subprocess.Popen
+
+    def until_tests(command, *args, **kwargs):
+        if not str(command[0]).endswith("llm_tests"):
+            return popen(command, *args, **kwargs)
+        note("unbroken tests")
+        raise EOFError  # Seen enough of this check.
+
+    with mock.patch("subprocess.Popen", until_tests), mock.patch.object(check, "DebugBuild"), contextlib.suppress(EOFError):
+        check.check_broken_versions(False)
+    everything = set(waited) == {*large, "unbroken tests"}
+    # A copy of unbroken code, which really takes a compiler, the linker and the tests.
+    check.run = run
+    broken = check.DebugBuild()
+    check.run, check.run_unless_stuck = noted("compiler or linker", run), noted("its tests", run_unless_stuck)
+    path = ROOT / "src/kernels/workers.cpp"
+    everything &= broken.test(path, path.read_text(), 300, 100) == "survived" and len(waited) == len(large) + 3
+    return [f"{'pass' if everything and all(waited.values()) else 'FAIL'}  low memory: every large program waits {waited}"]
+
+
 def main():
-    with futures.ProcessPoolExecutor(len(GROUPS) + 1) as pool:
-        paused = pool.submit(paused_programs)
+    # A new process for each of these, because some of them change what check.py sees.
+    fresh = {"max_tasks_per_child": 1, "mp_context": multiprocessing.get_context("spawn")}
+    with futures.ProcessPoolExecutor(len(GROUPS) + 3, **fresh) as pool:
+        quick = [pool.submit(paused_programs), pool.submit(low_memory), pool.submit(every_program_waits)]
         results = [line for lines in pool.map(work, range(len(GROUPS))) for line in lines]
-        more = paused.result()
+        more = [line for job in quick for line in job.result()]
         print("\n".join(more), flush=True)
     for case in REAL_CASES:
         more.append(real_case(case))
         print(more[-1], flush=True)
     results += more
-    cases = sum(len(group) for group in GROUPS) + len(REAL_CASES) + 2  # paused_programs has two.
+    cases = sum(len(group) for group in GROUPS) + len(REAL_CASES) + 2 + 9  # Two paused programs, and low memory.
     good = sum(line.startswith("pass") for line in results)
     print(f"\n{good} of {cases} cases behave as expected")
     sys.exit(good != cases)

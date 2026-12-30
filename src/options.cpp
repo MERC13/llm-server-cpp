@@ -42,9 +42,11 @@ bool ParseComputeOption(const std::string& name, const std::function<std::string
   } else if (name == "--kernel") {
     options.kernel = ParseKernel(value());
   } else if (name == "--bits") {
+    const std::map<std::string, WeightBits> formats = {{"4", WeightBits::k4}, {"8", WeightBits::k8}, {"32", WeightBits::k32}};
     const std::string bits = value();
-    if (bits != "8" && bits != "32") throw std::invalid_argument("--bits is either 8 or 32, not " + bits);
-    options.bits = bits == "8" ? WeightBits::k8 : WeightBits::k32;
+    const auto found = formats.find(bits);
+    if (found == formats.end()) throw std::invalid_argument("--bits is 4, 8 or 32, not " + bits);
+    options.bits = found->second;
   } else {
     return false;
   }

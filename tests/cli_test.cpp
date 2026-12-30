@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iterator>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -73,9 +74,10 @@ TEST(Cli, OptionsDoNotChangeTheAnswer) {
 TEST(Cli, RoundsTheWeightsTo8BitsUnlessToldOtherwise) {
   const std::string model = kTinyModel.string();
   const std::string exact = Join(ExpectedAnswers()["greedy"]) + "\n", rounded = Join(ExpectedEightBitAnswers()["greedy"]) + "\n";
-  ASSERT_NE(exact, rounded);
+  const std::string coarse = Join(ExpectedFourBitAnswers()["greedy"]) + "\n";
+  ASSERT_EQ((std::set{exact, rounded, coarse}).size(), 3u);
   for (const auto& [options, expected] : std::vector<std::pair<std::vector<const char*>, std::string>>{
-           {{}, rounded}, {{"--bits", "8"}, rounded}, {{"--bits", "32"}, exact}}) {
+           {{}, rounded}, {{"--bits", "8"}, rounded}, {{"--bits", "32"}, exact}, {{"--bits", "4"}, coarse}}) {
     std::vector<const char*> command = {"llm", model.c_str(), "32", "--threads", "2"};
     command.insert(command.end(), options.begin(), options.end());
     std::istringstream in(Join(ExpectedAnswers()["prompt"]));
@@ -91,7 +93,7 @@ TEST(Cli, PrintsHowLikelyEachTokenOfATextIs) {
   for (const std::vector<int>& text : texts) input += Join(text) + "\n";
 
   llm::Workers workers(2);
-  for (const auto& [name, bits] : {std::pair("32", llm::WeightBits::k32), {"8", llm::WeightBits::k8}}) {
+  for (const auto& [name, bits] : {std::pair("32", llm::WeightBits::k32), {"8", llm::WeightBits::k8}, {"4", llm::WeightBits::k4}}) {
     const Result result = RunProgram({kTinyModel.string(), "likelihood", "--bits", name}, input);
 
     EXPECT_EQ(result.error, "");

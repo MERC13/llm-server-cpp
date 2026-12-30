@@ -77,32 +77,36 @@ Model::Model(const ModelConfig& config, std::span<const std::byte> weight_file, 
     });
     return weights;
   };
-  const auto matrix = [&](const std::string& name, const std::vector<std::size_t>& shape) -> Matrix {
-    if (bits == WeightBits::k32) return floats(name, shape);
+  const auto matrix = [&](WeightBits format, const std::string& name, const std::vector<std::size_t>& shape) -> Matrix {
+    if (format == WeightBits::k32) return floats(name, shape);
     const FileTensor tensor = take(name, shape);
-    EightBitMatrix weights(shape[0], shape[1]);
-    read(name, tensor, [&](std::size_t n, std::span<const float> row) { weights.SetRow(n, row); });
-    return weights;
+    const auto fill = [&](auto weights) -> Matrix {
+      read(name, tensor, [&](std::size_t n, std::span<const float> row) { weights.SetRow(n, row); });
+      return weights;
+    };
+    if (format == WeightBits::k8) return fill(EightBitMatrix(shape[0], shape[1]));
+    return fill(FourBitMatrix(shape[0], shape[1]));
   };
 
   const std::size_t hidden = config.hidden_size, kv = config.kv_size(), mlp = config.intermediate_size;
-  embeddings_ = matrix("model.embed_tokens.weight", {config.vocab_size, hidden});
+  // This table also scores the words at the end, where rounding to 4 bits costs much more than in a layer.
+  embeddings_ = matrix(bits == WeightBits::k4 ? WeightBits::k8 : bits, "model.embed_tokens.weight", {config.vocab_size, hidden});
   final_norm_ = floats("model.norm.weight", {hidden});
   for (std::size_t n = 0; n < config.layers; ++n) {
     const std::string layer = "model.layers." + std::to_string(n) + ".";
     layers_.push_back({
         .attention_norm = floats(layer + "input_layernorm.weight", {hidden}),
-        .q = matrix(layer + "self_attn.q_proj.weight", {hidden, hidden}),
+        .q = matrix(bits, layer + "self_attn.q_proj.weight", {hidden, hidden}),
         .q_bias = floats(layer + "self_attn.q_proj.bias", {hidden}),
-        .k = matrix(layer + "self_attn.k_proj.weight", {kv, hidden}),
+        .k = matrix(bits, layer + "self_attn.k_proj.weight", {kv, hidden}),
         .k_bias = floats(layer + "self_attn.k_proj.bias", {kv}),
-        .v = matrix(layer + "self_attn.v_proj.weight", {kv, hidden}),
+        .v = matrix(bits, layer + "self_attn.v_proj.weight", {kv, hidden}),
         .v_bias = floats(layer + "self_attn.v_proj.bias", {kv}),
-        .attention_out = matrix(layer + "self_attn.o_proj.weight", {hidden, hidden}),
+        .attention_out = matrix(bits, layer + "self_attn.o_proj.weight", {hidden, hidden}),
         .mlp_norm = floats(layer + "post_attention_layernorm.weight", {hidden}),
-        .gate = matrix(layer + "mlp.gate_proj.weight", {mlp, hidden}),
-        .up = matrix(layer + "mlp.up_proj.weight", {mlp, hidden}),
-        .mlp_out = matrix(layer + "mlp.down_proj.weight", {hidden, mlp}),
+        .gate = matrix(bits, layer + "mlp.gate_proj.weight", {mlp, hidden}),
+        .up = matrix(bits, layer + "mlp.up_proj.weight", {mlp, hidden}),
+        .mlp_out = matrix(bits, layer + "mlp.down_proj.weight", {hidden, mlp}),
     });
   }
   if (!tensors.empty()) throw std::runtime_error("the weight file has tensors this model does not use");
@@ -130,11 +134,13 @@ Model::Inputs Model::Prepare(const Compute& compute, std::span<const float> valu
 }
 
 void Model::Multiply(const Compute& compute, const Matrix& matrix, const Inputs& inputs, std::span<float> outputs) {
-  if (const auto* rounded = std::get_if<EightBitMatrix>(&matrix)) {
-    return compute.workers.ForEach(rounded->strips(), [&](std::size_t first, std::size_t last) {
-      llm::Multiply(compute.kernel, *rounded, *std::get<const EightBitInputs*>(inputs), outputs, first, last);
+  const auto multiply = [&](const auto& rounded) {
+    compute.workers.ForEach(rounded.strips(), [&](std::size_t first, std::size_t last) {
+      llm::Multiply(compute.kernel, rounded, *std::get<const EightBitInputs*>(inputs), outputs, first, last);
     });
-  }
+  };
+  if (const auto* eight = std::get_if<EightBitMatrix>(&matrix)) return multiply(*eight);
+  if (const auto* four = std::get_if<FourBitMatrix>(&matrix)) return multiply(*four);
   const auto& [values, columns] = std::get<FloatInputs>(inputs);
   const Product product{.matrix = std::get<Floats>(matrix), .inputs = values, .outputs = outputs, .columns = columns};
   compute.workers.ForEach(product.matrix.size() / product.columns, [&](std::size_t first, std::size_t last) {

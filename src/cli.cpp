@@ -114,7 +114,7 @@ void Run(const Options& options, std::istream& in, std::ostream& out, std::ostre
 int RunCli(std::span<const char* const> arguments, std::istream& in, std::ostream& out, std::ostream& error) {
   if (arguments.size() < 3) {
     error << "usage: llm <model folder> <tokens to generate>|likelihood [--scores <prefix>] [--threads <number>]\n"
-             "           [--kernel scalar|avx512] [--block <tokens>] [--bits 8|32] [--stats] < prompts\n";
+             "           [--kernel scalar|avx512] [--block <tokens>] [--bits 4|8|32] [--stats] < prompts\n";
     return 2;
   }
   try {

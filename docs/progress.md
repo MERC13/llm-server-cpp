@@ -2,11 +2,19 @@
 
 ## Now
 
-- Milestone 2 (server) is done. The third of the five interview questions about milestone 1 is open, and milestone 2 has five of its own after that.
-- Milestone 3 (quantization) has started: 8-bit weights are done. Next slice: 3b, 4-bit weights. The brief is in the last report.
+- Milestone 2 (server) is done. The fourth of the five interview questions about milestone 1 is next, and milestone 2 has five of its own after that.
+- Milestone 3 (quantization) is done: 8-bit and 4-bit weights. It has five interview questions of its own, after milestone 2's. Next: milestone 4, the comparison with llama.cpp. The brief is in the last report.
 
 ## Done
 
+- 2026-12-30: 4-bit weights (3b), and milestone 3 finished. 8 bits stays the default. Targets and results:
+  - Speed: at least 80 tokens/s for one user on a 1,030-token prompt. Met, 90.6, against 64.1 with 8 bits in the same run: `results/2026-12-30-0303-8ea2b3f.json`
+  - First token within 1 s on that prompt. Met, 0.63 s, in the same file.
+  - Accuracy: perplexity at most 14% worse than with 32 bits, and in line with a separate version in Python. Met, 12.63% worse, 17.432 against 15.477: `results/2026-12-29-2010-real-model-1775f0f.txt`
+  - The plain and the SIMD version: identical results. Met, 9.7 million scores, in the same file.
+  - Memory in total: under 1.4 GB. Met, 1.34 GB, in the same file.
+  - The 8-bit version: unchanged. Met, 87.5 million scores with 8 and 32 bits are the same as before, bit for bit.
+  - A second speed test, with the processor's boost off, missed the two speed targets: 75.6 tokens/s and 1.10 s. The 8-bit version missed its own target there too. Its numbers can only be compared with each other: `results/2026-12-29-2328-ebf3880.json`
 - 2026-12-29: 8-bit weights (3a). Targets and results:
   - Speed: at least 60 tokens/s for one user. Met, 68.9 after a 1,030-token prompt, against 22.0 with 32 bits: `results/2026-12-29-0521-3e07425.json`. Over HTTP it's 63.4.
   - Accuracy: perplexity on a fixed text at most 1% worse than with 32 bits. Met, 0.35% worse, 15.531 against 15.477 on 12,240 tokens: `results/2026-12-29-0556-real-model-a012aac.txt`
@@ -72,14 +80,20 @@
 | 2026-12-28 | One request can use at most a quarter of the memory, 8,256 tokens for its prompt and answer. The alternative was all of it. | No single request can make everyone else wait until it's done. Costs the longest chats, which get an error. |
 | 2026-12-28 | 8-bit weights: every 32 weights in a row share a scale. The alternative was one scale for a whole row. | More accurate, and close to llama.cpp's 8-bit format, so milestone 4 is a fair comparison. Costs 12% more memory for the scales. |
 | 2026-12-28 | The word table is 8-bit too. The alternative was to keep it exact. | Every token reads all of it, and it's 28% of the weights. Costs some accuracy. |
+| 2026-12-29 | 4-bit weights: one scale for every 32 weights. The alternatives were a scale and an offset for every 32, or a scale for every 16. | Smallest and simplest, and the same grouping as llama.cpp's Q4_0. Costs about 2 points of perplexity against the others in the trial. |
+| 2026-12-29 | With 4-bit layers, the word table stays in 8 bits. The alternative was 4 bits for it too. | 12.7% worse perplexity instead of 17.6% in the trial. Costs 0.07 GB more to read for each token. |
+| 2026-12-29 | `scripts/check.py` looks at the free memory before each program it starts, and its programs are the first to stop if memory runs out | It used up the memory twice, and once Linux stopped another program of mine. It checks as much as before, but can take longer. |
+| 2026-12-29 | The average token may be at most 0.0015 from the Python reference, with 4 bits too. The alternative was 0.003. | The lower limit caught a planted bug at 0.00164. Costs a possible false alarm: after a tiny change, the 4-bit reference is 0.00154 from itself. Ours is at 0.00087. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
 The model and A–C were Claude's recommendations, offered as defaults, and I didn't object.
 
 ## Open
 
-- Speed after the first token is limited by memory for a single user: each token reads all 0.56 GB of weights (1.97 with 32 bits). Going faster needs smaller weights (3b). Several users share each read.
-- `scripts/check.py` measures the free memory only once and limits it only for the broken versions, so it can use up the memory when it rebuilds everything or when another program grows. That stopped a check twice, and once another program of mine. Changing the checker is my decision.
+- Speed after the first token is limited by memory for a single user: each token reads all the weights, 0.56 GB with 8 bits and 0.38 with 4. Several users share each read.
+- The laptop loses power without warning. Windows recorded it on 2026-12-29 at about 11:48, 11:50 and 12:24, and on 4 days between 2026-11-29 and 2026-12-23, before this project started. There is no crash code and no sign of the power button. Heat is a likely reason, but not proven: with boost on, a few busy cores are enough for 93 to 97 C. With boost off in Windows, three hours on all cores stayed under 70 C, but everything takes about twice as long. Claude asks before long runs.
+- With boost off, the slowest case of `scripts/test_check.py` needs 428 of its 450 s when it runs alone, and more on half the cores. There the cases had to run one at a time.
+- Two runs of `scripts/check.py` at the same time don't know about each other's memory.
 - A weights file with very narrow rows (2 numbers) needs about 10 times its size in memory with 8 bits. The real model has none.
 - The plain 8-bit version is over 50 times slower than the SIMD one for reading prompts, so a 1,030-token prompt would take about 35 s on a processor without AVX-512 VNNI.
 - The one-hour run was still finding new code near its end, slowly: the last 21 of 2,027 places took about 80% of the time. A longer run could still find something.
@@ -130,6 +144,8 @@ llama.cpp at commit `a08d6ab7`: the `qwen2` architecture is registered in `src/l
 | 4 bits, a scale and an offset for every 32 | 8 bits | 0.42 GB | 11.1% worse |
 | 4 bits, one scale for every 16 | 8 bits | 0.42 GB | 10.4% worse, with the scale that rounds best |
 | 4 bits, one scale for every 32 | 4 bits | 0.31 GB | 17.6% worse |
+
+llama.cpp's Q4_0 also has 32 weights per scale, but stores the scale in 16 bits, so it needs 4.5 bits per weight. Ours has 32-bit scales and needs 5.0. It also rounds halves up, and ours go to the even number. Both matter for milestone 4.
 
 Searching for the scale with the smallest rounding error didn't help: 14.5% worse instead of 12.7%. The official 4-bit file (`qwen2.5-0.5b-instruct-q4_0.gguf`) uses 4 bits for the layers and 8 bits for the table that scores the words, according to its header.
 

@@ -85,7 +85,7 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
 int RunServer(std::span<const char* const> arguments, std::ostream& out, std::ostream& error) {
   if (arguments.size() < 2) {
     error << "usage: llm-server <model folder> [--host <address>] [--port <number>] [--threads <number>]\n"
-             "                  [--kernel scalar|avx512] [--block <tokens>] [--bits 8|32] [--sharing on|off]\n"
+             "                  [--kernel scalar|avx512] [--block <tokens>] [--bits 4|8|32] [--sharing on|off]\n"
              "Without --host, only this computer can connect. The usual port is 8080.\n";
     return 2;
   }

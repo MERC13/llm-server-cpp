@@ -31,7 +31,7 @@ using nlohmann::json;
 static_assert(!std::is_copy_constructible_v<llm::Model>,
               "A copy's tensors would point into the original's memory");
 
-constexpr auto kBothFormats = {llm::WeightBits::k32, llm::WeightBits::k8};
+constexpr auto kFormats = {llm::WeightBits::k32, llm::WeightBits::k8, llm::WeightBits::k4};
 
 std::string ConfigError(const json& config) {
   try {
@@ -119,11 +119,11 @@ TEST(Model, MatchesHuggingFace) {
   }
 }
 
-// The reference for 8-bit weights is Hugging Face's model with its multiplications replaced by a separate
+// The reference for rounded weights is Hugging Face's model with its multiplications replaced by a separate
 // version of the format in Python. Everything is rounded to the same numbers, so the target can stay the same.
-TEST(Model, MatchesTheReferenceWithEightBitWeights) {
-  const llm::Model model = llm::Model::Load(kTinyModel, llm::WeightBits::k8);
-  const json questions = ExpectedAnswers(), expected = ExpectedEightBitAnswers();
+void ExpectTheAnswersOf(llm::WeightBits bits, const json& expected) {
+  const llm::Model model = llm::Model::Load(kTinyModel, bits);
+  const json questions = ExpectedAnswers();
   llm::Workers workers(2);
   for (const auto& [name, kernel] : llm::SupportedKernels()) {
     const llm::Compute compute{.workers = workers, .kernel = kernel};
@@ -147,6 +147,9 @@ TEST(Model, MatchesTheReferenceWithEightBitWeights) {
     EXPECT_EQ(greedy, std::vector<int>(expected["greedy"])) << name;
   }
 }
+
+TEST(Model, MatchesTheReferenceWithEightBitWeights) { ExpectTheAnswersOf(llm::WeightBits::k8, ExpectedEightBitAnswers()); }
+TEST(Model, MatchesTheReferenceWithFourBitWeights) { ExpectTheAnswersOf(llm::WeightBits::k4, ExpectedFourBitAnswers()); }
 
 struct Answer {
   std::vector<int> tokens;
@@ -198,10 +201,10 @@ TEST(Model, FindsTheSameTokensLikelyAsHuggingFace) {
   const json questions = ExpectedAnswers();
   const std::vector<int> text = questions["tokens"];
   llm::Workers workers(2);
-  for (const llm::WeightBits bits : kBothFormats) {
+  for (const auto& [bits, answers] : {std::pair(llm::WeightBits::k32, questions), {llm::WeightBits::k8, ExpectedEightBitAnswers()},
+                                      {llm::WeightBits::k4, ExpectedFourBitAnswers()}}) {
     const llm::Model model = llm::Model::Load(kTinyModel, bits);
-    const json logits = bits == llm::WeightBits::k32 ? questions["logits"] : ExpectedEightBitAnswers()["logits"];
-    const std::vector<double> expected = ExpectedLikelihoods(questions, logits);
+    const std::vector<double> expected = ExpectedLikelihoods(questions, answers["logits"]);
     const std::vector<std::vector<double>> found = llm::LogLikelihoods(model, {text}, {.workers = workers});
     ASSERT_EQ(found.size(), 1u);
     ASSERT_EQ(found[0].size(), expected.size());
@@ -244,7 +247,7 @@ TEST(Model, StopsGeneratingWhenToldTo) {
 TEST(Model, BlocksAndThreadsDoNotChangeTheAnswer) {
   std::vector<int> prompt(50);
   for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int>(i * 7 % 41);
-  for (const llm::WeightBits bits : kBothFormats) {
+  for (const llm::WeightBits bits : kFormats) {
     const llm::Model model = llm::Model::Load(kTinyModel, bits);
     llm::Workers one(1);
     const Answer reference = Generate(model, prompt, 3, {.workers = one, .kernel = llm::Kernel::kScalar, .block = 1});
@@ -346,7 +349,7 @@ TEST(Model, StopsAtTheLongestSequenceItAllows) {
   EXPECT_THROW(llm::KvCache(model.config(), 65), std::length_error);
 }
 
-// Changes the tiny model's header or its data, then returns the error from loading and using it, or "". Both
+// Changes the tiny model's header or its data, then returns the error from loading and using it, or "". All
 // formats have to give the same one.
 std::string LoadError(const std::function<void(json&)>& damage,
                       const std::function<void(std::span<char>)>& damage_data = [](std::span<char>) {}) {
@@ -359,7 +362,7 @@ std::string LoadError(const std::function<void(json&)>& damage,
   damage_data(data);
   const std::string rebuilt = WeightFile(header.dump(), 0) + data;
   std::set<std::string> errors;
-  for (const llm::WeightBits bits : kBothFormats) {
+  for (const llm::WeightBits bits : kFormats) {
     try {
       const llm::Model model(llm::ParseConfig(TinyConfig().dump()), std::as_bytes(std::span(rebuilt)), bits);
       llm::Workers workers(1);
@@ -376,7 +379,7 @@ std::string LoadError(const std::function<void(json&)>& damage,
       errors.insert(error.what());
     }
   }
-  return errors.size() == 1 ? *errors.begin() : "the two formats disagree";
+  return errors.size() == 1 ? *errors.begin() : "the formats disagree";
 }
 
 TEST(Model, SaysWhichPartsOfTheFileItIsDoneWith) {
@@ -426,7 +429,7 @@ TEST(Model, ComparesSizesWithTheFileBeforeUsingThem) {
   const std::string weights = ReadFile(kTinyModel / "model.safetensors");
   json config = TinyConfig();
   config["vocab_size"] = std::size_t{1} << 50;
-  for (const llm::WeightBits bits : kBothFormats) {
+  for (const llm::WeightBits bits : kFormats) {
     try {
       const llm::Model model(llm::ParseConfig(config.dump()), std::as_bytes(std::span(weights)), bits);
       ADD_FAILURE() << "accepted it";
@@ -480,7 +483,7 @@ TEST(Model, NeverUsesUnusableScores) {
   config.norm_epsilon = std::numeric_limits<float>::quiet_NaN();
   const std::string weights = ReadFile(kTinyModel / "model.safetensors");
   llm::Workers workers(1);
-  for (const llm::WeightBits bits : kBothFormats) {
+  for (const llm::WeightBits bits : kFormats) {
     const llm::Model model(config, std::as_bytes(std::span(weights)), bits);
     EXPECT_THROW(Generate(model, {1}, 1), std::runtime_error);
     EXPECT_THROW(llm::LogLikelihoods(model, {{1, 2}}, {.workers = workers}), std::runtime_error);
