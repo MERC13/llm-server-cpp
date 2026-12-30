@@ -27,7 +27,7 @@ Up to 16 requests are answered at the same time, sharing every pass over the wei
 
 Requests that start with the same text share the memory for it, and only the first one has to read it. The text stays in memory after an answer is done, so an agent that comes back gets its next answer quickly. When space runs out, the text that wasn't used for the longest time goes first. Answers are exactly the same as without sharing, which `--sharing off` turns off. One request can use up to 8,256 tokens for its prompt and answer together, a quarter of the memory.
 
-While loading, the server rounds the weights to 8 bits, and every 32 neighbours share a scale. Each token then reads 3.5 times less memory, which is what limits the speed for a single user. `--bits 32` keeps the original precision.
+While loading, the server rounds the weights to 8 bits, and every 32 neighbours share a scale. Each token then reads 3.5 times less memory, which is what limits the speed for a single user. `--bits 4` goes further: it's faster still, but noticeably less accurate. `--bits 32` keeps the original precision.
 
 It always picks the likeliest token. Options it doesn't support, such as `tools` or a `temperature` above 0, give an error instead of being ignored.
 
@@ -44,17 +44,18 @@ It always picks the likeliest token. Options it doesn't support, such as `tools`
 
 Medians of 5 runs, except for the memory, which was measured once. All answers were the same with sharing on and off. Raw results: [results/2026-12-29-0528-load-5ce9454.json](results/2026-12-29-0528-load-5ce9454.json).
 
-## What 8 bits do
+## What smaller weights do
 
 One user with a 1,030-token prompt, on the same laptop:
 
-| | 8 bits | 32 bits |
-|---|---|---|
-| Tokens per second after the first | 68.9 | 22.0 |
-| First token | 0.67 s | 1.34 s |
-| Perplexity on 12,240 tokens of Wikipedia (lower is better) | 15.53 | 15.48 |
+| | 4 bits | 8 bits (default) | 32 bits |
+|---|---|---|---|
+| Tokens per second after the first | 90.6 | 64.1 | 22.3 |
+| First token | 0.63 s | 0.69 s | 1.41 s |
+| Weights read for each token (calculated) | 0.38 GB | 0.56 GB | 1.97 GB |
+| Perplexity on 12,240 tokens of Wikipedia (lower is better) | 17.43 | 15.53 | 15.48 |
 
-Speeds are medians of 5 runs: [results/2026-12-29-0521-3e07425.json](results/2026-12-29-0521-3e07425.json). Perplexity: [results/2026-12-29-0556-real-model-a012aac.txt](results/2026-12-29-0556-real-model-a012aac.txt).
+With `--bits 4`, the layers have 4 bits and the table of words keeps 8. Speeds are medians of 5 runs, all from one session: [results/2026-12-30-0303-8ea2b3f.json](results/2026-12-30-0303-8ea2b3f.json). Perplexity: [results/2026-12-29-2010-real-model-1775f0f.txt](results/2026-12-29-2010-real-model-1775f0f.txt).
 
 ## How it's checked
 
@@ -66,7 +67,7 @@ Speeds are medians of 5 runs: [results/2026-12-29-0521-3e07425.json](results/202
 - The tests against versions of the code that were broken on purpose, to prove that the tests notice
 - The real model against Hugging Face: the same tokens for the same text, the same answers with 32-bit weights, and rounding error and memory within set limits
 - The same answers one at a time, 16 at once and with shared memory, and exactly the same scores with plain C++ and with AVX-512
-- With 8-bit weights, how likely the model finds a fixed text from Wikipedia, next to 32-bit weights and to a separate version of the format in Python
+- With 8-bit and 4-bit weights, how likely the model finds a fixed text from Wikipedia, next to 32-bit weights and to a separate version of the format in Python
 - 200 clients at once: who gets refused, and how fast the server still responds
 
 `scripts/benchmark.py` measures the speed for one user, and `scripts/load_test.py` for 1, 4 and 16, with sharing on and off. Raw results are in [results/](results/).

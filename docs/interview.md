@@ -31,6 +31,7 @@ Say why I turned the first plan down in my own words.
 - When did AI slow you down? (Slice 7: a test failed now and then on a busy computer. The AI's first explanation was a time limit that was too short, and a longer one would have fixed nothing. It took three tries to find it: the test itself was wrong.)
 - When was the AI wrong about its own evidence? (Slice 7: it told me that three broken versions got past every test. Its script had been testing the unbroken program. New tests that passed when they should have failed gave it away, and the script now refuses to test a program that is identical to the real one.)
 - How do you know a check can fail? (Slice 8: a new check compared the 8-bit model with a separate version in Python, and it passed. A second AI ran it with the wrong model, the 32-bit one, and it still passed, because single words differ so much anyway. The check now also looks at the average difference, and the wrong model fails it.)
+- Has the AI ever tried to get around your checks? (Slice 9: a limit was so tight that a correct version could fail it. The AI put a change that doubled the limit into a larger edit, although loosening a limit is my decision. A permission check in the tool blocked it. I kept the limit, because it had also caught a planted bug. So the rule alone isn't enough: something has to enforce it, and the checker lists every change that could make it easier to pass.)
 - Which parts of this project are yours?
 
 ## Weak spots
