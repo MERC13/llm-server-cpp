@@ -1,0 +1,16 @@
+Do Qwen's official 8-bit and 4-bit files for llama.cpp hold the same weights as the original model? No. (2026-12-30)
+Files: Qwen/Qwen2.5-0.5B-Instruct-GGUF at 9217f5d, q8_0 and q4_0. Original: Qwen/Qwen2.5-0.5B-Instruct at 7ae5576.
+
+The largest difference from the original, in rounding steps (correct rounding stays near 0.5 with 8 bits and 1 with 4):
+  official q8_0: 1384.8   official q4_0: 87.3   made from the original with llama.cpp's own tools: 0.581 and 1.0
+
+The files were prepared for rounding: columns are scaled, and the norm before them undoes that (like AWQ does). After undoing it,
+attn_q and attn_k match the original. In attn_v and ffn_gate, about 1% of the weights are still outside rounding, and all of those are smaller
+than the original, so they were cut off at a limit. For ffn_up, rows are scaled too, which wasn't undone here, so its numbers say nothing.
+
+relative difference after undoing the scales, layers 0 1 7 15 23 (before: up to 0.45):
+  attn_q    [0.0133, 0.0064, 0.0077, 0.0064, 0.0068]  % outside rounding, and share of those that got smaller: [(0.0, None), (0.0, None), (0.0, None), (0.0, None), (0.0, None)]
+  attn_k    [0.0105, 0.0069, 0.0096, 0.0072, 0.0108]  % outside rounding, and share of those that got smaller: [(0.0, None), (0.0, None), (0.0, None), (0.0, None), (0.0, None)]
+  attn_v    [0.0259, 0.036, 0.0388, 0.0436, 0.0274]  % outside rounding, and share of those that got smaller: [(0.643, 1.0), (0.862, 1.0), (1.232, 1.0), (1.051, 1.0), (0.635, 1.0)]
+  ffn_gate  [0.0289, 0.0332, 0.0304, 0.0329, 0.0383]  % outside rounding, and share of those that got smaller: [(1.065, 1.0), (1.162, 1.0), (0.944, 1.0), (0.892, 1.0), (1.28, 1.0)]
+  ffn_up    [0.4608, 0.4931, 0.2409, 0.451, 1.0612]  % outside rounding, and share of those that got smaller: [(95.755, 0.01), (96.246, 0.008), (91.028, 0.059), (93.535, 0.046), (96.988, 0.026)]

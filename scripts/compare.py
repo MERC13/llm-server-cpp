@@ -6,13 +6,16 @@
   scripts/compare.py --trial    one round of the speed test without saving
 
 It gets llama.cpp at a fixed commit and builds it with its own default options, which use everything that this
-processor has. scripts/get_model.py --gguf gets the official model files for it.
+processor has. llama.cpp's own tools make its model files from the same weights that our server reads. Qwen also offers
+such files, but in those, about 1% of the weights in some layers were cut off at a limit, which costs accuracy.
 The questions are those of scripts/load_test.py. Every round starts each server anew, in turns and in the opposite
 order of the round before, so a computer that gets slower over time is the same for both.
 """
 
 import http.client
 import json
+import math
+import os
 import re
 import socket
 import statistics
@@ -25,10 +28,11 @@ from pathlib import Path
 
 import numpy as np
 from load_test import ANSWER, FACTS, LONGEST_ANSWER, MEASURES, ROOT, USERS, instructions, name_of, output, run
-from get_model import GGUF_CHECKSUMS, GGUF_FOLDER, checksum
 
 REPOSITORY, COMMIT = "https://github.com/ggml-org/llama.cpp", "627e27c65c9c6aa9f737683cecba7d93dff4b99b"  # Release b13842.
-LLAMA = ROOT / "build/compare/llama.cpp"
+FOLDER = ROOT / "build/compare"
+LLAMA, FILES, PACKAGES = FOLDER / "llama.cpp", {bits: FOLDER / f"gguf/Q{bits}_0.gguf" for bits in (8, 4)}, FOLDER / "python"
+TOOLS = ["llama-server", "llama-perplexity", "llama-quantize"]
 FLAGS = ["-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"]
 MODEL, TEXT = "models/qwen2.5-0.5b-instruct", ROOT / "models/text/wikitext-2-raw-v1.zip"
 THREADS, ROUNDS = 16, 5
@@ -38,7 +42,7 @@ THREADS, ROUNDS = 16, 5
 SETTINGS = ["--parallel", "16", "--kv-unified", "--ctx-size", "33024", "--cache-ram", "0", "--temp", "0"]
 SERVERS = {f"{name}, {bits} bits": command for bits in (8, 4) for name, command in {
     "ours": ["build/release/llm-server", MODEL, "--bits", str(bits), "--threads", str(THREADS)],
-    "llama.cpp": [str(LLAMA / "build/bin/llama-server"), "--model", str(GGUF_FOLDER / f"qwen2.5-0.5b-instruct-q{bits}_0.gguf"),
+    "llama.cpp": [str(LLAMA / "build/bin/llama-server"), "--model", str(FILES[bits]),
                   "--threads", str(THREADS), *SETTINGS]}.items()}  # fmt: skip
 BOOST = "SCHEME_CURRENT SUB_PROCESSOR be337238-0d82-4146-a960-4f3749d470c7"  # Windows' "Processor performance boost mode".
 PIECE, PIECES = 512, 150  # Tokens in each piece of the text, and how many pieces from its start.
@@ -54,11 +58,17 @@ def build():
             subprocess.run(["git", *command], cwd=LLAMA, check=True)
     if output("git", "-C", str(LLAMA), "rev-parse", "HEAD") != COMMIT or output("git", "-C", str(LLAMA), "status", "--porcelain"):
         sys.exit(f"{LLAMA} isn't the unchanged commit {COMMIT[:7]}. Delete it and run this again.")
-    for command in (["-B", "build", "-G", "Ninja", *FLAGS], ["--build", "build", "--target", "llama-server", "llama-perplexity", "--parallel", "4"]):
+    for command in (["-B", "build", "-G", "Ninja", *FLAGS], ["--build", "build", "--target", *TOOLS, "--parallel", "4"]):
         subprocess.run(["cmake", *command], cwd=LLAMA, check=True, capture_output=True)
-    for name, expected in GGUF_CHECKSUMS.items():
-        if not (GGUF_FOLDER / name).exists() or checksum(GGUF_FOLDER / name) != expected:
-            sys.exit(f"{name} is missing or damaged, see scripts/get_model.py --gguf")
+    if not all(path.exists() for path in FILES.values()):
+        # The converter wants a package that the project itself doesn't need, so it stays in the build folder.
+        subprocess.run(["uv", "pip", "install", "-q", "--python", sys.executable, "--no-deps", "--target", PACKAGES, "sentencepiece==0.2.3"], check=True)
+        original = FILES[8].parent / "original.gguf"
+        original.parent.mkdir(exist_ok=True)
+        subprocess.run([sys.executable, "-B", "convert_hf_to_gguf.py", ROOT / MODEL, "--outtype", "bf16", "--outfile", original], cwd=LLAMA,
+                       check=True, capture_output=True, env=os.environ | {"PYTHONPATH": f"gguf-py:{PACKAGES}"})  # fmt: skip
+        for bits, path in FILES.items():
+            subprocess.run([LLAMA / "build/bin/llama-quantize", original, path, f"Q{bits}_0"], check=True, capture_output=True)
 
 
 def request(port, method, path, body=None):
@@ -75,7 +85,7 @@ class Running:
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             self.port = free.getsockname()[1]
-        self.log = ROOT / "build/compare" / f"{name.replace(', ', '-').replace(' ', '-')}.log"
+        self.log = FOLDER / f"{name.replace(', ', '-').replace(' ', '-')}.log"
         with self.log.open("w") as log:
             self.process = subprocess.Popen([*SERVERS[name], "--port", str(self.port)], cwd=ROOT, stdout=log, stderr=log)
         for _ in range(600):
@@ -163,9 +173,14 @@ def speed(trial):
     return {"memory": memory, "memory_long_answers": most, "runs": results}, checks
 
 
-def tensors(path):
-    """How many numbers and bytes a GGUF file has in each format, and by name what isn't in a layer."""
-    formats = {0: ("32-bit", 1, 4), 2: ("Q4_0", 32, 18), 8: ("Q8_0", 32, 34)}  # Numbers per block, and its bytes.
+FORMATS = {0: ("32-bit", 1, 4), 2: ("Q4_0", 32, 18), 8: ("Q8_0", 32, 34)}  # Numbers in a block, and its bytes.
+NAMES = {"attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj", "attn_output": "self_attn.o_proj",
+         "ffn_down": "mlp.down_proj", "ffn_up": "mlp.up_proj", "ffn_gate": "mlp.gate_proj", "attn_norm": "input_layernorm",
+         "ffn_norm": "post_attention_layernorm"}  # fmt: skip
+
+
+def gguf(path):
+    """The format and the bytes of everything in one of llama.cpp's files, under the names of the original."""
     simple = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
     with path.open("rb") as file:
 
@@ -190,14 +205,49 @@ def tensors(path):
         for _ in range(pairs):
             text()
             skip(read("I"))
-        found = {}
-        for _ in range(count):
-            name, size = text(), 1
-            for _ in range(read("I")):
-                size *= read("Q")
-            kind, _ = formats[read("I")], read("Q")
-            found[name] = (kind[0], size, size // kind[1] * kind[2])
+        entries = [(text(), math.prod([read("Q") for _ in range(read("I"))]), FORMATS[read("I")], read("Q")) for _ in range(count)]
+        start = (file.tell() + 31) // 32 * 32
+    data, found = np.memmap(path, mode="r"), {}
+    for name, size, (kind, block, width), offset in entries:
+        _, *layer, part, end = ("", *name.split(".")) if name.startswith("blk") else ("", "", name, "")
+        name = {"token_embd.weight": "model.embed_tokens.weight", "output_norm.weight": "model.norm.weight"}.get(
+            name, f"model.layers.{layer[-1]}.{NAMES.get(part)}.{end}")  # fmt: skip
+        found[name] = kind, size, data[start + offset :][: size // block * width]
     return found
+
+
+def same_weights(file):
+    """Whether everything in the file is the original, rounded. Also returns the largest difference in steps for each format.
+
+    Rounding is off by half a step at most. The step itself is rounded to 16 bits, and that error counts once for each
+    step of the number, so up to 127 times with 8 bits. With 4 bits there is no +8, so what needs it is off by one step.
+    """
+    path = ROOT / MODEL / "model.safetensors"
+    with path.open("rb") as original:
+        size = struct.unpack("<Q", original.read(8))[0]
+        header = json.loads(original.read(size))
+    header.pop("__metadata__", None)
+    data, worst, good = np.memmap(path, mode="r")[8 + size :], {}, True
+    if file.keys() != header.keys():
+        return False, worst
+    for name, (kind, _, stored) in file.items():
+        begin, end = header[name]["data_offsets"]
+        assert header[name]["dtype"] == "BF16"
+        weights = (data[begin:end].view("<u2").astype(np.uint32) << 16).view(np.float32)
+        if kind == "32-bit":
+            values, step, allowed = stored.view("<f4"), 1, 0
+        else:
+            blocks = stored.reshape(-1, 34 if kind == "Q8_0" else 18)
+            step = np.abs(half := blocks[:, :2].copy().view("<f2")).astype(np.float32)
+            most, largest = (0.5, 127) if kind == "Q8_0" else (1, 8)
+            allowed = most * step + largest * np.abs(np.spacing(half)).astype(np.float32) / 2
+            numbers = blocks[:, 2:]
+            numbers = numbers.view(np.int8) if kind == "Q8_0" else np.concatenate([numbers & 15, numbers >> 4], 1).astype(np.int8) - 8
+            values, weights = numbers * half.astype(np.float32), weights.reshape(-1, 32)
+        difference = np.abs(values - weights).max(-1, keepdims=True)
+        good &= bool((difference <= allowed * 1.001).all())
+        worst[kind] = max(worst.get(kind, 0), round(float((difference / np.maximum(step, 1e-30)).max()), 3))
+    return good, worst
 
 
 def likelihoods(pieces, bits):
@@ -212,7 +262,7 @@ def likelihoods(pieces, bits):
 def quality():
     with zipfile.ZipFile(TEXT) as archive:
         text = archive.read("wikitext-2-raw/wiki.test.raw").decode()
-    raw = ROOT / "build/compare/wiki.test.raw"
+    raw = FOLDER / "wiki.test.raw"
     raw.write_text(text)
     # Both programs have to score the same tokens.
     from tokenizers import Tokenizer
@@ -228,26 +278,25 @@ def quality():
     found = {"tokens_scored": PIECES * (PIECE // 2 - 1), "perplexity": {}, "bytes": {}}
     for bits in (32, 8, 4):
         found["perplexity"][f"ours, {bits} bits"] = float(np.exp(-likelihoods(pieces, bits).mean()))
-    weights = 0
-    for bits in (8, 4):
-        path = GGUF_FOLDER / f"qwen2.5-0.5b-instruct-q{bits}_0.gguf"
+    checks = {f"both programs split the text into the same {len(tokens):,} tokens": same}
+    for bits, path in FILES.items():
         said = subprocess.run([LLAMA / "build/bin/llama-perplexity", "--model", path, "--file", raw, "--ctx-size", str(PIECE),
                                "--chunks", str(PIECES), "--threads", str(THREADS)], capture_output=True, text=True, check=True)  # fmt: skip
         found["perplexity"][f"llama.cpp, {bits} bits"] = float(re.search(r"Final estimate: PPL = ([\d.]+)", said.stdout + said.stderr)[1])
-        parts = tensors(path)
-        weights = sum(size for name, (_, size, _) in parts.items() if name != "output.weight")  # A second copy of the table of words.
-        found["bytes"][f"llama.cpp, {bits} bits"] = {"file": sum(part[2] for part in parts.values()),
-                                                     "second table of words": parts["output.weight"][2]}  # fmt: skip
+        file = gguf(path)
+        good, worst = same_weights(file)
+        checks[f"{path.name} holds the original weights, only rounded, up to {worst} steps away"] = good
+        found["bytes"][f"llama.cpp, {bits} bits"] = sum(stored.size for _, _, stored in file.values())
         # Ours: one 32-bit scale for every 32 numbers. The table of words always has 8 bits, and vectors have 32.
-        table = parts["token_embd.weight"][1]
-        vectors = sum(size for kind, size, _ in parts.values() if kind == "32-bit")
-        found["bytes"][f"ours, {bits} bits"] = {"file": round(((weights - table - vectors) * (bits + 1) + table * 9) / 8 + vectors * 4)}
-    found["weights"] = weights
+        weights, vectors = (sum(size for kind, size, _ in file.values() if kinds in (None, kind)) for kinds in (None, "32-bit"))
+        table = file["model.embed_tokens.weight"][1]
+        found["bytes"][f"ours, {bits} bits"] = round(((weights - table - vectors) * (bits + 1) + table * 9) / 8 + vectors * 4)
+    found["bytes"]["ours, 32 bits"], found["weights"] = weights * 4, weights
     print(f"perplexity on {found['tokens_scored']:,} tokens, and bits for each of the {weights / 1e6:.0f} million weights")
     for name, value in found["perplexity"].items():
-        size = found["bytes"].get(name, {"file": weights * 4})["file"]
+        size = found["bytes"][name]
         print(f"  {name:20} {value:8.3f}  {100 * (value / found['perplexity']['ours, 32 bits'] - 1):+6.2f}%   {8 * size / weights:5.2f} bits, {size / 1e6:.0f} MB")
-    return found, {f"both programs split the text into the same {len(tokens):,} tokens": same}
+    return found, checks
 
 
 def main():

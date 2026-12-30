@@ -3,7 +3,6 @@
 
   scripts/get_model.py            downloads what is missing
   scripts/get_model.py --verify   also checks the files that are already there
-  scripts/get_model.py --gguf     also downloads the same model in llama.cpp's 8-bit and 4-bit formats, 1.1 GB
 
 A file only gets its real name after its checksum matched, so the server can trust the name and
 start without reading 1 GB again. Damage that happens later is only found by --verify.
@@ -28,14 +27,6 @@ CHECKSUMS = {
 TEXT_FOLDER = FOLDER.parent / "text"
 TEXT_SOURCE = "https://huggingface.co/datasets/ggml-org/ci/resolve/927b3642933080f1b0e811e2f916e14c292992f9/"
 TEXT_CHECKSUMS = {"wikitext-2-raw-v1.zip": "ef7edb566e3e2b2d31b29c1fdb0c89a4cc683597484c3dc2517919c615435a11"}
-
-# Qwen's own files for llama.cpp, only for comparing the two servers.
-GGUF_FOLDER = FOLDER.parent / "gguf"
-GGUF_SOURCE = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/"
-GGUF_CHECKSUMS = {
-    "qwen2.5-0.5b-instruct-q8_0.gguf": "ca59ca7f13d0e15a8cfa77bd17e65d24f6844b554a7b6c12e07a5f89ff76844e",
-    "qwen2.5-0.5b-instruct-q4_0.gguf": "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed",
-}
 
 
 def checksum(path):
@@ -71,11 +62,9 @@ def get(name, source, folder, expected, verify=False):
 
 
 def main():
-    wanted = [(FOLDER, SOURCE, CHECKSUMS), (TEXT_FOLDER, TEXT_SOURCE, TEXT_CHECKSUMS)]
-    if "--gguf" in sys.argv:
-        wanted.append((GGUF_FOLDER, GGUF_SOURCE, GGUF_CHECKSUMS))
     errors = [get(name, source, folder, expected, "--verify" in sys.argv)
-              for folder, source, checksums in wanted for name, expected in checksums.items()]
+              for folder, source, checksums in ((FOLDER, SOURCE, CHECKSUMS), (TEXT_FOLDER, TEXT_SOURCE, TEXT_CHECKSUMS))
+              for name, expected in checksums.items()]  # fmt: skip
     print("\n".join(filter(None, errors)) or f"all {len(errors)} files are in {FOLDER.parent}")
     sys.exit(any(errors))
 

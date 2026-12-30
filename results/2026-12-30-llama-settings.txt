@@ -1,5 +1,5 @@
 Which settings make llama.cpp fastest? 8-bit file, boost off, medians of 3 runs with 16 users, 2 with one user, 1 with new agents.
-llama.cpp b13842 (627e27c), 2026-12-30. The first line is what scripts/compare.py uses, the others change one thing:
+llama.cpp b13842 (627e27c), 2026-12-30. The first line is what scripts/compare.py uses, the others change one thing: These runs used Qwen's official 8-bit file, see 2026-12-30-official-files.txt.
 --samplers top_k --top-k 1 | --backend-sampling | --threads 8, 12, 32 | --no-kv-unified | --flash-attn off | --no-repack | --poll 0 | --cache-ram 1024
 
 as in compare.py         16 chats  328.2 tokens/s, first 0.079 s | 1 chat  61.0 | 16 new agents  187.1, last first token 2.32 s
