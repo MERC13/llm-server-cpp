@@ -1,0 +1,582 @@
+{
+ "commit": "8ea2b3fd8745cd1a222a78a62d5fedf0087f47a6",
+ "cpu": "AMD Ryzen 9 7940HX with Radeon Graphics",
+ "power": [
+  "2",
+  "Power Scheme GUID: 6fecc5ae-f350-48a5-b669-b472cb895ccf  (Turbo)"
+ ],
+ "runs": {
+  "plain, token by token": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar --block 1",
+    "threads": 1.0,
+    "block": 1.0,
+    "load_seconds": 1.69109,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.34329,
+    "tokens": 17.0,
+    "last_token_seconds": 6.25251
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar --block 1",
+    "threads": 1.0,
+    "block": 1.0,
+    "load_seconds": 1.59045,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.28791,
+    "tokens": 17.0,
+    "last_token_seconds": 6.16015
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar --block 1",
+    "threads": 1.0,
+    "block": 1.0,
+    "load_seconds": 1.32389,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.21181,
+    "tokens": 17.0,
+    "last_token_seconds": 6.08636
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar --block 1",
+    "threads": 1.0,
+    "block": 1.0,
+    "load_seconds": 1.35526,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.18965,
+    "tokens": 17.0,
+    "last_token_seconds": 6.05333
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar --block 1",
+    "threads": 1.0,
+    "block": 1.0,
+    "load_seconds": 1.78335,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.24403,
+    "tokens": 17.0,
+    "last_token_seconds": 6.11606
+   }
+  ],
+  "plain, blocks": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 0.909424,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 2.5253,
+    "tokens": 17.0,
+    "last_token_seconds": 3.43995
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 0.990031,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 2.52541,
+    "tokens": 17.0,
+    "last_token_seconds": 3.4049
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 0.90464,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 2.53592,
+    "tokens": 17.0,
+    "last_token_seconds": 3.47887
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 0.878592,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 2.54699,
+    "tokens": 17.0,
+    "last_token_seconds": 3.44116
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel scalar",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 1.034,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 2.48679,
+    "tokens": 17.0,
+    "last_token_seconds": 3.3691
+   }
+  ],
+  "AVX-512, blocks": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel avx512",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 0.87286,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.989345,
+    "tokens": 17.0,
+    "last_token_seconds": 2.29818
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel avx512",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 1.02194,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.988539,
+    "tokens": 17.0,
+    "last_token_seconds": 2.28577
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel avx512",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 0.873019,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.999193,
+    "tokens": 17.0,
+    "last_token_seconds": 2.28894
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel avx512",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 0.90492,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 1.01052,
+    "tokens": 17.0,
+    "last_token_seconds": 2.27983
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 1 --kernel avx512",
+    "threads": 1.0,
+    "block": 96.0,
+    "load_seconds": 0.985465,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 1.01401,
+    "tokens": 17.0,
+    "last_token_seconds": 3.18222
+   }
+  ],
+  "AVX-512, blocks, 16 threads": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 1.01316,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.163333,
+    "tokens": 17.0,
+    "last_token_seconds": 0.858484
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.897352,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.170885,
+    "tokens": 17.0,
+    "last_token_seconds": 0.890363
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.861127,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.171083,
+    "tokens": 17.0,
+    "last_token_seconds": 0.864461
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 1.00399,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.178431,
+    "tokens": 17.0,
+    "last_token_seconds": 0.898492
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.982769,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.16799,
+    "tokens": 17.0,
+    "last_token_seconds": 0.876622
+   }
+  ],
+  "all of it, long prompt": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.990052,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 1.38566,
+    "tokens": 17.0,
+    "last_token_seconds": 2.10122
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.869384,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 1.40593,
+    "tokens": 17.0,
+    "last_token_seconds": 2.12118
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.918332,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 1.38766,
+    "tokens": 17.0,
+    "last_token_seconds": 2.1121
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.975262,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 1.45471,
+    "tokens": 17.0,
+    "last_token_seconds": 2.17175
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 32 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.91108,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 1.41424,
+    "tokens": 17.0,
+    "last_token_seconds": 2.13773
+   }
+  ],
+  "8 bits, plain, 16 threads": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.672306,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 4.86826,
+    "tokens": 17.0,
+    "last_token_seconds": 5.79026
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.674045,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 4.92536,
+    "tokens": 17.0,
+    "last_token_seconds": 5.83917
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.666754,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 4.90581,
+    "tokens": 17.0,
+    "last_token_seconds": 5.80091
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.705319,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 4.88216,
+    "tokens": 17.0,
+    "last_token_seconds": 5.79481
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.679443,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 4.88682,
+    "tokens": 17.0,
+    "last_token_seconds": 5.80106
+   }
+  ],
+  "8 bits, 16 threads": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.730639,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.0900532,
+    "tokens": 17.0,
+    "last_token_seconds": 0.314127
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.770272,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.0808362,
+    "tokens": 17.0,
+    "last_token_seconds": 0.304063
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.701825,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.0668619,
+    "tokens": 17.0,
+    "last_token_seconds": 0.285023
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.718627,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.0651197,
+    "tokens": 17.0,
+    "last_token_seconds": 0.278149
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.748673,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.0649209,
+    "tokens": 17.0,
+    "last_token_seconds": 0.282865
+   }
+  ],
+  "8 bits, long prompt": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.732371,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.687001,
+    "tokens": 17.0,
+    "last_token_seconds": 0.929991
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.727547,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.694512,
+    "tokens": 17.0,
+    "last_token_seconds": 0.970971
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.740697,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.666089,
+    "tokens": 17.0,
+    "last_token_seconds": 0.906019
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.692996,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.723253,
+    "tokens": 17.0,
+    "last_token_seconds": 0.972879
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 8 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.706278,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.677747,
+    "tokens": 17.0,
+    "last_token_seconds": 0.928946
+   }
+  ],
+  "4 bits, plain, 16 threads": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.633583,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.71803,
+    "tokens": 17.0,
+    "last_token_seconds": 6.70632
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.667585,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.68772,
+    "tokens": 17.0,
+    "last_token_seconds": 6.68212
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.642345,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.6647,
+    "tokens": 17.0,
+    "last_token_seconds": 6.65963
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.63062,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.71289,
+    "tokens": 17.0,
+    "last_token_seconds": 6.70603
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel scalar",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.623026,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 5.66628,
+    "tokens": 17.0,
+    "last_token_seconds": 6.66364
+   }
+  ],
+  "4 bits, 16 threads": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.658196,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.0743674,
+    "tokens": 17.0,
+    "last_token_seconds": 0.226407
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.646116,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.0583884,
+    "tokens": 17.0,
+    "last_token_seconds": 0.206427
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.630733,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.0587761,
+    "tokens": 17.0,
+    "last_token_seconds": 0.212811
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.646559,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.0730496,
+    "tokens": 17.0,
+    "last_token_seconds": 0.230249
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.64712,
+    "prompt_tokens": 129.0,
+    "first_token_seconds": 0.067076,
+    "tokens": 17.0,
+    "last_token_seconds": 0.219165
+   }
+  ],
+  "4 bits, long prompt": [
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.626194,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.650075,
+    "tokens": 17.0,
+    "last_token_seconds": 0.826161
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.623969,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.632694,
+    "tokens": 17.0,
+    "last_token_seconds": 0.809295
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.617444,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.61975,
+    "tokens": 17.0,
+    "last_token_seconds": 0.79626
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.622937,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.659308,
+    "tokens": 17.0,
+    "last_token_seconds": 0.876869
+   },
+   {
+    "command": "build/release/llm models/qwen2.5-0.5b-instruct 17 --stats --bits 4 --threads 16 --kernel avx512",
+    "threads": 16.0,
+    "block": 96.0,
+    "load_seconds": 0.616769,
+    "prompt_tokens": 1030.0,
+    "first_token_seconds": 0.631458,
+    "tokens": 17.0,
+    "last_token_seconds": 0.806514
+   }
+  ]
+ }
+}
