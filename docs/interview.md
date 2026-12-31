@@ -69,3 +69,12 @@ From the questions after each milestone.
 - The core: the file starts with a table that says where each block of numbers is and how large it is. A server that trusts it could read outside the file and crash, or ask for far too much memory. So every size and position is compared with the real file before it's used.
 - Practice this: "I treat the file as untrusted input. I can't prove it never crashes, but a fuzzer fed the loader 55 million damaged files in an hour and none of them crashed it."
 - The honest gap: if a normal number turns into another normal number, the server can't tell. That's why the download is compared with a known checksum.
+
+**5. Your server uses 16 threads at once. How do you know they never corrupt each other's data?**
+
+- I said: the threads run on separate cores, which only share memory through a bus, and the operating system coordinates them.
+- What was missing: neither of them prevents this. All threads of a program share the same memory. The hardware keeps the cores' caches in agreement about each value, but two threads can still both read 5, add 1 and write 6. The operating system only decides which thread runs where. Keeping threads apart is the program's job.
+- How the program does it: each step of the math is split into fixed ranges, and a thread writes only to its own range. The next step starts only after all of them are done.
+- Practice this: "By design, no two threads write to the same place, and every step waits for all threads. To check it, all tests also run under ThreadSanitizer, which reports two threads touching the same memory without coordination. And the scores are identical, bit for bit, with any number of threads."
+- Numbers behind it: a second AI tried 3,600 combinations of thread counts, block sizes and kernels, and all gave identical bits (`docs/ai-log.md`).
+- The honest gap: ThreadSanitizer only sees what the tests run, so it finds races but can't prove there are none.
