@@ -16,6 +16,18 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 8. 8-bit weights | 1 | 16 broken versions | 5 | 1 |
 | 9. 4-bit weights | 0 | 2 broken versions | 5 | 0 |
 
+## 10. Comparison with llama.cpp (2026-12-30, not finished)
+
+**I decided:** both servers run with the processor's boost off, and llama.cpp gets its fastest build for this processor. Nothing in the server itself changed.
+
+**What went wrong, and what caught it:**
+
+1. Claude recommended Qwen's official files for llama.cpp as the same model. They aren't: about 1% of the weights in some layers were cut off. An odd result gave it away: llama.cpp lost 4% of accuracy with 8 bits, where almost nothing is normal. The files are now made from our exact weights, and every weight is checked.
+2. Claude told me our 4-bit weights take less space than llama.cpp's. That came from the same wrong files. It's the other way around.
+3. Claude tried ten settings for llama.cpp and said that none helped much. A second AI found two that do. With them, our lead in the first token and in memory is gone. The lead in total speed with 16 users stayed.
+4. The second AI also got the comparison to save unfair runs, for example with sharing turned off or with a model file that had a layer of zeros. `scripts/test_compare.py` now tries 32 such cases.
+5. Two explanations were wrong. Both servers were right, but the order of the questions had decided one gap, and unequal answer lengths another.
+
 ## 9. 4-bit weights (2026-12-30)
 
 **Goal:** make a single user faster again, with 4-bit weights as an option. 8 bits stays the default.
