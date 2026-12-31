@@ -94,6 +94,7 @@
 | 2026-12-30 | Compare with llama.cpp with the processor's boost off, and with its fastest build for this processor. | Steady numbers without the risk of a shutdown, and a fair opponent. Costs lower numbers than elsewhere in the README. |
 | 2026-12-31 | New milestones: Docker and AWS with Terraform (5), then Kubernetes with several servers and a router (6). Speculative decoding moves from 5 to 7. | Experience with tools that companies use. The router extends the main idea: agents go to the server that already knows their prompt. |
 | 2026-12-31 | No GitHub Actions, Prometheus or Grafana, and no tools for data warehouses. | I chose the first three. The server produces too little data for the rest. |
+| 2026-12-31 | The repo is public, with its full history and my interview notes. The alternative was a new repo without the notes. | For my portfolio. A scan of every version found no keys, email addresses or phone numbers. |
 | 2026-12-29 | The average token may be at most 0.0015 from the Python reference, with 4 bits too. The alternative was 0.003. | The lower limit caught a planted bug at 0.00164. Costs a possible false alarm: after a tiny change, the 4-bit reference is 0.00154 from itself. Ours is at 0.00087. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 

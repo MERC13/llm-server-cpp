@@ -75,7 +75,7 @@ To run one part: `cmake --preset debug` once, then `cmake --build --preset debug
 ## Working together
 
 - Keep replies short.
-- When a slice passes every check, merge it into `main` and push it to the private GitHub repo without asking. Put the results in the merge message.
-- Ask before using sudo, spending money, making the repo public or publishing anything else.
+- When a slice passes every check, merge it into `main` and push it to the GitHub repo without asking. The repo is public, so never commit keys, passwords, email addresses or anything else that could be misused. Put the results in the merge message.
+- Ask before using sudo, spending money or publishing anything besides this repo.
 - Keep `docs/progress.md` up to date with what's done, what's next, and the decisions I made and why.
 - After each milestone, ask me 5 questions an interviewer would ask about its design and results, one at a time, and record my weak spots in `docs/interview.md`.
