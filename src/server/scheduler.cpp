@@ -74,7 +74,7 @@ std::shared_ptr<Answer> Scheduler::Start(std::vector<int> prompt, std::size_t co
                        .left = count,
                        .is_end = std::move(is_end),
                        .needs = BlocksFor(length),
-                       .cache = KvCache(model_.config(), length)});
+                       .cache = model_.NewCache(length)});
   });
   return answer;
 }

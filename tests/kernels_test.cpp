@@ -167,10 +167,14 @@ TEST(Kernels, TheFastKernelIsFast) {
   llm::Workers workers(1);
   llm::EightBitInputs inputs;
   inputs.Set(x, kColumns, workers);
-  std::map<Kernel, double> in_32_bits, in_8_bits;
+  llm::Halves halves(weights.size());
+  std::vector<float> widened(weights.size());
+  std::map<Kernel, double> in_32_bits, in_8_bits, narrowing, widening;
   for (const Kernel kernel : {Kernel::kScalar, Kernel::kAvx512}) {
     in_32_bits[kernel] = Seconds([&] { llm::Multiply(kernel, {.matrix = weights, .inputs = x, .outputs = y, .columns = kColumns}, 0, kRows); });
     in_8_bits[kernel] = Seconds([&] { llm::Multiply(kernel, rounded, inputs, y, 0, rounded.strips()); });
+    narrowing[kernel] = Seconds([&] { llm::Narrow(kernel, weights, halves); });
+    widening[kernel] = Seconds([&] { llm::Widen(kernel, halves, widened); });
   }
 #ifdef __AVX512F__
   constexpr double kFaster = 1.5;
@@ -179,6 +183,8 @@ TEST(Kernels, TheFastKernelIsFast) {
 #endif
   EXPECT_LT(kFaster * in_32_bits[Kernel::kAvx512], in_32_bits[Kernel::kScalar]);
   EXPECT_LT(3 * in_8_bits[Kernel::kAvx512], in_8_bits[Kernel::kScalar]);
+  EXPECT_LT(3 * narrowing[Kernel::kAvx512], narrowing[Kernel::kScalar]);
+  EXPECT_LT(3 * widening[Kernel::kAvx512], widening[Kernel::kScalar]);
   std::printf("%.1f and %.1f times as fast\n", in_32_bits[Kernel::kScalar] / in_32_bits[Kernel::kAvx512],
               in_8_bits[Kernel::kScalar] / in_8_bits[Kernel::kAvx512]);
 }
@@ -247,6 +253,69 @@ TEST(Kernels, WidenBf16KeepsEveryValue) {
 
   const float tiny = std::ldexp(1.0f, -133);  // The smallest BF16 number above zero.
   EXPECT_EQ(out, (std::vector<float>{1.0f, -2.0f, 0.0f, std::numeric_limits<float>::infinity(), tiny}));
+}
+
+// What a 16-bit float stands for, from the definition of the format: a sign, 5 bits for the exponent, 10 for the rest.
+float ValueOf(unsigned half) {
+  const int exponent = static_cast<int>(half >> 10 & 31), rest = static_cast<int>(half & 1023);
+  float value = exponent == 0 ? std::ldexp(static_cast<float>(rest), -24) : std::ldexp(static_cast<float>(1024 + rest), exponent - 25);
+  if (exponent == 31) value = rest == 0 ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::quiet_NaN();
+  return half >> 15 == 0 ? value : -value;
+}
+
+bool IsSame(float a, float b) { return std::isnan(a) ? std::isnan(b) : a == b && std::signbit(a) == std::signbit(b); }
+
+TEST(Halves, WidenKeepsEveryValue) {
+  std::vector<std::uint16_t> halves(65'536);
+  for (std::size_t i = 0; i < halves.size(); ++i) halves[i] = static_cast<std::uint16_t>(i);
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+    std::vector<float> out(halves.size());
+    llm::Widen(kernel, halves, out);
+    for (unsigned i = 0; i < out.size(); ++i) ASSERT_TRUE(IsSame(out[i], ValueOf(i))) << name << ": " << i << " became " << out[i];
+  }
+}
+
+// Every value a 16-bit float can have, and the numbers around the middle between it and the next one.
+TEST(Halves, NarrowRoundsToTheNearest) {
+  constexpr unsigned kInfinity = 0x7C00;
+  const float infinity = std::numeric_limits<float>::infinity();
+  std::vector<float> numbers = {infinity, std::numeric_limits<float>::max(), std::numeric_limits<float>::denorm_min()};
+  std::vector<unsigned> expected = {kInfinity, kInfinity, 0};
+  for (unsigned half = 0; half < kInfinity; ++half) {
+    // Infinity takes the place of 65,536, the next number if there were one.
+    const float value = ValueOf(half), next = half + 1 == kInfinity ? 65'536.0f : ValueOf(half + 1), middle = (value + next) / 2;
+    numbers.insert(numbers.end(), {value, std::nextafter(middle, 0.0f), middle, std::nextafter(middle, infinity)});
+    expected.insert(expected.end(), {half, half, half + half % 2, half + 1});
+  }
+  for (std::size_t i = 0, size = numbers.size(); i < size; ++i) {
+    numbers.push_back(-numbers[i]);
+    expected.push_back(expected[i] + 0x8000);
+  }
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+    std::vector<std::uint16_t> out(numbers.size());
+    llm::Narrow(kernel, numbers, out);
+    for (std::size_t i = 0; i < out.size(); ++i) ASSERT_EQ(out[i], expected[i]) << name << ": " << numbers[i];
+    // A broken value must not turn into a normal one.
+    const std::vector<float> broken(17, std::numeric_limits<float>::quiet_NaN());
+    llm::Narrow(kernel, broken, std::span(out).first(17));
+    for (std::size_t i = 0; i < 17; ++i) EXPECT_TRUE(std::isnan(ValueOf(out[i]))) << name;
+  }
+}
+
+TEST(Halves, ListsCanHaveAnyLength) {
+  for (const auto& [name, kernel] : llm::SupportedKernels()) {
+    for (std::size_t size = 0; size < 50; ++size) {
+      std::vector<float> numbers(size), widened(size + 1, -1.0f);
+      for (std::size_t i = 0; i < size; ++i) numbers[i] = static_cast<float>(i + 1);
+      std::vector<std::uint16_t> halves(size + 1, 7);
+      llm::Narrow(kernel, numbers, std::span(halves).first(size));
+      EXPECT_EQ(halves.back(), 7) << name;
+      halves.pop_back();
+      llm::Widen(kernel, halves, std::span(widened).first(size));
+      numbers.push_back(-1.0f);  // Neither writes past the end.
+      EXPECT_EQ(widened, numbers) << name << ", " << size;
+    }
+  }
 }
 
 }  // namespace

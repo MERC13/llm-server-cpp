@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <variant>
 #include <vector>
 
 #include "tiny_model.h"
@@ -120,14 +121,15 @@ TEST(Model, MatchesHuggingFace) {
 }
 
 // The reference for rounded weights is Hugging Face's model with its multiplications replaced by a separate
-// version of the format in Python. Everything is rounded to the same numbers, so the target can stay the same.
+// version of the format in Python, and with a cache of 16-bit floats. Everything is rounded to the same numbers, so the
+// target can stay the same.
 void ExpectTheAnswersOf(llm::WeightBits bits, const json& expected) {
   const llm::Model model = llm::Model::Load(kTinyModel, bits);
   const json questions = ExpectedAnswers();
   llm::Workers workers(2);
   for (const auto& [name, kernel] : llm::SupportedKernels()) {
     const llm::Compute compute{.workers = workers, .kernel = kernel};
-    llm::KvCache cache(model.config(), 64);
+    llm::KvCache cache = model.NewCache(64);
     double worst = 0.0, change = 0.0;
     for (std::size_t n = 0; n < questions["tokens"].size(); ++n) {
       const std::vector<float> logits = model.Forward(std::vector<int>{questions["tokens"][n]}, cache, compute);
@@ -263,10 +265,20 @@ TEST(Model, BlocksAndThreadsDoNotChangeTheAnswer) {
   }
 }
 
+// Only rounded weights go with a rounded cache. The one for 32 bits stays comparable with Hugging Face.
+TEST(Model, ChoosesTheCacheThatFitsItsWeights) {
+  for (const llm::WeightBits bits : kFormats) {
+    llm::KvCache cache = llm::Model::Load(kTinyModel, bits).NewCache(64);
+    cache.Append(1);
+    EXPECT_EQ(std::holds_alternative<llm::Halves>(cache.blocks()[0]->numbers), bits != llm::WeightBits::k32);
+    EXPECT_THROW(cache.Append(64), std::length_error);
+  }
+}
+
 // Sequences of different lengths that go through the model together must get the scores, bit for bit,
 // that each would get alone.
-TEST(Model, SequencesInOnePassDoNotAffectEachOther) {
-  const llm::Model model = llm::Model::Load(kTinyModel);
+void ExpectNoEffectOnEachOther(llm::WeightBits bits) {
+  const llm::Model model = llm::Model::Load(kTinyModel, bits);
   const std::vector<std::vector<int>> starts = {{5, 9, 2, 30, 7, 7}, {1}, {40, 0, 12}}, rest = {{3}, {8, 21, 4, 4}, {6, 6}};
   llm::Workers workers(3);
   for (const auto& [name, kernel] : llm::SupportedKernels()) {
@@ -274,11 +286,11 @@ TEST(Model, SequencesInOnePassDoNotAffectEachOther) {
     std::vector<float> alone;
     std::vector<llm::KvCache> caches;
     for (std::size_t n = 0; n < starts.size(); ++n) {
-      llm::KvCache cache(model.config(), 10);
+      llm::KvCache cache = model.NewCache(10);
       model.Forward(starts[n], cache, compute);
       const std::vector<float> scores = model.Forward(rest[n], cache, compute);
       if (n != 1) alone.insert(alone.end(), scores.begin(), scores.end());
-      caches.emplace_back(model.config(), 10);
+      caches.push_back(model.NewCache(10));
     }
     std::vector<llm::Piece> first, second;
     for (std::size_t n = 0; n < starts.size(); ++n) {
@@ -291,6 +303,9 @@ TEST(Model, SequencesInOnePassDoNotAffectEachOther) {
     model.Forward(second, compute, scores);
     EXPECT_EQ(scores, alone) << name;  // Only for the pieces that want them.
   }
+}
+TEST(Model, SequencesInOnePassDoNotAffectEachOther) {
+  for (const llm::WeightBits bits : kFormats) ExpectNoEffectOnEachOther(bits);
 }
 
 // ThreadSanitizer checks this one: the model is shared, and each thread has its own cache and workers.
