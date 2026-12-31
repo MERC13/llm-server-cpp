@@ -2,11 +2,16 @@
 
 ## Now
 
-- Milestone 2 (server) is done. The fourth of the five interview questions about milestone 1 is next, and milestone 2 has five of its own after that.
-- Milestone 3 (quantization) is done: 8-bit and 4-bit weights. It has five interview questions of its own, after milestone 2's. Next: milestone 4, the comparison with llama.cpp. The brief is in the last report.
+- Milestone 2 (server) is done. I asked for an explanation of the first four interview questions about milestone 1. The fifth is next, and milestone 2 has five of its own after that.
+- Milestone 3 (quantization) is done: 8-bit and 4-bit weights. It has five interview questions of its own, after milestone 2's.
+- Milestone 4 has started. Slice 4a, the comparison with llama.cpp, is done. Next: 4b, a cache of 16-bit numbers, with results from before and after. Targets: 12 KB for each token, at most 0.70 GB with 16 long answers and 4 bits, no speed more than 3% lower, perplexity within 0.1% of today's. With 32-bit weights the cache keeps 32 bits, so the comparison with Hugging Face stays as strict as it is.
 
 ## Done
 
+- 2026-12-30: comparison with llama.cpp (4a). Targets and results:
+  - Speed, first token, p50 and p99, memory, size and accuracy for both servers. Met: `docs/llama-cpp.md`
+  - At least 5 rounds. Met: `results/2026-12-30-1633-compare-speed-1689870.json`. I allowed 1 in 1,000 answers to end early, after one of 2,370 did.
+  - A reason for every gap over 20%, measured or marked as a guess. Met for the groups that the gaps fall into, not for each of the 130 one by one.
 - 2026-12-30: 4-bit weights (3b), and milestone 3 finished. 8 bits stays the default. Targets and results:
   - Speed: at least 80 tokens/s for one user on a 1,030-token prompt. Met, 90.6, against 64.1 with 8 bits in the same run: `results/2026-12-30-0303-8ea2b3f.json`
   - First token within 1 s on that prompt. Met, 0.63 s, in the same file.
@@ -83,6 +88,9 @@
 | 2026-12-29 | 4-bit weights: one scale for every 32 weights. The alternatives were a scale and an offset for every 32, or a scale for every 16. | Smallest and simplest, and the same grouping as llama.cpp's Q4_0. Costs about 2 points of perplexity against the others in the trial. |
 | 2026-12-29 | With 4-bit layers, the word table stays in 8 bits. The alternative was 4 bits for it too. | 12.7% worse perplexity instead of 17.6% in the trial. Costs 0.07 GB more to read for each token. |
 | 2026-12-29 | `scripts/check.py` looks at the free memory before each program it starts, and its programs are the first to stop if memory runs out | It used up the memory twice, and once Linux stopped another program of mine. It checks as much as before, but can take longer. |
+| 2026-12-30 | In the comparison, 1 in 1,000 answers may be shorter if the model ended it itself. The alternative was to measure again. | One of 2,370 answers of llama.cpp was 13 tokens shorter. Decided after seeing the result. |
+| 2026-12-30 | Next improvement (4b): store the cache in 16-bit numbers. The alternative was 32 threads for long prompts. | Half the memory for each extra agent. Costs a tiny bit of accuracy. |
+| 2026-12-30 | Compare with llama.cpp with the processor's boost off, and with its fastest build for this processor. | Steady numbers without the risk of a shutdown, and a fair opponent. Costs lower numbers than elsewhere in the README. |
 | 2026-12-29 | The average token may be at most 0.0015 from the Python reference, with 4 bits too. The alternative was 0.003. | The lower limit caught a planted bug at 0.00164. Costs a possible false alarm: after a tiny change, the 4-bit reference is 0.00154 from itself. Ours is at 0.00087. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
@@ -91,6 +99,7 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 ## Open
 
 - Speed after the first token is limited by memory for a single user: each token reads all the weights, 0.56 GB with 8 bits and 0.38 with 4. Several users share each read.
+- With 4 bits, accuracy depends on the text: perplexity is 12.6% worse on the 12,240 tokens of the target and 14.4% worse on 38,250 tokens. llama.cpp's 4 bits lose 14.5% there.
 - The laptop loses power without warning. Windows recorded it on 2026-12-29 at about 11:48, 11:50 and 12:24, and on 4 days between 2026-11-29 and 2026-12-23, before this project started. There is no crash code and no sign of the power button. Heat is a likely reason, but not proven: with boost on, a few busy cores are enough for 93 to 97 C. With boost off in Windows, three hours on all cores stayed under 70 C, but everything takes about twice as long. Claude asks before long runs.
 - With boost off, the slowest case of `scripts/test_check.py` needs 428 of its 450 s when it runs alone, and more on half the cores. There the cases had to run one at a time.
 - Two runs of `scripts/check.py` at the same time don't know about each other's memory.

@@ -1,0 +1,15 @@
+Which settings make llama.cpp fastest? 8-bit file, boost off, medians of 3 runs with 16 users, 2 with one user, 1 with new agents.
+llama.cpp b13842 (627e27c), 2026-12-30. The first line is what scripts/compare.py uses, the others change one thing: These runs used Qwen's official 8-bit file, see 2026-12-30-official-files.txt.
+--samplers top_k --top-k 1 | --backend-sampling | --threads 8, 12, 32 | --no-kv-unified | --flash-attn off | --no-repack | --poll 0 | --cache-ram 1024
+
+as in compare.py         16 chats  328.2 tokens/s, first 0.079 s | 1 chat  61.0 | 16 new agents  187.1, last first token 2.32 s
+greedy sampler only      16 chats  325.6 tokens/s, first 0.080 s | 1 chat  65.0 | 16 new agents  186.6, last first token 2.27 s
+sampling in the graph    16 chats  304.8 tokens/s, first 0.096 s | 1 chat  61.8 | 16 new agents  189.0, last first token 2.21 s
+8 threads                16 chats  206.1 tokens/s, first 0.102 s | 1 chat  64.4 | 16 new agents  115.0, last first token 4.11 s
+12 threads               16 chats  261.0 tokens/s, first 0.088 s | 1 chat  61.9 | 16 new agents  150.8, last first token 2.91 s
+32 threads               16 chats  244.9 tokens/s, first 0.395 s | 1 chat  28.8 | 16 new agents  159.0, last first token 1.99 s
+separate caches          16 chats  304.1 tokens/s, first 0.097 s | 1 chat  50.4 | 16 new agents   57.2, last first token 27.35 s
+no flash attention       16 chats  243.3 tokens/s, first 0.090 s | 1 chat  52.5 | 16 new agents   14.7, last first token 111.09 s
+no repacking             16 chats  333.4 tokens/s, first 0.076 s | 1 chat  65.8 | 16 new agents  186.7, last first token 2.29 s
+no polling               16 chats  305.6 tokens/s, first 0.080 s | 1 chat  65.1 | 16 new agents  184.3, last first token 2.29 s
+RAM cache 1 GB           16 chats  291.2 tokens/s, first 0.845 s | 1 chat  64.7 | 16 new agents  190.6, last first token 2.26 s

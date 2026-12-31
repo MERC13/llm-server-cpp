@@ -62,3 +62,10 @@ From the questions after each milestone.
 - The cost wasn't only memory. Every token reads all the weights, so twice the size also means about half the speed for a single user.
 - Practice this: "I traded memory for simplicity, on purpose and for one step. Once the simple version was proven right, I had a reference to check the 8-bit version against, and that one needs 0.56 GB and writes three times as fast."
 - Numbers behind it: 22.0 tokens/s with 32 bits and 68.9 with 8 (`results/2026-12-29-0521-3e07425.json`).
+
+**4. Your server reads a weights file it didn't create. What could a damaged file do to it, and how do you know it can't crash the server?**
+
+- I asked for an explanation instead of answering first, so practice this one without notes.
+- The core: the file starts with a table that says where each block of numbers is and how large it is. A server that trusts it could read outside the file and crash, or ask for far too much memory. So every size and position is compared with the real file before it's used.
+- Practice this: "I treat the file as untrusted input. I can't prove it never crashes, but a fuzzer fed the loader 55 million damaged files in an hour and none of them crashed it."
+- The honest gap: if a normal number turns into another normal number, the server can't tell. That's why the download is compared with a known checksum.
