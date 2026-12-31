@@ -22,6 +22,7 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "deadline.h"
@@ -62,9 +63,11 @@ std::string Problem(llm::Answer& answer) {
 // and the functions at the end of this file note those that have the size of a block.
 class CountBlocks {
  public:
-  explicit CountBlocks(const llm::ModelConfig& config) {
+  explicit CountBlocks(const llm::Model& model) {
+    llm::KvCache cache = model.NewCache(1);
+    cache.Append(1);
     const std::lock_guard lock(mutex);
-    size = config.layers * 2 * config.kv_size() * llm::KvBlock::kTokens * sizeof(float);
+    size = std::visit([](const auto& numbers) { return numbers.size() * sizeof(numbers[0]); }, cache.blocks()[0]->numbers);
     blocks.clear();
     most_blocks = 0;
   }
@@ -109,7 +112,8 @@ class CountBlocks {
   inline static std::set<void*> blocks;
 };
 
-class SchedulerTest : public testing::Test {
+// All of these run with a cache of 32-bit numbers and with one of 16, which rounded weights have.
+class SchedulerTest : public testing::TestWithParam<llm::WeightBits> {
  protected:
   // Starts a request that notes `name` for each token it gets.
   std::shared_ptr<llm::Answer> Start(llm::Scheduler& scheduler, char name, const std::vector<int>& prompt, std::size_t count) {
@@ -139,7 +143,7 @@ class SchedulerTest : public testing::Test {
   }
 
   const Deadline deadline_;
-  llm::Model model_ = llm::Model::Load(kTinyModel);
+  llm::Model model_ = llm::Model::Load(kTinyModel, GetParam());
   llm::Workers workers_{2};
   llm::Workers alone_{1};  // The scheduler uses the others.
   llm::Compute compute_{.workers = workers_, .block = 4};
@@ -147,7 +151,7 @@ class SchedulerTest : public testing::Test {
   std::string order_;  // Who got a token, in order. Only the scheduler writes it, before it hands over the token.
 };
 
-TEST_F(SchedulerTest, GivesTheSameAnswersTogetherAsOneAtATime) {
+TEST_P(SchedulerTest, GivesTheSameAnswersTogetherAsOneAtATime) {
   std::vector<std::vector<int>> prompts;
   for (int n = 0; n < 9; ++n) {
     prompts.emplace_back();
@@ -173,7 +177,7 @@ TEST_F(SchedulerTest, GivesTheSameAnswersTogetherAsOneAtATime) {
 }
 
 // With blocks of 4, a prompt of 20 tokens next to one answer takes 7 passes of up to 3 tokens.
-TEST_F(SchedulerTest, KeepsAnsweringWhileItReadsANewPrompt) {
+TEST_P(SchedulerTest, KeepsAnsweringWhileItReadsANewPrompt) {
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 10);
   const auto b = Start(scheduler, 'b', 20, 3);
@@ -185,7 +189,7 @@ TEST_F(SchedulerTest, KeepsAnsweringWhileItReadsANewPrompt) {
 
 // The first pass after `a` reads 3 tokens of b, the second its last 2 and 1 of c. Then c has 4 left, and
 // there's room for 2 in each pass.
-TEST_F(SchedulerTest, ReadsPromptsInTheOrderTheyArrive) {
+TEST_P(SchedulerTest, ReadsPromptsInTheOrderTheyArrive) {
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 5);
   const auto b = Start(scheduler, 'b', 5, 3);
@@ -196,7 +200,7 @@ TEST_F(SchedulerTest, ReadsPromptsInTheOrderTheyArrive) {
 }
 
 // In passes with room for 4, the short prompt takes 2 passes, and the long one gets 2 tokens in each of them.
-TEST_F(SchedulerTest, ReadsAShortPromptNextToALongOne) {
+TEST_P(SchedulerTest, ReadsAShortPromptNextToALongOne) {
   compute_.block = 5;
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 12);
@@ -207,7 +211,7 @@ TEST_F(SchedulerTest, ReadsAShortPromptNextToALongOne) {
   EXPECT_EQ(order_, "a" "a" "ac" "aaaaaaaa" "ab");
 }
 
-TEST_F(SchedulerTest, ReadsSeveralPromptsInOnePassIfTheyFit) {
+TEST_P(SchedulerTest, ReadsSeveralPromptsInOnePassIfTheyFit) {
   compute_.block = 12;
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 3);
@@ -218,7 +222,7 @@ TEST_F(SchedulerTest, ReadsSeveralPromptsInOnePassIfTheyFit) {
 }
 
 // Nine prompts of different lengths don't show that sixteen fit, because the short ones are done too early.
-TEST_F(SchedulerTest, SixteenAtOnceGetTheirOwnAnswers) {
+TEST_P(SchedulerTest, SixteenAtOnceGetTheirOwnAnswers) {
   llm::Scheduler scheduler(model_, compute_, {});
   std::vector<std::shared_ptr<llm::Answer>> answers = {StartAndHold(scheduler, 'a', 40)};
   std::vector<std::vector<int>> prompts = {{1}};
@@ -243,7 +247,7 @@ TEST_F(SchedulerTest, SixteenAtOnceGetTheirOwnAnswers) {
 }
 
 // More answers than fit in a block must not keep a new prompt waiting until they are done.
-TEST_F(SchedulerTest, AlwaysReadsSomeOfANewPrompt) {
+TEST_P(SchedulerTest, AlwaysReadsSomeOfANewPrompt) {
   compute_.block = 1;
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 6);
@@ -254,7 +258,7 @@ TEST_F(SchedulerTest, AlwaysReadsSomeOfANewPrompt) {
   EXPECT_EQ(order_, "a" "ab" "abc" "ab" "ab" "ab" "b");
 }
 
-TEST_F(SchedulerTest, StopsAfterTheTokenThatEndsTheAnswer) {
+TEST_P(SchedulerTest, StopsAfterTheTokenThatEndsTheAnswer) {
   const std::vector<int> expected = Alone(model_, {1, 2, 3}, 20, compute_);
   llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 0});
   int calls = 0;
@@ -265,7 +269,7 @@ TEST_F(SchedulerTest, StopsAfterTheTokenThatEndsTheAnswer) {
   EXPECT_EQ(calls, 4);
 }
 
-TEST_F(SchedulerTest, LimitsHowManyRun) {
+TEST_P(SchedulerTest, LimitsHowManyRun) {
   llm::Scheduler scheduler(model_, compute_, {.running = 2, .tokens = 1000});
   const auto a = StartAndHold(scheduler, 'a', 3);
   const auto b = Start(scheduler, 'b', 1, 3), c = Start(scheduler, 'c', 1, 2), d = Start(scheduler, 'd', 1, 1);
@@ -283,7 +287,7 @@ TEST(SchedulerLimits, AreTheOnesWeChose) {
   EXPECT_EQ(llm::KvBlock::kTokens, 16u);
 }
 
-TEST_F(SchedulerTest, SleepsWhenThereIsNothingToDo) {
+TEST_P(SchedulerTest, SleepsWhenThereIsNothingToDo) {
   llm::Scheduler scheduler(model_, compute_, {});
   All(*Start(scheduler, 'a', 1, 1));
   std::this_thread::sleep_for(20ms);
@@ -293,7 +297,7 @@ TEST_F(SchedulerTest, SleepsWhenThereIsNothingToDo) {
 }
 
 // Room for 4 blocks of 16 tokens in total, which is as many as one request may need.
-TEST_F(SchedulerTest, SetsAsideMemoryForTheWholeAnswer) {
+TEST_P(SchedulerTest, SetsAsideMemoryForTheWholeAnswer) {
   for (const bool sharing : {true, false}) {
     order_.clear();
     llm::Scheduler scheduler(model_, compute_, {.running = 16, .tokens = 10, .sharing = sharing});
@@ -309,7 +313,7 @@ TEST_F(SchedulerTest, SetsAsideMemoryForTheWholeAnswer) {
   }
 }
 
-TEST_F(SchedulerTest, FreesThePlaceOfAnAnswerNobodyWants) {
+TEST_P(SchedulerTest, FreesThePlaceOfAnAnswerNobodyWants) {
   llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 1000});
   auto a = StartAndHold(scheduler, 'a', 60);
   auto b = Start(scheduler, 'b', 1, 60);
@@ -322,7 +326,7 @@ TEST_F(SchedulerTest, FreesThePlaceOfAnAnswerNobodyWants) {
   for (int n = 0; n < 5; ++n) EXPECT_EQ(All(*Start(scheduler, 'd', 1, 1)).size(), 1u);
 }
 
-TEST_F(SchedulerTest, NoticesThatNobodyIsWaiting) {
+TEST_P(SchedulerTest, NoticesThatNobodyIsWaiting) {
   llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 1000});
   const auto a = StartAndHold(scheduler, 'a', 2);
   const auto b = Start(scheduler, 'b', 1, 1);
@@ -335,7 +339,7 @@ TEST_F(SchedulerTest, NoticesThatNobodyIsWaiting) {
   EXPECT_THROW(b->Next([] { return false; }), std::runtime_error);  // and also when it doesn't have to.
 }
 
-TEST_F(SchedulerTest, BreaksOffEverythingWhenItStops) {
+TEST_P(SchedulerTest, BreaksOffEverythingWhenItStops) {
   llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 1000});
   const auto a = StartAndHold(scheduler, 'a', 60), b = Start(scheduler, 'b', 1, 60);
   scheduler.Stop();
@@ -348,7 +352,7 @@ TEST_F(SchedulerTest, BreaksOffEverythingWhenItStops) {
 }
 
 // Token 41 doesn't exist.
-TEST_F(SchedulerTest, SurvivesAPassThatFails) {
+TEST_P(SchedulerTest, SurvivesAPassThatFails) {
   llm::Scheduler scheduler(model_, compute_, {.running = 1, .tokens = 0});
   for (int n = 0; n < 5; ++n) EXPECT_EQ(Problem(*scheduler.Start({41}, 1, never_ends)), "token 41 is not in the vocabulary");
   EXPECT_EQ(All(*scheduler.Start({1}, 63, never_ends)).size(), 63u);
@@ -358,7 +362,7 @@ TEST_F(SchedulerTest, SurvivesAPassThatFails) {
   EXPECT_EQ(All(*scheduler.Start({1}, 63, never_ends)).size(), 63u);
 }
 
-TEST_F(SchedulerTest, RejectsLengthsTheModelCannotHandle) {
+TEST_P(SchedulerTest, RejectsLengthsTheModelCannotHandle) {
   llm::Scheduler scheduler(model_, compute_, {});
   EXPECT_THROW(scheduler.Start({}, 1, never_ends), std::invalid_argument);
   EXPECT_THROW(scheduler.Start({1}, 0, never_ends), std::invalid_argument);
@@ -394,7 +398,7 @@ class SharingTest : public SchedulerTest {
   }
 };
 
-TEST_F(SharingTest, ReadsKnownTextOnlyOnce) {
+TEST_P(SharingTest, ReadsKnownTextOnlyOnce) {
   for (const bool sharing : {true, false}) {
     llm::Scheduler scheduler(model_, compute_, {.sharing = sharing});
     EXPECT_EQ(PassesFor(scheduler, Text(1, 33)), 11u);
@@ -404,7 +408,7 @@ TEST_F(SharingTest, ReadsKnownTextOnlyOnce) {
 }
 
 // b reads the 32 tokens that all of them start with, and then each reads its own last one.
-TEST_F(SharingTest, ReadsTheSameTextOnceForAllThatArriveTogether) {
+TEST_P(SharingTest, ReadsTheSameTextOnceForAllThatArriveTogether) {
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 14);
   std::vector<std::shared_ptr<llm::Answer>> answers = {a};
@@ -416,7 +420,7 @@ TEST_F(SharingTest, ReadsTheSameTextOnceForAllThatArriveTogether) {
 
 // b and c have 16 tokens in common, and each 9 more. After 6 passes, c has only 9 left to read, like b, which
 // came first.
-TEST_F(SharingTest, GoesSeparateWaysWhereTheTextsDiffer) {
+TEST_P(SharingTest, GoesSeparateWaysWhereTheTextsDiffer) {
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 14);
   const auto b = Start(scheduler, 'b', Join(Text(1, 16), Text(20, 9)), 1), c = Start(scheduler, 'c', Join(Text(1, 16), Text(30, 9)), 1);
@@ -427,7 +431,7 @@ TEST_F(SharingTest, GoesSeparateWaysWhereTheTextsDiffer) {
 
 // b was first and c is shorter, so both would get a part of the room. But they start with the same 32 tokens, and
 // one of them reads those with all of the room. That is b, because it was first.
-TEST_F(SharingTest, DoesNotReadTheSameTextTwiceAtTheSameTime) {
+TEST_P(SharingTest, DoesNotReadTheSameTextTwiceAtTheSameTime) {
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 20);
   const auto b = Start(scheduler, 'b', Join(Text(1, 32), Text(0, 6)), 1), c = Start(scheduler, 'c', Join(Text(1, 32), {9}), 1);
@@ -442,7 +446,7 @@ TEST_F(SharingTest, DoesNotReadTheSameTextTwiceAtTheSameTime) {
 
 // c is exactly one block, so it has to read all of it itself to get its token, and can't leave it to b. Each gets
 // half of the room for 8 tokens, so c has its token after 4 passes. Then b has all of it for its other 17.
-TEST_F(SharingTest, ReadsTheLastTokenOfItsPromptItself) {
+TEST_P(SharingTest, ReadsTheLastTokenOfItsPromptItself) {
   compute_.block = 9;
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 12);
@@ -453,7 +457,7 @@ TEST_F(SharingTest, ReadsTheLastTokenOfItsPromptItself) {
 }
 
 // All of them fit in one pass, but c lets b read their common block first.
-TEST_F(SharingTest, WaitsForAPromptThatEndsWithTheBlock) {
+TEST_P(SharingTest, WaitsForAPromptThatEndsWithTheBlock) {
   compute_.block = 48;
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 5);
@@ -465,7 +469,7 @@ TEST_F(SharingTest, WaitsForAPromptThatEndsWithTheBlock) {
 
 // Room for 47 tokens in each pass. After the first of them, b has just one left to read. c still leaves that to b,
 // so that nothing is read twice.
-TEST_F(SharingTest, WaitsForAPromptWithOneTokenLeft) {
+TEST_P(SharingTest, WaitsForAPromptWithOneTokenLeft) {
   compute_.block = 48;
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 6);
@@ -479,7 +483,7 @@ TEST_F(SharingTest, WaitsForAPromptWithOneTokenLeft) {
 
 // Room for 47 tokens in each pass. Without sharing, c can't use what b reads, so both read everything in the same
 // pass. With sharing, c would wait for b.
-TEST_F(SharingTest, NobodyWaitsForTextThatIsNotShared) {
+TEST_P(SharingTest, NobodyWaitsForTextThatIsNotShared) {
   compute_.block = 48;
   llm::Scheduler scheduler(model_, compute_, {.sharing = false});
   const auto a = StartAndHold(scheduler, 'a', 4);
@@ -493,7 +497,7 @@ TEST_F(SharingTest, NobodyWaitsForTextThatIsNotShared) {
 // b, and gets b's share until d's client leaves. By then c has read 6 tokens of the block and b only 2, but b can't
 // use a block that it has started, so it goes on itself: 2 tokens in each of the 5 passes that c still needs, and
 // then its last 8 in 2 passes.
-TEST_F(SharingTest, FinishesABlockThatItHasStarted) {
+TEST_P(SharingTest, FinishesABlockThatItHasStarted) {
   compute_.block = 5;
   llm::Scheduler scheduler(model_, compute_, {});
   std::shared_ptr<llm::Answer> b, c, d;
@@ -519,7 +523,7 @@ TEST_F(SharingTest, FinishesABlockThatItHasStarted) {
 
 // Their second blocks are the same, but not their first ones, so neither can use what the other one reads. Each
 // pass reads one block of both.
-TEST_F(SharingTest, DoesNotWaitForSomeoneWithAnotherStart) {
+TEST_P(SharingTest, DoesNotWaitForSomeoneWithAnotherStart) {
   compute_.block = 33;
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 6);
@@ -530,7 +534,7 @@ TEST_F(SharingTest, DoesNotWaitForSomeoneWithAnotherStart) {
 }
 
 // c waits for b to read their common text. When b's client leaves, c has to read it.
-TEST_F(SharingTest, SomeoneElseGoesOnWhenTheReaderLeaves) {
+TEST_P(SharingTest, SomeoneElseGoesOnWhenTheReaderLeaves) {
   llm::Scheduler scheduler(model_, compute_, {.running = 3});
   std::shared_ptr<llm::Answer> b, c;
   int passes = 0;
@@ -555,7 +559,7 @@ TEST_F(SharingTest, SomeoneElseGoesOnWhenTheReaderLeaves) {
 
 // The long b was first. c is long too and starts with the same text as the short d, which may not have to wait
 // for b because of that. In passes with room for 4, c gets 2 tokens for d in each of them.
-TEST_F(SharingTest, AShortPromptPassesItsTurnToWhoeverReadsItsText) {
+TEST_P(SharingTest, AShortPromptPassesItsTurnToWhoeverReadsItsText) {
   compute_.block = 5;
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 30);
@@ -568,7 +572,7 @@ TEST_F(SharingTest, AShortPromptPassesItsTurnToWhoeverReadsItsText) {
 }
 
 // The next message of a chat starts with everything so far, including the answer.
-TEST_F(SharingTest, KnowsItsOwnAnswers) {
+TEST_P(SharingTest, KnowsItsOwnAnswers) {
   llm::Scheduler scheduler(model_, compute_, {});
   const std::vector<int> start = Text(1, 10), answer = All(*scheduler.Start(start, 40, never_ends));
   const std::vector<int> next = Join(Join(start, answer), {5});
@@ -581,7 +585,7 @@ TEST_F(SharingTest, KnowsItsOwnAnswers) {
 }
 
 // Memory for 5 blocks. Each request needs 3, and 2 of them are the same for all.
-TEST_F(SharingTest, CountsSharedMemoryOnlyOnce) {
+TEST_P(SharingTest, CountsSharedMemoryOnlyOnce) {
   for (const bool sharing : {true, false}) {
     order_.clear();
     llm::Scheduler scheduler(model_, compute_, {.tokens = 80, .sharing = sharing});
@@ -604,7 +608,7 @@ TEST_F(SharingTest, CountsSharedMemoryOnlyOnce) {
 }
 
 // Memory for 4 blocks. The answer that is running takes one of them.
-TEST_F(SharingTest, ForgetsTheOldestTextWhenItNeedsTheMemory) {
+TEST_P(SharingTest, ForgetsTheOldestTextWhenItNeedsTheMemory) {
   llm::Scheduler scheduler(model_, compute_, {.tokens = 64});
   EXPECT_EQ(PassesFor(scheduler, Text(1, 31)), 11u);  // Its one full block stays.
   EXPECT_EQ(PassesFor(scheduler, Text(1, 31)), 5u);
@@ -618,7 +622,7 @@ TEST_F(SharingTest, ForgetsTheOldestTextWhenItNeedsTheMemory) {
 }
 
 // Memory for 4 blocks again. The second request sets aside all of them, but its answer is short.
-TEST_F(SharingTest, ForgetsNothingForMemoryThatIsOnlySetAside) {
+TEST_P(SharingTest, ForgetsNothingForMemoryThatIsOnlySetAside) {
   llm::Scheduler scheduler(model_, compute_, {.tokens = 64});
   EXPECT_EQ(PassesFor(scheduler, Text(1, 31)), 11u);
   EXPECT_EQ(All(*scheduler.Start({5}, 63, [](int) { return true; })).size(), 1u);
@@ -627,8 +631,8 @@ TEST_F(SharingTest, ForgetsNothingForMemoryThatIsOnlySetAside) {
 
 // Memory for 4 blocks. One holds text that c knows, but c has to wait, because b sets aside all of them. While b
 // fills them, c must not hold on to that text.
-TEST_F(SharingTest, WaitsWithoutHoldingOnToMemory) {
-  const CountBlocks blocks(model_.config());
+TEST_P(SharingTest, WaitsWithoutHoldingOnToMemory) {
+  const CountBlocks blocks(model_);
   llm::Scheduler scheduler(model_, compute_, {.tokens = 64});
   All(*scheduler.Start(Text(1, 31), 1, never_ends));
   const auto b = StartAndHold(scheduler, 'b', 63);
@@ -640,11 +644,11 @@ TEST_F(SharingTest, WaitsWithoutHoldingOnToMemory) {
 }
 
 // Whatever happens, there are never more blocks than fit in the memory, and all of it gets used.
-TEST_F(SharingTest, NeverTakesMoreMemoryThanItMay) {
+TEST_P(SharingTest, NeverTakesMoreMemoryThanItMay) {
   for (const bool sharing : {true, false}) {
     std::mt19937 random(5);
     const auto pick = [&](std::size_t count) { return std::uniform_int_distribution<std::size_t>(0, count - 1)(random); };
-    const CountBlocks blocks(model_.config());
+    const CountBlocks blocks(model_);
     llm::Scheduler scheduler(model_, compute_, {.running = 6, .tokens = 160, .sharing = sharing});
     std::list<std::shared_ptr<llm::Answer>> open;
     for (int n = 0; n < 400; ++n) {
@@ -663,8 +667,8 @@ TEST_F(SharingTest, NeverTakesMoreMemoryThanItMay) {
 
 // b and c take part in the same pass. There's memory for b's 3 blocks but not for c's, so the pass breaks off
 // before anything is computed. Nobody may use what is in b's blocks.
-TEST_F(SharingTest, NobodyGetsTextFromAPassThatFailed) {
-  const CountBlocks blocks(model_.config());
+TEST_P(SharingTest, NobodyGetsTextFromAPassThatFailed) {
+  const CountBlocks blocks(model_);
   compute_.block = 100;
   llm::Scheduler scheduler(model_, compute_, {});
   const auto a = StartAndHold(scheduler, 'a', 6);
@@ -677,7 +681,7 @@ TEST_F(SharingTest, NobodyGetsTextFromAPassThatFailed) {
   EXPECT_EQ(again->known(), 0u);
 }
 
-TEST_F(SharingTest, LimitsWhatOneRequestCanSetAside) {
+TEST_P(SharingTest, LimitsWhatOneRequestCanSetAside) {
   llm::Scheduler scheduler(model_, compute_, {.tokens = 0, .each = 40});
   EXPECT_EQ(All(*scheduler.Start(Text(1, 30), 10, never_ends)).size(), 10u);
   try {
@@ -688,7 +692,7 @@ TEST_F(SharingTest, LimitsWhatOneRequestCanSetAside) {
   }
 }
 
-TEST_F(SharingTest, SaysHowMuchWasKnown) {
+TEST_P(SharingTest, SaysHowMuchWasKnown) {
   llm::Scheduler scheduler(model_, compute_, {});
   const auto known = [&](const std::vector<int>& prompt) {
     const auto answer = scheduler.Start(prompt, 5, never_ends);
@@ -704,11 +708,11 @@ TEST_F(SharingTest, SaysHowMuchWasKnown) {
 // Requests with many starts in common arrive and leave at random, with so little memory that text is forgotten
 // all the time. Every answer must be the one the model gives alone. Some texts are much longer than the tiny model
 // was made for, because a mistake can depend on how many blocks come before.
-TEST_F(SharingTest, NeverChangesAnAnswer) {
+TEST_P(SharingTest, NeverChangesAnAnswer) {
   llm::ModelConfig config = model_.config();
   config.max_tokens = 1000;
   const std::string weights = ReadFile(kTinyModel / "model.safetensors");
-  const llm::Model model(config, std::as_bytes(std::span(weights)));
+  const llm::Model model(config, std::as_bytes(std::span(weights)), GetParam());
   std::mt19937 random(3);
   const auto pick = [&](std::size_t count) { return std::uniform_int_distribution<std::size_t>(0, count - 1)(random); };
   struct Load {
@@ -737,6 +741,11 @@ TEST_F(SharingTest, NeverChangesAnAnswer) {
     }
   }
 }
+
+const auto kFormats = testing::Values(llm::WeightBits::k32, llm::WeightBits::k8);
+const auto name_of = [](const auto& info) { return info.param == llm::WeightBits::k32 ? "with32Bits" : "with8Bits"; };
+INSTANTIATE_TEST_SUITE_P(Weights, SchedulerTest, kFormats, name_of);
+INSTANTIATE_TEST_SUITE_P(Weights, SharingTest, kFormats, name_of);
 
 }  // namespace
 

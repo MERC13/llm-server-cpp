@@ -6,6 +6,8 @@
 
 import copy
 import sys
+import tempfile
+from pathlib import Path
 
 import numpy as np
 
@@ -100,12 +102,40 @@ def bad_results():
     found = fair()
     found["files_have_the_original_weights"]["Q4_0.gguf"] = False
     yield "a file with other weights", found
+    found = fair()
+    found["files_have_the_original_weights"] = {}
+    yield "files that nobody checked", found
+
+
+def is_accepted(function, *arguments):
+    try:
+        function(*arguments)
+    except SystemExit:
+        return False
+    return True
+
+
+def versions():
+    """Old versions of our server to compare with. The one here is the commit that is checked out."""
+    first = compare.output("git", "rev-list", "--max-parents=0", "HEAD")
+    yield None, is_accepted(compare.find_before, first)
+    for what, name in (("a commit that doesn't exist", first[:-1] + "X"), ("no name", ""), ("the version itself", "HEAD")):
+        yield what, is_accepted(compare.find_before, name)
+    for what, change in ((None, lambda folder: None), ("an edited file", lambda folder: (folder / "src/main.cpp").write_text("int main() {}\n")),
+                         ("a new file", lambda folder: (folder / "src/new.cpp").write_text("\n")),
+                         ("a missing file", lambda folder: (folder / "src/main.cpp").unlink())):  # fmt: skip
+        with tempfile.TemporaryDirectory() as parent:
+            folder = Path(parent) / "before"
+            compare.unpack("HEAD", folder)
+            change(folder)
+            yield what and f"{what} in the folder of the old version", is_accepted(compare.unpack, "HEAD", folder)
 
 
 def main():
     wrong = count = 0
     cases = [(what, compare.same_weights(file, bits), f"{bits} bits") for what, file, bits in bad_files()]
     cases += [(what, all(compare.check_speed(found).values()), "results") for what, found in bad_results()]
+    cases += [(what, accepted, "versions") for what, accepted in versions()]
     for what, accepted, where in cases:
         good = accepted == (what is None)
         count += 1
