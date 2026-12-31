@@ -121,7 +121,7 @@ TEST(Model, MatchesHuggingFace) {
 }
 
 // The reference for rounded weights is Hugging Face's model with its multiplications replaced by a separate
-// version of the format in Python, and with a cache of 16-bit floats. Everything is rounded to the same numbers, so the
+// version of the format in Python, and with a cache of BF16 numbers. Everything is rounded to the same numbers, so the
 // target can stay the same.
 void ExpectTheAnswersOf(llm::WeightBits bits, const json& expected) {
   const llm::Model model = llm::Model::Load(kTinyModel, bits);
@@ -270,7 +270,7 @@ TEST(Model, ChoosesTheCacheThatFitsItsWeights) {
   for (const llm::WeightBits bits : kFormats) {
     llm::KvCache cache = llm::Model::Load(kTinyModel, bits).NewCache(64);
     cache.Append(1);
-    EXPECT_EQ(std::holds_alternative<llm::Halves>(cache.blocks()[0]->numbers), bits != llm::WeightBits::k32);
+    EXPECT_EQ(std::holds_alternative<llm::Bf16s>(cache.blocks()[0]->numbers), bits != llm::WeightBits::k32);
     EXPECT_THROW(cache.Append(64), std::length_error);
   }
 }

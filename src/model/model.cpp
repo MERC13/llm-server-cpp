@@ -258,8 +258,8 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
   for (std::size_t n = 0; n < tokens * config_.kv_heads; ++n) {
     const Place& place = places[n / config_.kv_heads];
     const std::size_t head = n % config_.kv_heads;
-    place.cache->SetKeys(layer, head, place.position, std::span(scratch.keys).subspan(n * size, size), compute.kernel);
-    place.cache->SetValues(layer, head, place.position, std::span(scratch.values).subspan(n * size, size), compute.kernel);
+    place.cache->SetKeys(layer, head, place.position, std::span(scratch.keys).subspan(n * size, size));
+    place.cache->SetValues(layer, head, place.position, std::span(scratch.values).subspan(n * size, size));
   }
 
   // Several query heads share each key and value head, so they use each block of them together.
@@ -281,7 +281,7 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
       for (std::size_t start = 0; start < length; start += KvBlock::kTokens) {
         const std::size_t count = std::min(KvBlock::kTokens, length - start);
         llm::Multiply(compute.kernel,
-                      {.matrix = place.cache->Keys(layer, head, start, count, space, compute.kernel),
+                      {.matrix = place.cache->Keys(layer, head, start, count, space),
                        .inputs = queries,
                        .outputs = std::span(scores).subspan(start),
                        .columns = size,
@@ -292,7 +292,7 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
       for (std::size_t n = 0; n < together; ++n) Softmax(std::span(scores).subspan(n * length, length));
       for (std::size_t start = 0; start < length; start += KvBlock::kTokens) {
         const std::size_t count = std::min(KvBlock::kTokens, length - start);
-        const float* value = place.cache->Values(layer, head, start, count, space, compute.kernel).data();
+        const float* value = place.cache->Values(layer, head, start, count, space).data();
         for (std::size_t p = start; p < start + count; ++p, value += size) {
           for (std::size_t n = 0; n < together; ++n) {
             float* out = &mixed[(item + n) * size];

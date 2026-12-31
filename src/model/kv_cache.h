@@ -15,7 +15,7 @@
 
 namespace llm {
 
-// How a cache stores its numbers. 16 bits need half the memory, but round to about 3 decimal places.
+// How a cache stores its numbers. 16 bits, as BF16, need half the memory, but change each number by up to 0.4%.
 enum class CacheBits : std::uint8_t { k32, k16 };
 
 // The keys and values of a few tokens in a row, for every layer. They depend on all the text up to there, so
@@ -25,7 +25,7 @@ struct KvBlock {
 
   // For each layer, the keys and then the values. Each head has its part of them for all tokens in one place,
   // because that is what attention reads together.
-  std::variant<Floats, Halves> numbers;
+  std::variant<Floats, Bf16s> numbers;
   // For the BlockStore. The id is 0 until the block is in the store.
   std::uint64_t id = 0, last_used{};
 };
@@ -48,7 +48,7 @@ class KvCache {
     while (blocks_.size() * KvBlock::kTokens < length_) {
       const std::size_t numbers = layers_ * 2 * heads_ * KvBlock::kTokens * size_;
       auto block = std::make_shared<KvBlock>();
-      if (bits_ == CacheBits::k16) block->numbers.emplace<Halves>(numbers);
+      if (bits_ == CacheBits::k16) block->numbers.emplace<Bf16s>(numbers);
       else block->numbers.emplace<Floats>(numbers);
       blocks_.push_back(std::move(block));
     }
@@ -67,22 +67,20 @@ class KvCache {
   }
 
   // Stores one head's keys or values of the token at this position.
-  void SetKeys(std::size_t layer, std::size_t head, std::size_t position, std::span<const float> keys, Kernel kernel) {
-    Set(2 * layer * heads_ + head, position, keys, kernel);
+  void SetKeys(std::size_t layer, std::size_t head, std::size_t position, std::span<const float> keys) {
+    Set(2 * layer * heads_ + head, position, keys);
   }
-  void SetValues(std::size_t layer, std::size_t head, std::size_t position, std::span<const float> values, Kernel kernel) {
-    Set((2 * layer + 1) * heads_ + head, position, values, kernel);
+  void SetValues(std::size_t layer, std::size_t head, std::size_t position, std::span<const float> values) {
+    Set((2 * layer + 1) * heads_ + head, position, values);
   }
 
   // Returns one head's keys or values of `count` tokens in a row, which must be in the same block. With 16 bits, it
   // converts them and puts them in `space`, which needs room for them.
-  std::span<const float> Keys(std::size_t layer, std::size_t head, std::size_t position, std::size_t count, std::span<float> space,
-                              Kernel kernel) const {
-    return Get(2 * layer * heads_ + head, position, count, space, kernel);
+  std::span<const float> Keys(std::size_t layer, std::size_t head, std::size_t position, std::size_t count, std::span<float> space) const {
+    return Get(2 * layer * heads_ + head, position, count, space);
   }
-  std::span<const float> Values(std::size_t layer, std::size_t head, std::size_t position, std::size_t count, std::span<float> space,
-                                Kernel kernel) const {
-    return Get((2 * layer + 1) * heads_ + head, position, count, space, kernel);
+  std::span<const float> Values(std::size_t layer, std::size_t head, std::size_t position, std::size_t count, std::span<float> space) const {
+    return Get((2 * layer + 1) * heads_ + head, position, count, space);
   }
 
  private:
@@ -95,18 +93,18 @@ class KvCache {
   std::size_t Start(std::size_t part, std::size_t position) const {
     return (part * KvBlock::kTokens + position % KvBlock::kTokens) * size_;
   }
-  void Set(std::size_t part, std::size_t position, std::span<const float> numbers, Kernel kernel) {
+  void Set(std::size_t part, std::size_t position, std::span<const float> numbers) {
     KvBlock& block = *blocks_[position / KvBlock::kTokens];
     const std::size_t start = Start(part, position);
-    if (auto* halves = std::get_if<Halves>(&block.numbers)) return Narrow(kernel, numbers, std::span(*halves).subspan(start, size_));
+    if (auto* bf16 = std::get_if<Bf16s>(&block.numbers)) return NarrowToBf16(numbers, std::span(*bf16).subspan(start, size_));
     std::ranges::copy(numbers, std::span(std::get<Floats>(block.numbers)).subspan(start, size_).begin());
   }
-  std::span<const float> Get(std::size_t part, std::size_t position, std::size_t count, std::span<float> space, Kernel kernel) const {
+  std::span<const float> Get(std::size_t part, std::size_t position, std::size_t count, std::span<float> space) const {
     const KvBlock& block = *blocks_[position / KvBlock::kTokens];
     const std::size_t start = Start(part, position), size = count * size_;
-    const auto* halves = std::get_if<Halves>(&block.numbers);
-    if (halves == nullptr) return std::span(std::get<Floats>(block.numbers)).subspan(start, size);
-    Widen(kernel, std::span(*halves).subspan(start, size), space.first(size));
+    const auto* bf16 = std::get_if<Bf16s>(&block.numbers);
+    if (bf16 == nullptr) return std::span(std::get<Floats>(block.numbers)).subspan(start, size);
+    WidenBf16(std::as_bytes(std::span(*bf16).subspan(start, size)), space.first(size));
     return space.first(size);
   }
 

@@ -54,8 +54,8 @@ def rotary_64(self, x, position_ids):
 
 
 def attention_16(module, queries, keys, values, *rest, **options):
-    """What a cache of 16-bit floats does to the keys and values, even to those of the current tokens."""
-    keys, values = (x.to(torch.float16).to(x.dtype) for x in (keys, values))
+    """What a cache of BF16 numbers does to the keys and values, even to those of the current tokens."""
+    keys, values = (x.to(torch.bfloat16).to(x.dtype) for x in (keys, values))
     return ATTENTION(module, queries, keys, values, *rest, **options)
 
 

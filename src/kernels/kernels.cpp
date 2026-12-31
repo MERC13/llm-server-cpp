@@ -53,4 +53,14 @@ void WidenBf16(std::span<const std::byte> bf16, std::span<float> out) {
   }
 }
 
+void NarrowToBf16(std::span<const float> numbers, std::span<std::uint16_t> bf16) {
+  for (std::size_t i = 0; i < numbers.size(); ++i) {
+    const auto bits = std::bit_cast<std::uint32_t>(numbers[i]);
+    // Adds almost half of the last digit that stays, and the rest of that half if this digit is odd. In some NaNs,
+    // the addition would run over and leave a normal number.
+    const std::uint32_t rounded = (bits + 0x7FFF + (bits >> 16 & 1)) >> 16;
+    bf16[i] = static_cast<std::uint16_t>(std::isnan(numbers[i]) ? 0x7FC0 : rounded);
+  }
+}
+
 }  // namespace llm
