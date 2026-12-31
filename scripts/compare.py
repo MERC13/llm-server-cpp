@@ -231,7 +231,9 @@ def check_speed(found):
             f"every answer has {ANSWER} tokens in as many pieces, but the model ended {ended} of {len(answers)} itself, at most 1 in {EARLY}":
                 whole + ended == len(answers) and ended * EARLY <= len(answers),
             f"every long answer has {LONGEST_ANSWER} tokens": len(long) == 4 and all(answers == [LONGEST_ANSWER] * USERS[-1] for answers in long),
-            "every server read the instructions of new agents once, and of known ones not at all": known("new agents", 1) and known("known agents", 0)}  # fmt: skip
+            "every server read the instructions of new agents once, and of known ones not at all": known("new agents", 1) and known("known agents", 0),
+            **({f"no answers come over {100 * GAPS['before'] - 100:.0f}% slower than before": not slower_than_before(runs)}
+               if any(name.startswith("before") for name in runs) else {})}  # fmt: skip
 
 
 def measures(runs):
@@ -241,6 +243,13 @@ def measures(runs):
     for percent in (50, 99):
         values[f"between tokens, ms, p{percent}"] = [float(np.percentile(one, percent)) for one in pauses]
     return {name: (statistics.median(numbers), min(numbers), max(numbers)) for name, numbers in values.items()}
+
+
+def slower_than_before(runs):
+    """Every workload where our server now gives clearly fewer tokens per second than the old version."""
+    return [(workload, bits, measure) for bits in (8, 4) for workload in runs[f"ours, {bits} bits"]
+            for measure, (ours, _, _) in measures(runs[f"ours, {bits} bits"][workload]).items()
+            if "tokens/s" in measure and ours * GAPS["before"] < measures(runs[f"before, {bits} bits"][workload])[measure][0]]  # fmt: skip
 
 
 def show(found):

@@ -268,8 +268,11 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
   Floats& mixed = scratch.mixed;
   mixed.assign(tokens * hidden, 0.0f);
   compute.workers.ForEach(tokens * config_.heads, [&](std::size_t first, std::size_t last) {
-    std::vector<float> scores;
-    Floats space(KvBlock::kTokens * size);
+    // Every thread keeps these lists. The server's threads share one place to get memory from, so asking for some in
+    // every layer makes them wait for each other, which took up to 17% of the time of a short answer.
+    thread_local std::vector<float> scores;
+    thread_local Floats space;
+    space.resize(KvBlock::kTokens * size);
     for (std::size_t item = first; item < last;) {
       const std::size_t together = std::min(last - item, sharing - item % sharing);
       const Place& place = places[item / config_.heads];

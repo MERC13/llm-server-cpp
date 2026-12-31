@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <dlfcn.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -272,6 +275,46 @@ TEST(Model, ChoosesTheCacheThatFitsItsWeights) {
     cache.Append(1);
     EXPECT_EQ(std::holds_alternative<llm::Bf16s>(cache.blocks()[0]->numbers), bits != llm::WeightBits::k32);
     EXPECT_THROW(cache.Append(64), std::length_error);
+  }
+}
+
+std::atomic<bool> counting = false;
+std::atomic<pthread_t> caller;
+std::atomic<std::size_t> requests = 0;
+
+// The server's threads share one place to get memory from, so whoever asks for some makes the others wait. Only the
+// thread that calls the model may do that. The others keep their lists from one pass to the next.
+TEST(Model, ItsThreadsAskForNoMemoryOnceTheyAreWarm) {
+  using OnRequest = void (*)(const volatile void*, std::size_t);
+  using OnReturn = void (*)(const volatile void*);
+  const auto install = reinterpret_cast<int (*)(OnRequest, OnReturn)>(dlsym(RTLD_DEFAULT, "__sanitizer_install_malloc_and_free_hooks"));
+  ASSERT_NE(install, nullptr) << "only the builds with a sanitizer can count requests for memory";
+  const OnRequest count = [](const volatile void* /*memory*/, std::size_t /*size*/) {
+    if (counting && pthread_self() != caller) ++requests;
+  };
+  ASSERT_NE(install(count, [](const volatile void* /*memory*/) {}), 0);
+  caller = pthread_self();
+  counting = true;
+  std::jthread([] { EXPECT_NE(std::make_unique<int>(1), nullptr); }).join();
+  EXPECT_GE(requests, 1u) << "the counter doesn't work";
+  counting = false;
+
+  const std::vector<int> prompt(40, 7);
+  for (const llm::WeightBits bits : kFormats) {
+    const llm::Model model = llm::Model::Load(kTinyModel, bits);
+    for (const auto& [name, kernel] : llm::SupportedKernels()) {
+      llm::Workers workers(4);
+      const llm::Compute compute{.workers = workers, .kernel = kernel};
+      for (const bool warm : {false, true}) {
+        llm::KvCache cache = model.NewCache(prompt.size() + 1);
+        requests = 0;
+        counting = warm;
+        model.Forward(prompt, cache, compute);
+        model.Forward(std::vector<int>{3}, cache, compute);
+        counting = false;
+      }
+      EXPECT_EQ(requests, 0u) << name << ", " << static_cast<int>(bits);
+    }
   }
 }
 
