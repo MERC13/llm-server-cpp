@@ -78,3 +78,15 @@ From the questions after each milestone.
 - Practice this: "By design, no two threads write to the same place, and every step waits for all threads. To check it, all tests also run under ThreadSanitizer, which reports two threads touching the same memory without coordination. And the scores are identical, bit for bit, with any number of threads."
 - Numbers behind it: a second AI tried 3,600 combinations of thread counts, block sizes and kernels, and all gave identical bits (`docs/ai-log.md`).
 - The honest gap: ThreadSanitizer only sees what the tests run, so it finds races but can't prove there are none.
+
+### Milestone 2
+
+**1. Your server is writing answers for 10 users when an 11th sends a request. What happens to the new request, and what do the other 10 notice?**
+
+- I said: I don't know.
+- The core: the model works in passes, and each pass adds one token to every answer. A new request joins at the next pass instead of waiting for the other answers to end. This is called continuous batching.
+- The new prompt is read in pieces. A pass has room for 48 tokens: 10 go to the running answers, and the other 38 read the new prompt. So a 1,000-token prompt takes about 27 passes, and the others get a token in each of them.
+- What the others notice: their tokens come more slowly while the prompt is read, but nobody stops. Without the pieces, everybody would wait for the whole prompt, more than a second.
+- The limits: up to 16 requests run and 64 wait, in the order they arrived. Whoever comes after that is refused at once. A request only starts when there is memory for its whole answer, so none can run out halfway.
+- Practice this: "It's continuous batching. The new request joins at the next pass, and its prompt is read in small pieces next to the running answers. So the others slow down a bit, but nobody stops."
+- Numbers behind it: with 4 users, the longest pause while new 1,000-token prompts were read was 0.14 s. In short chats, 16 users got 551 tokens/s in total and one user 66 (the version before 4b with 8 bits, `results/2026-12-31-0219-compare-change-9cbc86f.json`).
