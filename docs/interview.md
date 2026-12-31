@@ -90,3 +90,12 @@ From the questions after each milestone.
 - The limits: up to 16 requests run and 64 wait, in the order they arrived. Whoever comes after that is refused at once. A request only starts when there is memory for its whole answer, so none can run out halfway.
 - Practice this: "It's continuous batching. The new request joins at the next pass, and its prompt is read in small pieces next to the running answers. So the others slow down a bit, but nobody stops."
 - Numbers behind it: with 4 users, the longest pause while new 1,000-token prompts were read was 0.14 s. In short chats, 16 users got 551 tokens/s in total and one user 66 (the version before 4b with 8 bits, `results/2026-12-31-0219-compare-change-9cbc86f.json`).
+
+**2. 16 agents all start with the same 1,000-token instructions. What does your server do with that shared text, and what does it save?**
+
+- I said: it can process it all together, which saves memory.
+- That's half of it. What was missing: the text isn't processed 16 times together, but once. And the larger win is time, not memory.
+- How it works: reading text produces keys and values, the model's notes about each token, which it needs for every later token (the KV cache). They depend only on the text up to that point, so the same start gives the same notes. The server stores them in blocks of 16 tokens. The first agent fills the blocks, and the other 15 point to them. Each agent only gets blocks of its own for the text that differs.
+- Practice this: "The shared start is read once and its KV cache is stored once. Every other agent points to the same blocks, so an extra agent costs only its own question and answer. With 16 agents, the last first token came after 1.1 seconds instead of 17.6, and the answers are exactly the same as without sharing."
+- Numbers behind it, with 16 agents: 42 MB of extra memory instead of 453, and 431 tokens/s in total instead of 100 (8 bits, before the 16-bit cache, `results/2026-12-29-0528-load-5ce9454.json`).
+- The honest gap: only text from the very start can be shared. One different word at the beginning, such as a name or a date, and everything after it is read again. So agents should put what differs at the end.
