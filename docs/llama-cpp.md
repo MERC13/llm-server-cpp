@@ -38,7 +38,7 @@ Medians of 5 rounds, unless they say otherwise. Accuracy and size: `results/2026
 
 Where ours is better:
 
-1. **Total speed with 16 users: 37 to 73% higher with equal threads, 22 to 83% against 32 threads for prompts.** Measured: most of it is in the math. Without its server, llama.cpp writes 375 tokens/s for 16 users with 8 bits, and 476 with 4 (`results/2026-12-30-llama-math-only.txt`). Ours writes 545 and 613 with the server included. Why its math gains less from more users is not measured.
+1. **Total speed with 16 users: 37 to 73% higher with equal threads, 22 to 82% against 32 threads for prompts.** Measured: most of it is in the math. Without its server, llama.cpp writes 375 tokens/s for 16 users with 8 bits, and 476 with 4 (`results/2026-12-30-llama-math-only.txt`). Ours writes 545 and 613 with the server included. Why its math gains less from more users is not measured.
 2. **First token of 16 short chats, 4 to 5 times sooner, but only after other requests.** Measured: when the same chats come twice in a row, both need less than 0.1 s, and with 4 bits llama.cpp is sooner. llama.cpp remembers only the last prompt of each of its 16 places. Ours keeps all blocks until it needs the room.
 3. **First token of known agents: up to 54% sooner with 16 users and equal threads.** Measured in part: llama.cpp read 396 tokens and ours 300. The rest is a guess: it reads prompts more slowly with 16 threads.
 4. **First token of new agents with 8 bits, for 1 and 4 users: 29 to 31% sooner with equal threads.** With 32 threads for prompts, llama.cpp is as fast or faster. A guess: its source has special code for 4 bits on this kind of processor, but not for 8.
