@@ -4,7 +4,8 @@
   scripts/compare.py              speed and memory, about 30 minutes; needs a clean git state
   scripts/compare.py --quality    perplexity of both on the same tokens, and what the weights take; also saved
   scripts/compare.py --trial      one round of the speed test without saving
-  scripts/compare.py --show FILE  the table of a saved speed test, and every gap over 20%
+  scripts/compare.py --before C   the speed test with our own server at commit C instead of llama.cpp, about 20 minutes
+  scripts/compare.py --show FILE  the table of a saved speed test, and every gap over 20%, or 3% to an older version
 
 It gets llama.cpp at a fixed commit and builds it with its own default options, which use everything that this
 processor has. llama.cpp's own tools make its model files from the same weights that our server reads. Qwen also offers
@@ -54,13 +55,34 @@ AGAIN = "same chats again"
 LONG = "Count from 1 to 2000 for a game about {}. Write only the numbers, separated by spaces."  # Nobody ends early.
 BOOST = "SCHEME_CURRENT SUB_PROCESSOR be337238-0d82-4146-a960-4f3749d470c7"  # Windows' "Processor performance boost mode".
 EARLY = 1000  # One in so many answers may be shorter, because llama.cpp's answers aren't the same in every round.
+GAPS = {"llama.cpp": 1.2, "before": 1.03}  # Which differences to list, for each server that ours is compared with.
 PIECE, PIECES = 512, 150  # Tokens in each piece of the text, and how many pieces from its start.
+
+
+def build_ours(folder):
+    for command in (["cmake", "--preset", "release"], ["cmake", "--build", "--preset", "release"]):
+        subprocess.run(command, cwd=folder, check=True, capture_output=True)
+
+
+def build_before(commit):
+    """Our server as it is now and as it was. From here on, the old one takes the place of llama.cpp."""
+    folder = FOLDER / f"before-{commit}"
+    if not folder.exists():
+        folder.mkdir(parents=True)
+        archive = subprocess.run(["git", "archive", commit], cwd=ROOT, check=True, capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", folder], input=archive, check=True)
+    build_ours(ROOT)
+    build_ours(folder)
+    ours = {name: command for name, command in SERVERS.items() if name.startswith("ours")}
+    SERVERS.clear()
+    for name, command in ours.items():
+        SERVERS[name.replace("ours", "before")] = [str(folder / command[0]), *command[1:]]
+        SERVERS[name] = command
 
 
 def build():
     """Both programs, from known versions."""
-    for command in (["cmake", "--preset", "release"], ["cmake", "--build", "--preset", "release"]):
-        subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
+    build_ours(ROOT)
     if not LLAMA.exists():
         LLAMA.mkdir(parents=True)
         for command in (["init", "-q"], ["fetch", "-q", "--depth", "1", REPOSITORY, COMMIT], ["checkout", "-q", "FETCH_HEAD"]):
@@ -150,7 +172,8 @@ def most_memory(name):
 
 def speed(trial):
     results, memory = {name: {} for name in SERVERS}, {name: [] for name in SERVERS}
-    files = {path.name: same_weights(gguf(path), bits) for bits, path in FILES.items()}
+    llama = any(name.startswith("llama.cpp") for name in SERVERS)  # Otherwise, both read the same file.
+    files = {path.name: same_weights(gguf(path), bits) for bits, path in FILES.items() if llama}
     for number in range(1 if trial else ROUNDS):
         for name in list(SERVERS)[:: -1 if number % 2 else 1]:
             found, used = one_round(name, number)
@@ -205,21 +228,24 @@ def show(found):
             known = [user["prompt_tokens_details"]["cached_tokens"] for one in runs[name][workload] for user in one]
             print(f"  {name:42}" + "".join(f"{f'{middle:.4g} ({low:.4g} to {high:.4g})':>30}" for middle, low, high in numbers.values())
                   + f"{f'{min(known)} to {max(known)}':>16}")  # fmt: skip
-            if name.startswith("llama.cpp"):
+            other, bits = name.split(", ", 1)
+            if other in GAPS:
                 for measure, (theirs, _, _) in numbers.items():
-                    ours = columns[f"ours, {name.split(', ')[1]}"][measure][0]
-                    gaps.append((f"{workload}, {name.removeprefix('llama.cpp, ')}: {measure}", ours, theirs, (ours > theirs) == ("tokens/s" in measure)))
+                    ours = columns[f"ours, {bits.split(', ')[0]}"][measure][0]
+                    gaps.append((f"{workload}, {bits}: {measure}", ours, theirs, (ours > theirs) == ("tokens/s" in measure)))
     print()
     for name, used in found["memory"].items():
         long = found["memory_long_answers"].get(name)
         peaks = max(m["peak"] for m in used), long and long["peak"]
         print(f"{name}: at most {peaks[0] / 1e9:.2f} GB of memory" + (f", {peaks[1] / 1e9:.2f} with {USERS[-1]} long answers" if long else ""))
-        if long and name.startswith("llama.cpp"):
-            ours = found["memory_long_answers"][name.replace("llama.cpp", "ours")]["peak"]
-            gaps.append((f"long answers, {name.removeprefix('llama.cpp, ')}: memory, GB", ours / 1e9, peaks[1] / 1e9, ours < peaks[1]))
-    print("\nEvery gap over 20%, as ours against llama.cpp:")
+        other, bits = name.split(", ", 1)
+        if long and other in GAPS:
+            ours = found["memory_long_answers"][f"ours, {bits}"]["peak"]
+            gaps.append((f"long answers, {bits}: memory, GB", ours / 1e9, peaks[1] / 1e9, ours < peaks[1]))
+    other = next(name.split(", ")[0] for name in runs if not name.startswith("ours"))
+    print(f"\nEvery gap over {100 * GAPS[other] - 100:.0f}%, as ours against {other}:")
     for text, ours, theirs, better in gaps:
-        if max(ours / theirs, theirs / ours) > 1.2:
+        if max(ours / theirs, theirs / ours) > GAPS[other]:
             print(f"  {'better' if better else 'WORSE '}  {text}  {ours:.3g} against {theirs:.3g}")
 
 
@@ -369,13 +395,14 @@ def main():
         found = json.loads(Path(sys.argv[sys.argv.index("--show") + 1]).read_text())
         show(found)
         sys.exit()
-    trial, kind = "--trial" in sys.argv, "quality" if "--quality" in sys.argv else "speed"
+    trial, kind = "--trial" in sys.argv, "quality" if "--quality" in sys.argv else "change" if "--before" in sys.argv else "speed"
     before = conditions()
     if not trial and output("git", "status", "--porcelain"):
         sys.exit("commit first, so the results belong to a known version")
     if not trial and (before["power"][:1] != ["2"] or before["boost_mode"] is None):
         sys.exit("the laptop is on battery, or Windows didn't say")
-    build()
+    old = kind == "change" and output("git", "rev-parse", "--verify", sys.argv[sys.argv.index("--before") + 1])
+    build_before(old[:7]) if old else build()
     began = time.time()
     found, checks = quality() if kind == "quality" else speed(trial)
     checks["power supply, power plan and boost were the same before and after"] = conditions() == before
@@ -388,7 +415,7 @@ def main():
         cpu = re.search(r"model name\s+: (.*)", Path("/proc/cpuinfo").read_text())[1]
         # Results that aren't a fair comparison only stay in the build folder, to find out why.
         path = (ROOT / "results" if all(checks.values()) else FOLDER) / f"{time.strftime('%Y-%m-%d-%H%M')}-compare-{kind}-{commit[:7]}.json"
-        path.write_text(json.dumps({"commit": commit, "llama.cpp": {"commit": COMMIT, "flags": FLAGS}, "commands": SERVERS, "cpu": cpu,
+        path.write_text(json.dumps({"commit": commit, **({"before": old} if old else {"llama.cpp": {"commit": COMMIT, "flags": FLAGS}}), "commands": SERVERS, "cpu": cpu,
                                     **before, **found}) + "\n")  # fmt: skip
         print(f"saved {path.relative_to(ROOT)}")
     sys.exit(not all(checks.values()))
