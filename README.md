@@ -63,7 +63,7 @@ The same model, laptop, questions and cache size, with the processor's boost off
 
 | 4 bits | This server | llama.cpp | llama.cpp with 32 threads for prompts |
 |---|---|---|---|
-| 16 new agents with the same instructions, all answers together | **305 tokens/s** | 224 | 250 |
+| 16 new agents with the same instructions, all answers together | **305 tokens/s** | 223 | 250 |
 | 16 short chats, all answers together | **602 tokens/s** | 386 | 344 |
 | 1 user, writing | 88 tokens/s | 98 | **98** |
 | 1 new agent, first token | 1.17 s | 1.33 s | **0.97 s** |

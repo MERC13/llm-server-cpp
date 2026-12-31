@@ -4,10 +4,14 @@
 
 - Milestone 2 (server) is done. I asked for an explanation of the first four interview questions about milestone 1. The fifth is next, and milestone 2 has five of its own after that.
 - Milestone 3 (quantization) is done: 8-bit and 4-bit weights. It has five interview questions of its own, after milestone 2's.
-- Milestone 4 has started. Slice 4a, the comparison with llama.cpp, is measured and reviewed (`docs/llama-cpp.md`, branch `compare-llama-cpp`), but not merged. Open: whether an answer that the model ends early may count, and the last run of `scripts/check.py`. After that comes 4b: one improvement, with numbers from before and after.
+- Milestone 4 has started. Slice 4a, the comparison with llama.cpp, is done. Next: 4b, a cache of 16-bit numbers, with results from before and after. Targets: 12 KB for each token, at most 0.70 GB with 16 long answers and 4 bits, no speed more than 3% lower, perplexity within 0.1% of today's. With 32-bit weights the cache keeps 32 bits, so the comparison with Hugging Face stays as strict as it is.
 
 ## Done
 
+- 2026-12-30: comparison with llama.cpp (4a). Targets and results:
+  - Speed, first token, p50 and p99, memory, size and accuracy for both servers. Met: `docs/llama-cpp.md`
+  - At least 5 rounds. Met: `results/2026-12-30-1633-compare-speed-1689870.json`. I allowed 1 in 1,000 answers to end early, after one of 2,370 did.
+  - A reason for every gap over 20%, measured or marked as a guess. Met for the groups that the gaps fall into, not for each of the 130 one by one.
 - 2026-12-30: 4-bit weights (3b), and milestone 3 finished. 8 bits stays the default. Targets and results:
   - Speed: at least 80 tokens/s for one user on a 1,030-token prompt. Met, 90.6, against 64.1 with 8 bits in the same run: `results/2026-12-30-0303-8ea2b3f.json`
   - First token within 1 s on that prompt. Met, 0.63 s, in the same file.

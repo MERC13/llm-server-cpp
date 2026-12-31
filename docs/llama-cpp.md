@@ -25,10 +25,10 @@ In the speed run, llama.cpp's model ended one of 2,370 answers itself, after 115
 | First token of that prompt | 1.19 s | 1.72 s | **1.17 s** | 1.17 s | 1.33 s | **0.97 s** |
 | First token when the instructions are known | **0.064 s** | 0.080 s | 0.238 s | **0.062 s** | 0.070 s | 0.212 s |
 | 16 short chats: tokens/s in total | **534** | 308 | 293 | **602** | 386 | 344 |
-| 16 new agents with the same instructions: tokens/s in total | **284** | 190 | 221 | **305** | 224 | 250 |
+| 16 new agents with the same instructions: tokens/s in total | **284** | 190 | 221 | **305** | 223 | 250 |
 | The last of them gets its first token after | 1.99 s | 2.30 s | **1.61 s** | 2.00 s | 1.82 s | **1.34 s** |
 | Time between their tokens, p50 | **40 ms** | 67 ms | 50 ms | **37 ms** | 58 ms | 45 ms |
-| Time between their tokens, p99 | 147 ms | **72 ms** | 180 ms | 151 ms | **68 ms** | 160 ms |
+| Time between their tokens, p99 | 147 ms | **72 ms** | 179 ms | 151 ms | **68 ms** | 160 ms |
 | 16 agents whose instructions are known: tokens/s in total | **353** | 218 | 246 | **389** | 254 | 260 |
 | The last of them gets its first token after | **0.55 s** | 0.87 s | 0.77 s | **0.54 s** | 0.73 s | 0.64 s |
 | Most memory, 16 agents with 1,024-token answers (one run) | 1.08 GB | 1.07 GB | | 0.90 GB | 0.89 GB | |
