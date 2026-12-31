@@ -57,6 +57,22 @@ One user with a 1,030-token prompt, on the same laptop:
 
 With `--bits 4`, the layers have 4 bits and the table of words keeps 8. Speeds are medians of 5 runs, all from one session: [results/2026-12-30-0303-8ea2b3f.json](results/2026-12-30-0303-8ea2b3f.json). Perplexity: [results/2026-12-29-2010-real-model-1775f0f.txt](results/2026-12-29-2010-real-model-1775f0f.txt).
 
+## Next to llama.cpp
+
+The same model, laptop, questions and cache size, with the processor's boost off for both, so these speeds are lower than the ones above:
+
+| 4 bits | This server | llama.cpp | llama.cpp with 32 threads for prompts |
+|---|---|---|---|
+| 16 new agents with the same instructions, all answers together | **305 tokens/s** | 224 | 250 |
+| 16 short chats, all answers together | **602 tokens/s** | 386 | 344 |
+| 1 user, writing | 88 tokens/s | 98 | **98** |
+| 1 new agent, first token | 1.17 s | 1.33 s | **0.97 s** |
+| The last of 16 new agents, first token | 2.00 s | 1.82 s | **1.34 s** |
+| Most memory, 16 agents with long answers | 0.90 GB | 0.89 GB | |
+| Perplexity, compared with 32 bits | +14.4% | +14.5% | |
+
+This server is faster with many agents at once. llama.cpp is faster for a single user and can start its answers sooner. The 8-bit numbers, all larger gaps and what is known about their reasons are in [docs/llama-cpp.md](docs/llama-cpp.md).
+
 ## How it's checked
 
 `scripts/check.py` prints one scorecard:

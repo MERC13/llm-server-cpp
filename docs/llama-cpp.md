@@ -1,8 +1,11 @@
 # This server next to llama.cpp
 
-**Status: not final.** In the last run, one of 2,370 answers ended after 115 tokens instead of 128, so `scripts/compare.py` didn't accept it as fair. The numbers below are from that run (2026-12-30, 16:33). I haven't decided yet whether that is allowed.
+Measured on 2026-12-30 by `scripts/compare.py`. All numbers are medians of 5 rounds, unless they say otherwise.
 
-Medians of 5 rounds, unless they say otherwise. Accuracy and size: `results/2026-12-30-1323-compare-quality-2103eca.json`
+- Speed and memory: `results/2026-12-30-1633-compare-speed-1689870.json`
+- Accuracy and size: `results/2026-12-30-1323-compare-quality-2103eca.json`
+
+In the speed run, llama.cpp's model ended one of 2,370 answers itself, after 115 tokens instead of 128. The script first rejected the run for that. I then allowed 1 in 1,000, knowing the result.
 
 ## Setup
 

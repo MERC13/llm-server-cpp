@@ -51,9 +51,9 @@ def fair():
 
     runs = {}
     for count in compare.USERS:
-        runs[compare.name_of("chat", count)] = [[user(36, 32) for _ in range(count)]] * 2
-        runs[compare.name_of("new agents", count)] = [[user(1039, 1008 if n else 0) for n in range(count)]] * 2
-        runs[compare.name_of("known agents", count)] = [[user(1042, 1008) for _ in range(count)]] * 2
+        runs[compare.name_of("chat", count)] = [[user(36, 32) for _ in range(count)] for _ in range(3)]
+        runs[compare.name_of("new agents", count)] = [[user(1039, 1008 if n else 0) for n in range(count)] for _ in range(3)]
+        runs[compare.name_of("known agents", count)] = [[user(1042, 1008) for _ in range(count)] for _ in range(3)]
     names = [name for name in compare.SERVERS if compare.MORE not in name]
     return {"files_have_the_original_weights": {"Q8_0.gguf": True, "Q4_0.gguf": True},
             "memory_long_answers": {name: {"peak": 10**9, "answers": [compare.LONGEST_ANSWER] * 16} for name in names},
@@ -61,8 +61,22 @@ def fair():
             "runs": {name: copy.deepcopy(runs) for name in compare.SERVERS}}  # fmt: skip
 
 
+def end_early(count, tokens=100, pieces=99):
+    """Correct results, but the model ended some answers itself."""
+    found = fair()
+    for user in found["runs"]["llama.cpp, 8 bits"]["chat, 16 users"][0][:count]:
+        user["completion_tokens"] = tokens
+        user["times"] = user["times"][:pieces]
+    return found
+
+
 def bad_results():
     yield None, fair()
+    yield None, end_early(1)  # Of about 1,100.
+    yield "two answers ended early", end_early(2)
+    yield "an answer ended early, and some of it didn't arrive", end_early(1, pieces=90)
+    yield "a whole answer, but one piece didn't arrive", end_early(1, compare.ANSWER, compare.ANSWER - 1)
+    yield "an answer longer than asked for", end_early(1, compare.ANSWER + 1, compare.ANSWER)
     for name in ("ours, 4 bits", "llama.cpp, 8 bits"):
         for workload in ("new agents, 16 users", "known agents, 4 users"):
             found = fair()

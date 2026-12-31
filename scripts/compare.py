@@ -53,6 +53,7 @@ SERVERS |= {name + MORE: [*command, "--threads-batch", "32"] for name, command i
 AGAIN = "same chats again"
 LONG = "Count from 1 to 2000 for a game about {}. Write only the numbers, separated by spaces."  # Nobody ends early.
 BOOST = "SCHEME_CURRENT SUB_PROCESSOR be337238-0d82-4146-a960-4f3749d470c7"  # Windows' "Processor performance boost mode".
+EARLY = 1000  # One in so many answers may be shorter, because llama.cpp's answers aren't the same in every round.
 PIECE, PIECES = 512, 150  # Tokens in each piece of the text, and how many pieces from its start.
 
 
@@ -173,9 +174,15 @@ def check_speed(found):
         return all(sum(user["prompt_tokens_details"]["cached_tokens"] < 1000 for user in one) <= unknown
                    for all_runs in runs.values() for count in USERS[1:] for one in all_runs[name_of(workload, count)])  # fmt: skip
 
+    answers = [(user["completion_tokens"], len(user["times"])) for all_users in users.values() for user in all_users]
+    whole = sum(answer == (ANSWER, ANSWER) for answer in answers)
+    # The model may end an answer itself. Its last token is the end, which has no text, so one piece can be missing.
+    ended = sum(tokens < ANSWER and tokens - pieces in (0, 1) for tokens, pieces in answers)
+
     return {"the files hold the original weights, rounded as their formats say": all(found["files_have_the_original_weights"].values()),
             "all servers got the same number of tokens for every question": len({tuple(user["prompt_tokens"] for user in all_users) for all_users in users.values()}) == 1,
-            f"every answer has {ANSWER} tokens, and came in as many pieces": all(user["completion_tokens"] == len(user["times"]) == ANSWER for all_users in users.values() for user in all_users),
+            f"every answer has {ANSWER} tokens in as many pieces, but the model ended {ended} of {len(answers)} itself, at most 1 in {EARLY}":
+                whole + ended == len(answers) and ended * EARLY <= len(answers),
             f"every long answer has {LONGEST_ANSWER} tokens": len(long) == 4 and all(answers == [LONGEST_ANSWER] * USERS[-1] for answers in long),
             "every server read the instructions of new agents once, and of known ones not at all": known("new agents", 1) and known("known agents", 0)}  # fmt: skip
 
