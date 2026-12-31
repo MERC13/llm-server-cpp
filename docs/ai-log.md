@@ -15,7 +15,7 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 7. Shared prompts | 2 | 28 broken versions | 11 | 4 |
 | 8. 8-bit weights | 1 | 16 broken versions | 5 | 1 |
 | 9. 4-bit weights | 0 | 2 broken versions | 5 | 0 |
-| 10. Comparison with llama.cpp | 2 | 0 | 8 | 0 |
+| 10. Comparison with llama.cpp | 0 | 0 | 8 | 0 |
 
 ## 10. Comparison with llama.cpp (2026-12-30)
 
