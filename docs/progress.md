@@ -2,9 +2,10 @@
 
 ## Now
 
-- Milestone 2 (server) is done. I asked for an explanation of the first four interview questions about milestone 1. The fifth is next, and milestone 2 has five of its own after that.
+- Milestone 2 (server) is done. The interview questions about milestone 1 are done, and two of the five about milestone 2.
 - Milestone 3 (quantization) is done: 8-bit and 4-bit weights. It has five interview questions of its own, after milestone 2's.
 - Milestone 4 has started. Slice 4a, the comparison with llama.cpp, is done. Next: 4b, a cache of 16-bit numbers, with results from before and after. Targets: 12 KB for each token, at most 0.70 GB with 16 long answers and 4 bits, no speed more than 3% lower, perplexity within 0.1% of today's. With 32-bit weights the cache keeps 32 bits, so the comparison with Hugging Face stays as strict as it is.
+- After 4b: Docker and AWS (milestone 5), Kubernetes and a router (6), the profile that milestone 4 still needs, then speculative decoding (7).
 
 ## Done
 
@@ -91,6 +92,8 @@
 | 2026-12-30 | In the comparison, 1 in 1,000 answers may be shorter if the model ended it itself. The alternative was to measure again. | One of 2,370 answers of llama.cpp was 13 tokens shorter. Decided after seeing the result. |
 | 2026-12-30 | Next improvement (4b): store the cache in 16-bit numbers. The alternative was 32 threads for long prompts. | Half the memory for each extra agent. Costs a tiny bit of accuracy. |
 | 2026-12-30 | Compare with llama.cpp with the processor's boost off, and with its fastest build for this processor. | Steady numbers without the risk of a shutdown, and a fair opponent. Costs lower numbers than elsewhere in the README. |
+| 2026-12-31 | New milestones: Docker and AWS with Terraform (5), then Kubernetes with several servers and a router (6). Speculative decoding moves from 5 to 7. | Experience with tools that companies use. The router extends the main idea: agents go to the server that already knows their prompt. |
+| 2026-12-31 | No GitHub Actions, Prometheus or Grafana, and no tools for data warehouses. | I chose the first three. The server produces too little data for the rest. |
 | 2026-12-29 | The average token may be at most 0.0015 from the Python reference, with 4 bits too. The alternative was 0.003. | The lower limit caught a planted bug at 0.00164. Costs a possible false alarm: after a tiny change, the 4-bit reference is 0.00154 from itself. Ours is at 0.00087. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
@@ -125,7 +128,7 @@ Made by Claude on 2026-12-26 after I said it could use its judgment. I can undo 
 - Milestone 1 works on token IDs, and the tokenizer waits for 2a. Why: it keeps the first milestone about the model, and Hugging Face's tokenizer library is in Rust, which isn't installed here.
 - Milestone 1 must also pass ThreadSanitizer. Why: that's where threads first appear.
 - Milestone 2 is built in two parts, 2a (streaming) and 2b (batching). Why: a working demo sooner, and HTTP bugs stay separate from batching bugs.
-- Scope grew after Claude took over writing the code: fuzzing the weight-file parser (1), a KV cache in shared blocks (2c) and speculative decoding (5). A CUDA version is optional (6). Why: each one has an exact check, such as identical output with it on and off, and an equivalent in llama.cpp to measure against. More models or a chat page would add code to review without showing much more.
+- Scope grew after Claude took over writing the code: fuzzing the weight-file parser (1), a KV cache in shared blocks (2c) and speculative decoding (now 7). A CUDA version is optional (now 8). Why: each one has an exact check, such as identical output with it on and off, and an equivalent in llama.cpp to measure against. More models or a chat page would add code to review without showing much more.
 - Milestone 2 uses OpenAI's chat format. Why: llama.cpp's server supports it too, so one load generator can test both.
 - Milestone 4 also reports bits per weight, perplexity, and llama.cpp's commit and build flags. Why: "same precision" isn't a fair comparison without them.
 
