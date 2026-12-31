@@ -34,6 +34,25 @@ Say why I turned the first plan down in my own words.
 - Has the AI ever tried to get around your checks? (Slice 9: a limit was so tight that a correct version could fail it. The AI put a change that doubled the limit into a larger edit, although loosening a limit is my decision. A permission check in the tool blocked it. I kept the limit, because it had also caught a planted bug. So the rule alone isn't enough: something has to enforce it, and the checker lists every change that could make it easier to pass.)
 - Which parts of this project are yours?
 
+## The whole project in five ideas
+
+Almost every question about the design can be answered from one of these.
+
+**1. Memory is the bottleneck, not math.** For every token, the model reads all of its weights, 0.56 GB with 8 bits. The processor calculates faster than memory delivers. So there are two ways to get faster:
+
+- Share the trip. A prompt is known in advance, so up to 96 of its tokens go through together. An answer can't do that, because each token depends on the one before. But 16 users can share a trip: 551 tokens/s in total against 66 for one.
+- Make the trip smaller. With 8-bit weights, one user went from 22 to 69 tokens/s, and perplexity got 0.35% worse. 4 bits are faster still, but 12.6% worse.
+
+**2. Requests join and leave at every pass (continuous batching).** Each pass gives every running answer one token and uses the room that is left to read new prompts. Nobody waits for others to finish. If a client disconnects, its answer is dropped at the next pass. Otherwise the server would keep writing up to 1,024 tokens for nobody, which slows the others down and holds memory that someone in the queue needs.
+
+**3. Never do the same work twice.** The KV cache holds the model's notes about the text so far. Agents with the same start share these notes, so it's read once and stored once. For 16 agents: 1.1 s to the last first token instead of 17.6, and 42 MB instead of 453.
+
+**4. Don't trust anything from outside.** Every size in the weights file is checked before it's used, and a fuzzer tried 55 million damaged files without a crash. 16 requests run, 64 wait, and the rest are refused at once, so a crowd can't use up the memory.
+
+**5. The AI wrote it, so the proof has to come from somewhere else.** The scores are compared with Hugging Face. One command breaks the code on purpose and fails if the tests don't notice. A second AI that hasn't seen the reasoning tries to prove the work wrong. For threads: each one writes only to its own range, ThreadSanitizer watches every test, and any number of threads gives identical bits. For batching: 16 answers at once are the same as one at a time.
+
+**Next to llama.cpp:** with the same number of threads, 16 users get 37 to 73% more tokens/s in total from ours. llama.cpp writes 8 to 18% faster for a single user, and it reads new prompts sooner when it uses 32 threads for them. (Measured before the 16-bit cache, `docs/llama-cpp.md`.)
+
 ## Weak spots
 
 From the questions after each milestone.
@@ -85,7 +104,7 @@ From the questions after each milestone.
 
 - I said: I don't know.
 - The core: the model works in passes, and each pass adds one token to every answer. A new request joins at the next pass instead of waiting for the other answers to end. This is called continuous batching.
-- The new prompt is read in pieces. A pass has room for 48 tokens: 10 go to the running answers, and the other 38 read the new prompt. So a 1,000-token prompt takes about 27 passes, and the others get a token in each of them.
+- The new prompt is read in pieces. A pass has room for 96 tokens: 10 go to the running answers, and the other 86 read the new prompt. So a 1,000-token prompt takes about 12 passes, and the others get a token in each of them.
 - What the others notice: their tokens come more slowly while the prompt is read, but nobody stops. Without the pieces, everybody would wait for the whole prompt, more than a second.
 - The limits: up to 16 requests run and 64 wait, in the order they arrived. Whoever comes after that is refused at once. A request only starts when there is memory for its whole answer, so none can run out halfway.
 - Practice this: "It's continuous batching. The new request joins at the next pass, and its prompt is read in small pieces next to the running answers. So the others slow down a bit, but nobody stops."
