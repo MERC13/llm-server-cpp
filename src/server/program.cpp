@@ -64,8 +64,10 @@ void Run(std::span<const char* const> arguments, std::ostream& out) {
   }
 
   // Without fixed limits, the C library keeps more and more freed memory for itself: 500 MB after 200 clients
-  // sent 1 MB each. By default it also keeps some for almost every thread, which adds up to 50 MB.
-  for (const auto& [option, value] : {std::pair(M_MMAP_THRESHOLD, 256 * 1024), {M_TRIM_THRESHOLD, 256 * 1024}, {M_ARENA_MAX, 1}}) {
+  // sent 1 MB each. By default it also keeps some for almost every thread, which adds up to 50 MB. The first limit
+  // has to be less than the 192 KiB of a KvBlock with 16 bits. Otherwise the blocks leave holes between them when
+  // they are freed, and a full cache takes over 100 MB more.
+  for (const auto& [option, value] : {std::pair(M_MMAP_THRESHOLD, 128 * 1024), {M_TRIM_THRESHOLD, 256 * 1024}, {M_ARENA_MAX, 1}}) {
     mallopt(option, value);  // NOLINT(concurrency-mt-unsafe): no other thread has started yet.
   }
   const EndSignals end;
