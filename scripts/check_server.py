@@ -405,13 +405,14 @@ def main():
         image = sys.argv[place + 1]
         del sys.argv[place : place + 2]
         server, port = start_container(image, sys.argv[1:])
-        name = server.name
+        running = server.name
+        print(f"checking the image {image}")
     else:
         server = subprocess.Popen([ROOT / "build/release/llm-server", MODEL, "--port", "0", *sys.argv[1:]], stdout=subprocess.PIPE, text=True)
         address = re.fullmatch(r"listening on http://127\.0\.0\.1:(\d+)\n", server.stdout.readline())
         if not address:
             sys.exit("the server did not start")
-        name, port = server.pid, int(address[1])
+        running, port = server.pid, int(address[1])
     results = []
     try:
         client = Client(port)
@@ -419,7 +420,7 @@ def main():
         if first > command_line:  # The command line read a prompt that is 20 times as long.
             print(f"FAIL  {'speed':24} a short prompt took {first:.1f} s, so the other checks would take hours")
             sys.exit(1)
-        results += share_instructions(port, name, agents, follow_up, wanted_next)
+        results += share_instructions(port, running, agents, follow_up, wanted_next)
         for (name, chat), wanted in zip(CHATS.items(), expected, strict=True):
             request = {"messages": messages(chat), "max_tokens": COUNT, "temperature": 0}
             for way, ask in {"whole": whole, "streamed": streamed}.items():
@@ -432,11 +433,11 @@ def main():
         results.append(("clients that leave", *leave_early(port, command_line)))
         results.append(("no pauses", *keep_moving(port)))
         # From here on, memory is as full as it gets.
-        results.append(("full of text", *fill_memory(port, name)))
+        results.append(("full of text", *fill_memory(port, running)))
         results.append(("tokens", *compare_tokens(port)))
         results += survive_a_crowd(port)
         results.append(("large requests", *send_large_requests(port)))
-        peak = int(re.search(r"VmHWM:\s+(\d+)", about(name, "status"))[1]) * 1024
+        peak = int(re.search(r"VmHWM:\s+(\d+)", about(running, "status"))[1]) * 1024
         results.append(("peak memory", peak < MAX_MEMORY, f"{peak / 1e9:.2f} GB"))
     finally:
         server.terminate()

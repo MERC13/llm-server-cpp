@@ -298,7 +298,7 @@ def check_real_model():
     if code:
         return False, "does not build", tail(output)
     output, stopped = "", ""
-    for script in ("check_server.py", "check_server.py --bits 4", "check_model.py"):
+    for script in ("check_docker.py --quick", "check_server.py", "check_server.py --bits 4", "check_model.py"):
         with MEMORY_FOR.reserve(REAL_MEMORY):  # One after the other, because each needs 3 GB.
             code, text = run([str(python), *f"scripts/{script}".split()])
         output += text + "\n"

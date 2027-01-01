@@ -32,7 +32,7 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
-from container import start_container
+from container import IMAGE, build_image, start_container
 from load_test import ANSWER, FACTS, LONGEST_ANSWER, MEASURES, ROOT, USERS, about, instructions, name_of, output, run
 
 REPOSITORY, COMMIT = "https://github.com/ggml-org/llama.cpp", "627e27c65c9c6aa9f737683cecba7d93dff4b99b"  # Release b13842.
@@ -40,7 +40,7 @@ FOLDER = ROOT / "build/compare"
 LLAMA, FILES, PACKAGES = FOLDER / "llama.cpp", {bits: FOLDER / f"gguf/Q{bits}_0.gguf" for bits in (8, 4)}, FOLDER / "python"
 TOOLS = ["llama-server", "llama-perplexity", "llama-quantize"]
 FLAGS = ["-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"]
-IMAGE, MODEL, TEXT = "llm-server", "models/qwen2.5-0.5b-instruct", ROOT / "models/text/wikitext-2-raw-v1.zip"
+MODEL, TEXT = "models/qwen2.5-0.5b-instruct", ROOT / "models/text/wikitext-2-raw-v1.zip"
 THREADS, ROUNDS = 16, 5
 # Like our server's own limits: 16 requests at a time and 33,024 tokens in memory for all of them together.
 # --kv-unified lets requests share the start of their prompts, as ours do. --cache-ram 0 leaves out a second copy of
@@ -60,6 +60,7 @@ LONG = "Count from 1 to 2000 for a game about {}. Write only the numbers, separa
 BOOST = "SCHEME_CURRENT SUB_PROCESSOR be337238-0d82-4146-a960-4f3749d470c7"  # Windows' "Processor performance boost mode".
 EARLY = 1000  # One in so many answers may be shorter, because llama.cpp's answers aren't the same in every round.
 GAPS = {"llama.cpp": 1.2, "before": 1.03, "without Docker": 1.05}  # Which differences to list, for each server that ours is compared with.
+TOO_SHORT = 0.005  # Seconds. First tokens that are this close vary by more than GAPS from run to run, and nobody notices.
 PIECE, PIECES = 512, 150  # Tokens in each piece of the text, and how many pieces from its start.
 
 
@@ -107,12 +108,13 @@ def build_before(commit):
 def build_docker():
     """Our server in its Docker image, and next to it the same server without Docker, in the place of llama.cpp."""
     build_ours(ROOT)
-    subprocess.run(["docker", "build", "-q", "-t", IMAGE, "."], cwd=ROOT, check=True, capture_output=True)
+    image = build_image()
     ours = {name: command for name, command in SERVERS.items() if name.startswith("ours")}
     SERVERS.clear()
     for name, command in ours.items():
         SERVERS[name.replace("ours", "without Docker")] = command
         SERVERS[name] = ["docker", IMAGE, *command[2:]]
+    return image
 
 
 def build():
@@ -264,10 +266,17 @@ def measures(runs):
 
 
 def slower(runs, other):
-    """Every workload where our server gives clearly fewer tokens per second than its old version or than without Docker."""
-    return [(workload, bits, measure) for bits in (8, 4) for workload in runs[f"ours, {bits} bits"]
-            for measure, (ours, _, _) in measures(runs[f"ours, {bits} bits"][workload]).items()
-            if "tokens/s" in measure and ours * GAPS[other] < measures(runs[f"{other}, {bits} bits"][workload])[measure][0]]  # fmt: skip
+    """Every workload where our server gives clearly fewer tokens per second, or a clearly later first token, than its old
+    version or than without Docker."""
+    found = []
+    for bits in (8, 4):
+        for workload in runs[f"ours, {bits} bits"]:
+            ours, theirs = (measures(runs[f"{name}, {bits} bits"][workload]) for name in ("ours", other))
+            found += [(workload, bits, name) for name in ours if "tokens/s" in name and ours[name][0] * GAPS[other] < theirs[name][0]]
+            first, before = ours["first token, s"][0], theirs["first token, s"][0]
+            if first > before * GAPS[other] and first - before > TOO_SHORT:
+                found.append((workload, bits, "first token, s"))
+    return found
 
 
 def show(found):
@@ -477,7 +486,7 @@ def main():
         sys.exit("the laptop is on battery, or Windows didn't say")
     old = kind == "change" and find_before(sys.argv[sys.argv.index("--before") + 1])
     version = output("git", "rev-parse", "HEAD"), output("git", "status", "--porcelain")
-    build_before(old) if old else build_docker() if kind == "docker" else build()
+    image = build_docker() if kind == "docker" else build_before(old) if old else build()
     began = time.time()
     text = {"perplexity": perplexity_change()} if old else {}
     found, checks = quality() if kind == "quality" else speed(trial)
@@ -490,7 +499,6 @@ def main():
     print(f"power: {' '.join(before['power'])}, boost mode {before['boost_mode']}  ({time.time() - began:.0f}s)")
     if not trial:
         commit = version[0]
-        image = kind == "docker" and output("docker", "image", "inspect", IMAGE, "--format", "{{.Id}}")
         cpu = re.search(r"model name\s+: (.*)", Path("/proc/cpuinfo").read_text())[1]
         # Results that aren't a fair comparison only stay in the build folder, to find out why.
         path = (ROOT / "results" if all(checks.values()) else FOLDER) / f"{time.strftime('%Y-%m-%d-%H%M')}-compare-{kind}-{commit[:7]}.json"

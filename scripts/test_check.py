@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMEOUT = 450  # Seconds for one case. The slowest took 289.
+TIMEOUT = 900  # Seconds for one case. The slowest took 289 before the Docker image was part of the real-model check.
 
 FILE, TEST = "src/model/mapped_file.cpp", "tests/mapped_file_test.cpp"
 PIPE_TEST = "TEST(MappedFile, PipeThrows) {"
@@ -198,6 +198,9 @@ REAL_CASES = [
       ("src/server/server.cpp", "kMoreRequests = 128;", "kMoreRequests = 0;"),
       ("src/server/scheduler.cpp", "std::min(job->unread(), room)", "job->unread()")],
      {}, False, "FAIL  peak memory", "FAIL  no pauses", "FAIL  health in a crowd"),
+    # Every other check passed when processors without AVX-512 gave other answers.
+    ("answers that depend on the processor", [REAL], [("CMakeLists.txt", "add_compile_options(-ffp-contract=off)", "")],
+     {}, False, "FAIL  portable code"),
 ]  # fmt: skip
 
 
@@ -397,7 +400,7 @@ def every_program_waits():
     sys.path.insert(0, str(ROOT / "scripts"))
     import check
 
-    large = ["--build", "ctest", "clang-tidy", "load_model_fuzz", "chat_request_fuzz", "check_server.py", "check_model.py"]
+    large = ["--build", "ctest", "clang-tidy", "load_model_fuzz", "chat_request_fuzz", "check_docker.py", "check_server.py", "check_model.py"]
     waited, run, run_unless_stuck = {}, check.run, check.run_unless_stuck
 
     def note(name):
@@ -408,7 +411,7 @@ def every_program_waits():
         if name is None:
             return run(command, *args, **kwargs)
         note(name)
-        return int(name not in large[-2:]), ""  # Nothing large really starts here. The last two pretend to work.
+        return int(name not in large[-3:]), ""  # Nothing large really starts here. The last three pretend to work.
 
     def noted(name, action):
         def start(*args, **kwargs):

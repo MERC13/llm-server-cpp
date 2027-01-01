@@ -109,16 +109,22 @@ def bad_results():
 
 def slower_versions():
     """Results of our server next to its old version or outside of Docker. It takes a bit longer or shorter for some answers."""
-    for other, what, bits, workload, factor in (
-            ("before", None, 8, "chat, 1 user", 1.0), ("before", None, 4, "known agents, 16 users", 1.02), ("before", None, 4, "new agents, 4 users", 0.8),
-            ("before", "slower chats", 8, "chat, 1 user", 1.05), ("before", "slower agents", 4, "known agents, 16 users", 1.05),
-            ("without Docker", None, 8, "chat, 1 user", 1.04), ("without Docker", "slower chats in Docker", 8, "chat, 1 user", 1.07)):  # fmt: skip
+    # Each answer takes `factor` times as long. Both servers start it `start` seconds later, and ours another `later`.
+    for other, what, bits, workload, factor, start, later in (
+            ("before", None, 8, "chat, 1 user", 1.0, 0, 0), ("before", None, 4, "known agents, 16 users", 1.02, 0, 0),
+            ("before", None, 4, "new agents, 4 users", 0.8, 0, 0), ("before", "slower chats", 8, "chat, 1 user", 1.05, 0, 0),
+            ("before", "slower agents", 4, "known agents, 16 users", 1.05, 0, 0), ("before", None, 8, "chat, 1 user", 1.0, 0, 0.004),
+            ("before", "a later first token", 8, "chat, 1 user", 1.0, 0, 0.02), ("without Docker", None, 8, "chat, 1 user", 1.04, 0, 0),
+            ("without Docker", None, 4, "new agents, 16 users", 1.0, 1.2, 0.05), ("without Docker", "slower chats in Docker", 8, "chat, 1 user", 1.07, 0, 0),
+            ("without Docker", "a later first token in Docker", 4, "chat, 16 users", 1.0, 0, 0.04),
+            ("without Docker", "a first token that is late anyway, and later in Docker", 4, "new agents, 16 users", 1.0, 1.2, 0.08)):  # fmt: skip
         found = fair()
         for part in ("memory_long_answers", "memory", "runs"):
             found[part] = {name.replace("llama.cpp", other): value for name, value in found[part].items() if compare.MORE not in name}
-        for one in found["runs"][f"ours, {bits} bits"][workload]:
-            for user in one:
-                user["times"] = [factor * time for time in user["times"]]
+        for name, slower, wait in ((f"ours, {bits} bits", factor, start + later), (f"{other}, {bits} bits", 1, start)):
+            for one in found["runs"][name][workload]:
+                for user in one:
+                    user["times"] = [slower * time + wait for time in user["times"]]
         yield what, found
 
 

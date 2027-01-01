@@ -1,7 +1,10 @@
 #include "options.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <thread>
 
 namespace llm {
@@ -30,9 +33,22 @@ std::string OptionValue(std::span<const char* const> arguments, std::size_t& i) 
   return value;
 }
 
-// Two threads on the same core compete for its vector units, so by default each core gets one. This
-// assumes two hardware threads per core.
-ComputeOptions::ComputeOptions() : threads(std::max(1u, std::thread::hardware_concurrency() / 2)) {}
+std::size_t DefaultThreads(std::size_t processors, const std::string& limit) {
+  // Two threads on the same core compete for its vector units. This assumes two hardware threads per core.
+  std::size_t threads = processors / 2;
+  // With more threads than a container may keep busy, Linux pauses all of them for most of the time. 16 threads on two
+  // processors took 10 times as long as two.
+  std::istringstream numbers(limit);
+  std::uint64_t time{}, period{};
+  if (numbers >> time >> period && period != 0) threads = std::min<std::size_t>(threads, time / period);
+  return std::max<std::size_t>(threads, 1);
+}
+
+ComputeOptions::ComputeOptions() {
+  std::string limit;
+  std::getline(std::ifstream("/sys/fs/cgroup/cpu.max"), limit);
+  threads = DefaultThreads(std::thread::hardware_concurrency(), limit);
+}
 
 bool ParseComputeOption(const std::string& name, const std::function<std::string()>& value, ComputeOptions& options) {
   if (name == "--threads") {

@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """Builds the Docker image and checks that the server in it is the same as outside.
 
-  .venv/bin/python scripts/check_docker.py             builds the image llm-server and checks it
+  .venv/bin/python scripts/check_docker.py             builds the server and the image, and checks the image
   .venv/bin/python scripts/check_docker.py --quick     without the long checks of scripts/check_server.py
 
-Needs Docker and the release build. The speed is measured by scripts/compare.py --docker.
+Needs Docker. The speed is measured by scripts/compare.py --docker.
 """
 
 import http.client
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from container import CAREFUL, start_container
+from container import CAREFUL, IMAGE, build_image, start_container
 from load_test import about
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = "models/qwen2.5-0.5b-instruct"
-IMAGE, EMULATED = "llm-server", "llm-server-emulated"
+EMULATED = "llm-server:emulated"
 PORTABLE, FAST = "/usr/local/lib/libllm_server.so", "/usr/local/lib/glibc-hwcaps/x86-64-v4/libllm_server.so"
 MAX_SIZE = 1.2e9  # Bytes, unpacked.
 # In the first one, two words are almost equally likely at the start. With 8 bits, a difference in the last digit of one
@@ -67,6 +68,10 @@ def stop(server):
     return server.wait(20), time.time() - start
 
 
+def thread_count(server):
+    return int(about(server.name, "status").split("Threads:")[1].split()[0])
+
+
 def libraries(server):
     return {line.split()[-1] for line in about(server.name, "maps").splitlines() if "libllm_server" in line}
 
@@ -79,12 +84,13 @@ def checks():
         direct.terminate()
         direct.wait(30)
 
-    size = int(docker("run", "--rm", "--user", "0", "--entrypoint", "du", IMAGE, "-sxb", "/").split()[0])
+    # Of all layers, because files that a later layer replaces or removes still take up space.
+    size = sum(map(int, docker("history", "--human=false", "--format", "{{.Size}}", IMAGE).split()))
     yield "size", size < MAX_SIZE, f"{size / 1e9:.2f} GB unpacked"
 
     began = time.time()
     server, port = start_container(IMAGE, [])
-    ready = time.time() - began
+    ready, threads = time.time() - began, thread_count(server)
     try:
         yield "same answers", *compare(ask(port), wanted)
         user = about(server.name, "status").split("Uid:")[1].split()[0]
@@ -95,16 +101,19 @@ def checks():
         code, took = stop(server)
     yield "stops when asked to", code == 0 and took < 5, f"exit code {code} after {took:.1f} s"
 
-    server, _ = start_container(IMAGE, [], careful=[*CAREFUL, "--network", "none"])
-    try:  # There's no way in from outside, so the question is asked from inside.
+    server, _ = start_container(IMAGE, [], careful=[*CAREFUL, "--network", "none", "--cpus", "2"])
+    try:
+        saved = threads - thread_count(server)
+        yield "limited processors", saved == os.cpu_count() // 2 - 2, f"with a limit of 2, it uses {saved} threads less"
+        # There's no way in from outside, so the question is asked from inside.
         script = f"exec 3<>/dev/tcp/127.0.0.1/8080; printf 'POST /v1/chat/completions HTTP/1.0\\r\\nContent-Length: {len(CHATS[0])}\\r\\n\\r\\n%s' '{CHATS[0]}' >&3; cat <&3"
         answer = docker("exec", server.name, "bash", "-c", script)
         yield "needs no internet", json.dumps(wanted[0])[1:-1] in answer, "the same answer without a network"
     finally:
         stop(server)
 
-    # The code for all other processors, which this one can also run. That's fast enough for every question.
-    options = ["--glibc-hwcaps-mask", "x86-64-v2", "/usr/local/bin/llm-server", f"/{MODEL}", "--host", "0.0.0.0"]
+    # What all other processors run: the other library, and in it the plain kernel. This one can run both.
+    options = ["--glibc-hwcaps-mask", "x86-64-v2", "/usr/local/bin/llm-server", f"/{MODEL}", "--host", "0.0.0.0", "--kernel", "scalar"]
     server, port = start_container(IMAGE, options, careful=[*CAREFUL, "--entrypoint", LOADER])
     try:
         (same, detail), used = compare(ask(port), wanted), libraries(server)
@@ -114,7 +123,7 @@ def checks():
 
     docker("build", "-q", "-t", EMULATED, "-", input=EMULATOR)
     began = time.time()
-    server, port = start_container(EMULATED, ["--threads", "8"])
+    server, port = start_container(EMULATED, ["--threads", "2"])
     try:
         (same, detail), used = compare(ask(port, CHATS[:1]), wanted[:1]), libraries(server)
         yield "old processors", same and used == {PORTABLE}, f"{detail}, without AVX, in {time.time() - began:.0f} s"
@@ -124,8 +133,9 @@ def checks():
 
 def main():
     start, good = time.time(), True
-    docker("build", "-t", IMAGE, ".")
-    print(f"built in {time.time() - start:.0f} s")
+    for command in (["cmake", "--preset", "release"], ["cmake", "--build", "--preset", "release"]):
+        subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
+    print(f"built the image {build_image()} in {time.time() - start:.0f} s")
     for name, passed, detail in checks():
         good &= passed
         print(f"{'pass' if passed else 'FAIL'}  {name:24} {detail}", flush=True)
