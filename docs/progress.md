@@ -4,11 +4,17 @@
 
 - Milestone 2 (server) is done. The interview questions about milestone 1 are done, and two of the five about milestone 2.
 - Milestone 3 (quantization) is done: 8-bit and 4-bit weights. It has five interview questions of its own, after milestone 2's.
-- Milestone 4 has started. Slice 4a, the comparison with llama.cpp, is done. Next: 4b, a cache of 16-bit numbers, with results from before and after. Targets: 12 KB for each token, at most 0.70 GB with 16 long answers and 4 bits, no speed more than 3% lower, perplexity within 0.1% of today's. With 32-bit weights the cache keeps 32 bits, so the comparison with Hugging Face stays as strict as it is.
-- After 4b: Docker and AWS (milestone 5), Kubernetes and a router (6), the profile that milestone 4 still needs, then speculative decoding (7).
+- Milestone 4: the comparison with llama.cpp (4a) and the improvement, a cache of 16-bit numbers (4b), are done. The profile is still missing and comes after milestone 6.
+- Next: Docker and AWS (milestone 5), Kubernetes and a router (6), the profile that milestone 4 still needs, then speculative decoding (7).
 
 ## Done
 
+- 2027-01-01: a cache of 16-bit numbers (4b). Targets and results, in `results/2027-01-01-0425-compare-change-01c7394.json` unless noted:
+  - 12 KB for each token. Met, it was 24.
+  - Memory with 16 long answers and 4 bits: at most 0.70 GB. Met, 0.68 instead of 0.90.
+  - No speed more than 3% lower. Met: tokens per second are between 0.2% lower and 15% higher.
+  - Perplexity within 0.1% of before. On 12,240 tokens: missed with 8 bits, 0.12% better, and met with 4 bits, 0.098% worse. On 38,250 tokens: met, 0.02% worse with both, with an uncertainty of 0.04%.
+  - With 32-bit weights the cache keeps 32 bits, so the comparison with Hugging Face is as strict as before.
 - 2026-12-30: comparison with llama.cpp (4a). Targets and results:
   - Speed, first token, p50 and p99, memory, size and accuracy for both servers. Met: `docs/llama-cpp.md`
   - At least 5 rounds. Met: `results/2026-12-30-1633-compare-speed-1689870.json`. I allowed 1 in 1,000 answers to end early, after one of 2,370 did.
@@ -112,7 +118,8 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 - The one-hour run was still finding new code near its end, slowly: the last 21 of 2,027 places took about 80% of the time. A longer run could still find something.
 - A client that sends extra bytes and then leaves without streaming isn't noticed, and its answer is finished for nobody. A client that closes only its sending side gets an error.
 - A client can find out whether a text is in memory, and so whether someone else sent it, from how fast the first token comes. That's fine for one person's agents, not for a server that strangers share.
-- The server keeps old text until it needs the space, so it uses up to 1.5 GB even when nobody asks for anything.
+- The server keeps old text until it needs the space, so it uses up to 1.2 GB with 8 bits even when nobody asks for anything.
+- The check of the average token with 8 bits passes with almost no room, 0.00144 with a limit of 0.0015. A longer text shows no real shift, but a later change could go over it by chance.
 - Requests are read one at a time, so a small one can wait up to about 15 s behind many of the largest.
 - When other programs keep all cores busy, the threads that compute together wait for each other, and everything gets many times slower. One test took 310 s instead of 1 s.
 - One kind of planted mistake isn't caught by any test: block numbers of 32 bits, which would repeat after about a day. The real ones have 64.

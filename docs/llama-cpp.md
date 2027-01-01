@@ -7,6 +7,8 @@ Measured on 2026-12-30 by `scripts/compare.py`. All numbers are medians of 5 rou
 
 In the speed run, llama.cpp's model ended one of 2,370 answers itself, after 115 tokens instead of 128. The script first rejected the run for that. I then allowed 1 in 1,000, knowing the result.
 
+**Since then, our cache went from 32-bit to 16-bit numbers.** All numbers on this page are from before that, and llama.cpp wasn't measured again. Against our own older version, the new one needs 0.68 GB instead of 0.90 with 4 bits and 16 long answers, and 0.86 instead of 1.08 with 8 bits. One user's answer after a long prompt is written 14 to 15% faster, which is about the gap to llama.cpp below: `results/2027-01-01-0425-compare-change-01c7394.json`
+
 ## Setup
 
 - llama.cpp release b13842 (`627e27c`), built with its default options (`-march=native`, so with AVX-512 and VNNI).
@@ -56,7 +58,7 @@ Smaller, but steady: **a single user's answer is written 8 to 18% faster by llam
 
 ## What these numbers don't say
 
-- **Ours needs more memory once the cache is full of different texts.** Each token in our cache takes 24 KB, and 12 in llama.cpp's. Ours then needs 1.34 GB with 4 bits (`results/2026-12-29-2010-real-model-1775f0f.txt`). llama.cpp takes all of its memory at the start, so it stays at 0.89.
+- **Ours needed more memory once the cache was full of different texts.** Each token in our cache took 24 KB, and 12 in llama.cpp's. Since the change to 16 bits, it's 12 in both, and ours stays under 1.0 GB with 4 bits. Before, it needed 1.34 GB with 4 bits (`results/2026-12-29-2010-real-model-1775f0f.txt`). llama.cpp takes all of its memory at the start, so it stays at 0.89.
 - One model, one laptop, one kind of question. llama.cpp also runs hundreds of other models and on graphics cards, which ours doesn't.
 - Qwen's official files for llama.cpp aren't used, because their weights are not the same model (`results/2026-12-30-official-files.txt`). With them, llama.cpp loses 4.0% with 8 bits instead of 0.44%: `results/2026-12-30-1244-compare-quality-7d6e343.json`
 - Three earlier speed runs are saved in `results/` too. `1304` used the official files, `1304` and `1344` ran next to a browser, and `1402` was before the review, without the two better settings.

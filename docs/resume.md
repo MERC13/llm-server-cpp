@@ -1,6 +1,6 @@
 # Resume entry
 
-Every number comes from a saved result and was recomputed from the raw file on 2026-12-31. They are for the version on `main` before the 16-bit cache (4b), so update them once 4b is merged and measured.
+Every number comes from a saved result and was recomputed from the raw file on 2026-12-31. The first three bullets with numbers were measured before the 16-bit cache (4b). They are still true for the change that each one describes, but don't combine them with the numbers of 4b.
 
 **LLM Inference Server** | C++20, AVX-512, CMake, Python | Dec 2026 – present
 
@@ -10,6 +10,10 @@ Every number comes from a saved result and was recomputed from the raw file on 2
 - Served 16 concurrent users at 37–73% higher total throughput than llama.cpp in a like-for-like benchmark (same weights, bit widths and thread count)
 - Set the acceptance criteria for AI-written code: outputs matched to Hugging Face, mutation testing, ThreadSanitizer, and fuzzing with 55M malformed files and no crash
 
+Another bullet to choose from, for 4b:
+
+- Halved KV-cache memory per token with bfloat16 storage, cutting total server memory by a quarter (0.90 to 0.68 GB with 16 long answers) at a 0.02% change in perplexity
+
 ## Where the numbers come from
 
 | Claim | Source |
@@ -18,6 +22,7 @@ Every number comes from a saved result and was recomputed from the raw file on 2
 | 22 to 69 tokens/s on a 1,030-token prompt | `results/2026-12-29-0521-3e07425.json` |
 | 0.35% (15.477 to 15.531 on 12,240 tokens) | `results/2026-12-29-0556-real-model-a012aac.txt` |
 | 37–73% over llama.cpp, 16 threads each, both formats, four workloads | `results/2026-12-30-1633-compare-speed-1689870.json` |
+| 0.90 to 0.68 GB with 4-bit weights, 0.02% on 38,250 tokens (uncertainty 0.04%) | `results/2027-01-01-0425-compare-change-01c7394.json` |
 | 55,209,035 files in one hour | `results/2026-12-27-2058-fuzz-0607dba.json` |
 
 ## Be ready to say
