@@ -2,12 +2,19 @@
 
 ## Now
 
-- Milestone 2 (server) is done. I asked for an explanation of the first four interview questions about milestone 1. The fifth is next, and milestone 2 has five of its own after that.
+- Milestone 2 (server) is done. The interview questions about milestone 1 are done, and two of the five about milestone 2.
 - Milestone 3 (quantization) is done: 8-bit and 4-bit weights. It has five interview questions of its own, after milestone 2's.
-- Milestone 4 has started. Slice 4a, the comparison with llama.cpp, is done. Next: 4b, a cache of 16-bit numbers, with results from before and after. Targets: 12 KB for each token, at most 0.70 GB with 16 long answers and 4 bits, no speed more than 3% lower, perplexity within 0.1% of today's. With 32-bit weights the cache keeps 32 bits, so the comparison with Hugging Face stays as strict as it is.
+- Milestone 4: the comparison with llama.cpp (4a) and the improvement, a cache of 16-bit numbers (4b), are done. The profile is still missing and comes after milestone 6.
+- Next: Docker and AWS (milestone 5), Kubernetes and a router (6), the profile that milestone 4 still needs, then speculative decoding (7).
 
 ## Done
 
+- 2027-01-01: a cache of 16-bit numbers (4b). Targets and results, in `results/2027-01-01-0425-compare-change-01c7394.json` unless noted:
+  - 12 KB for each token. Met, it was 24.
+  - Memory with 16 long answers and 4 bits: at most 0.70 GB. Met, 0.68 instead of 0.90.
+  - No speed more than 3% lower. Met: tokens per second are between 0.2% lower and 15% higher.
+  - Perplexity within 0.1% of before. On 12,240 tokens: missed with 8 bits, 0.12% better, and met with 4 bits, 0.098% worse. On 38,250 tokens: met, 0.02% worse with both, with an uncertainty of 0.04%.
+  - With 32-bit weights the cache keeps 32 bits, so the comparison with Hugging Face is as strict as before.
 - 2026-12-30: comparison with llama.cpp (4a). Targets and results:
   - Speed, first token, p50 and p99, memory, size and accuracy for both servers. Met: `docs/llama-cpp.md`
   - At least 5 rounds. Met: `results/2026-12-30-1633-compare-speed-1689870.json`. I allowed 1 in 1,000 answers to end early, after one of 2,370 did.
@@ -91,6 +98,9 @@
 | 2026-12-30 | In the comparison, 1 in 1,000 answers may be shorter if the model ended it itself. The alternative was to measure again. | One of 2,370 answers of llama.cpp was 13 tokens shorter. Decided after seeing the result. |
 | 2026-12-30 | Next improvement (4b): store the cache in 16-bit numbers. The alternative was 32 threads for long prompts. | Half the memory for each extra agent. Costs a tiny bit of accuracy. |
 | 2026-12-30 | Compare with llama.cpp with the processor's boost off, and with its fastest build for this processor. | Steady numbers without the risk of a shutdown, and a fair opponent. Costs lower numbers than elsewhere in the README. |
+| 2026-12-31 | New milestones: Docker and AWS with Terraform (5), then Kubernetes with several servers and a router (6). Speculative decoding moves from 5 to 7. | Experience with tools that companies use. The router extends the main idea: agents go to the server that already knows their prompt. |
+| 2026-12-31 | No GitHub Actions, Prometheus or Grafana, and no tools for data warehouses. | I chose the first three. The server produces too little data for the rest. |
+| 2026-12-31 | The repo is public, with its full history and my interview notes. The alternative was a new repo without the notes. | For my portfolio. A scan of every version found no keys, email addresses or phone numbers. |
 | 2026-12-29 | The average token may be at most 0.0015 from the Python reference, with 4 bits too. The alternative was 0.003. | The lower limit caught a planted bug at 0.00164. Costs a possible false alarm: after a tiny change, the 4-bit reference is 0.00154 from itself. Ours is at 0.00087. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
@@ -108,7 +118,8 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 - The one-hour run was still finding new code near its end, slowly: the last 21 of 2,027 places took about 80% of the time. A longer run could still find something.
 - A client that sends extra bytes and then leaves without streaming isn't noticed, and its answer is finished for nobody. A client that closes only its sending side gets an error.
 - A client can find out whether a text is in memory, and so whether someone else sent it, from how fast the first token comes. That's fine for one person's agents, not for a server that strangers share.
-- The server keeps old text until it needs the space, so it uses up to 1.5 GB even when nobody asks for anything.
+- The server keeps old text until it needs the space, so it uses up to 1.2 GB with 8 bits even when nobody asks for anything.
+- The check of the average token with 8 bits passes with almost no room, 0.00144 with a limit of 0.0015. A longer text shows no real shift, but a later change could go over it by chance.
 - Requests are read one at a time, so a small one can wait up to about 15 s behind many of the largest.
 - When other programs keep all cores busy, the threads that compute together wait for each other, and everything gets many times slower. One test took 310 s instead of 1 s.
 - One kind of planted mistake isn't caught by any test: block numbers of 32 bits, which would repeat after about a day. The real ones have 64.
@@ -125,7 +136,7 @@ Made by Claude on 2026-12-26 after I said it could use its judgment. I can undo 
 - Milestone 1 works on token IDs, and the tokenizer waits for 2a. Why: it keeps the first milestone about the model, and Hugging Face's tokenizer library is in Rust, which isn't installed here.
 - Milestone 1 must also pass ThreadSanitizer. Why: that's where threads first appear.
 - Milestone 2 is built in two parts, 2a (streaming) and 2b (batching). Why: a working demo sooner, and HTTP bugs stay separate from batching bugs.
-- Scope grew after Claude took over writing the code: fuzzing the weight-file parser (1), a KV cache in shared blocks (2c) and speculative decoding (5). A CUDA version is optional (6). Why: each one has an exact check, such as identical output with it on and off, and an equivalent in llama.cpp to measure against. More models or a chat page would add code to review without showing much more.
+- Scope grew after Claude took over writing the code: fuzzing the weight-file parser (1), a KV cache in shared blocks (2c) and speculative decoding (now 7). A CUDA version is optional (now 8). Why: each one has an exact check, such as identical output with it on and off, and an equivalent in llama.cpp to measure against. More models or a chat page would add code to review without showing much more.
 - Milestone 2 uses OpenAI's chat format. Why: llama.cpp's server supports it too, so one load generator can test both.
 - Milestone 4 also reports bits per weight, perplexity, and llama.cpp's commit and build flags. Why: "same precision" isn't a fair comparison without them.
 

@@ -4,7 +4,8 @@
   scripts/compare.py              speed and memory, about 30 minutes; needs a clean git state
   scripts/compare.py --quality    perplexity of both on the same tokens, and what the weights take; also saved
   scripts/compare.py --trial      one round of the speed test without saving
-  scripts/compare.py --show FILE  the table of a saved speed test, and every gap over 20%
+  scripts/compare.py --before C   the speed test with our own server at commit C instead of llama.cpp, about 20 minutes
+  scripts/compare.py --show FILE  the table of a saved speed test, and every gap over 20%, or 3% to an older version
 
 It gets llama.cpp at a fixed commit and builds it with its own default options, which use everything that this
 processor has. llama.cpp's own tools make its model files from the same weights that our server reads. Qwen also offers
@@ -14,6 +15,7 @@ order of the round before, so a computer that gets slower over time is the same 
 """
 
 import http.client
+import io
 import json
 import math
 import os
@@ -23,6 +25,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tarfile
 import time
 import zipfile
 from pathlib import Path
@@ -54,13 +57,54 @@ AGAIN = "same chats again"
 LONG = "Count from 1 to 2000 for a game about {}. Write only the numbers, separated by spaces."  # Nobody ends early.
 BOOST = "SCHEME_CURRENT SUB_PROCESSOR be337238-0d82-4146-a960-4f3749d470c7"  # Windows' "Processor performance boost mode".
 EARLY = 1000  # One in so many answers may be shorter, because llama.cpp's answers aren't the same in every round.
+GAPS = {"llama.cpp": 1.2, "before": 1.03}  # Which differences to list, for each server that ours is compared with.
 PIECE, PIECES = 512, 150  # Tokens in each piece of the text, and how many pieces from its start.
+
+
+def build_ours(folder):
+    for command in (["cmake", "--preset", "release"], ["cmake", "--build", "--preset", "release"]):
+        subprocess.run(command, cwd=folder, check=True, capture_output=True)
+
+
+def find_before(name):
+    """The commit with this name, if its server isn't the same as the one here."""
+    commit = output("git", "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}")
+    if not commit:
+        sys.exit(f"there is no commit {name}")
+    if not output("git", "diff", "--name-only", commit, "HEAD", "--", "src", "CMakeLists.txt", "CMakePresets.json"):
+        sys.exit(f"the server is the same as at {name}")
+    return commit
+
+
+def unpack(commit, folder):
+    """Puts the files of a commit there. If they are there already, checks that nobody changed them."""
+    archive = subprocess.run(["git", "archive", commit], cwd=ROOT, check=True, capture_output=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(archive)) as files:
+        if not folder.exists():
+            folder.mkdir(parents=True)
+            files.extractall(folder, filter="data")
+        original = {member.name: files.extractfile(member).read() for member in files if member.isfile()}
+    found = {str(path.relative_to(folder)) for path in (folder / "src").rglob("*") if path.is_file()}
+    if found != {name for name in original if name.startswith("src/")} or any((folder / name).read_bytes() != data for name, data in original.items()):
+        sys.exit(f"{folder} isn't the unchanged commit {commit[:7]}. Delete it and run this again.")
+
+
+def build_before(commit):
+    """Our server as it is now and as it was. From here on, the old one takes the place of llama.cpp."""
+    folder = FOLDER / f"before-{commit[:7]}"
+    unpack(commit, folder)
+    build_ours(ROOT)
+    build_ours(folder)
+    ours = {name: command for name, command in SERVERS.items() if name.startswith("ours")}
+    SERVERS.clear()
+    for name, command in ours.items():
+        SERVERS[name.replace("ours", "before")] = [str(folder / command[0]), *command[1:]]
+        SERVERS[name] = command
 
 
 def build():
     """Both programs, from known versions."""
-    for command in (["cmake", "--preset", "release"], ["cmake", "--build", "--preset", "release"]):
-        subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
+    build_ours(ROOT)
     if not LLAMA.exists():
         LLAMA.mkdir(parents=True)
         for command in (["init", "-q"], ["fetch", "-q", "--depth", "1", REPOSITORY, COMMIT], ["checkout", "-q", "FETCH_HEAD"]):
@@ -150,7 +194,8 @@ def most_memory(name):
 
 def speed(trial):
     results, memory = {name: {} for name in SERVERS}, {name: [] for name in SERVERS}
-    files = {path.name: same_weights(gguf(path), bits) for bits, path in FILES.items()}
+    llama = any(name.startswith("llama.cpp") for name in SERVERS)  # Otherwise, both read the same file.
+    files = {path.name: same_weights(gguf(path), bits) for bits, path in FILES.items() if llama}
     for number in range(1 if trial else ROUNDS):
         for name in list(SERVERS)[:: -1 if number % 2 else 1]:
             found, used = one_round(name, number)
@@ -179,12 +224,16 @@ def check_speed(found):
     # The model may end an answer itself. Its last token is the end, which has no text, so one piece can be missing.
     ended = sum(tokens < ANSWER and tokens - pieces in (0, 1) for tokens, pieces in answers)
 
-    return {"the files hold the original weights, rounded as their formats say": all(found["files_have_the_original_weights"].values()),
+    files = found["files_have_the_original_weights"]
+    llama = any(name.startswith("llama.cpp") for name in runs)  # Versions of our own server all read the same file.
+    return {**({"the files hold the original weights, rounded as their formats say": len(files) == len(FILES) and all(files.values())} if llama else {}),
             "all servers got the same number of tokens for every question": len({tuple(user["prompt_tokens"] for user in all_users) for all_users in users.values()}) == 1,
             f"every answer has {ANSWER} tokens in as many pieces, but the model ended {ended} of {len(answers)} itself, at most 1 in {EARLY}":
                 whole + ended == len(answers) and ended * EARLY <= len(answers),
             f"every long answer has {LONGEST_ANSWER} tokens": len(long) == 4 and all(answers == [LONGEST_ANSWER] * USERS[-1] for answers in long),
-            "every server read the instructions of new agents once, and of known ones not at all": known("new agents", 1) and known("known agents", 0)}  # fmt: skip
+            "every server read the instructions of new agents once, and of known ones not at all": known("new agents", 1) and known("known agents", 0),
+            **({f"no answers come over {100 * GAPS['before'] - 100:.0f}% slower than before": not slower_than_before(runs)}
+               if any(name.startswith("before") for name in runs) else {})}  # fmt: skip
 
 
 def measures(runs):
@@ -196,6 +245,13 @@ def measures(runs):
     return {name: (statistics.median(numbers), min(numbers), max(numbers)) for name, numbers in values.items()}
 
 
+def slower_than_before(runs):
+    """Every workload where our server now gives clearly fewer tokens per second than the old version."""
+    return [(workload, bits, measure) for bits in (8, 4) for workload in runs[f"ours, {bits} bits"]
+            for measure, (ours, _, _) in measures(runs[f"ours, {bits} bits"][workload]).items()
+            if "tokens/s" in measure and ours * GAPS["before"] < measures(runs[f"before, {bits} bits"][workload])[measure][0]]  # fmt: skip
+
+
 def show(found):
     runs, gaps = found["runs"], []
     for workload in runs["ours, 8 bits"]:
@@ -205,21 +261,24 @@ def show(found):
             known = [user["prompt_tokens_details"]["cached_tokens"] for one in runs[name][workload] for user in one]
             print(f"  {name:42}" + "".join(f"{f'{middle:.4g} ({low:.4g} to {high:.4g})':>30}" for middle, low, high in numbers.values())
                   + f"{f'{min(known)} to {max(known)}':>16}")  # fmt: skip
-            if name.startswith("llama.cpp"):
+            other, bits = name.split(", ", 1)
+            if other in GAPS:
                 for measure, (theirs, _, _) in numbers.items():
-                    ours = columns[f"ours, {name.split(', ')[1]}"][measure][0]
-                    gaps.append((f"{workload}, {name.removeprefix('llama.cpp, ')}: {measure}", ours, theirs, (ours > theirs) == ("tokens/s" in measure)))
+                    ours = columns[f"ours, {bits.split(', ')[0]}"][measure][0]
+                    gaps.append((f"{workload}, {bits}: {measure}", ours, theirs, (ours > theirs) == ("tokens/s" in measure)))
     print()
     for name, used in found["memory"].items():
         long = found["memory_long_answers"].get(name)
         peaks = max(m["peak"] for m in used), long and long["peak"]
         print(f"{name}: at most {peaks[0] / 1e9:.2f} GB of memory" + (f", {peaks[1] / 1e9:.2f} with {USERS[-1]} long answers" if long else ""))
-        if long and name.startswith("llama.cpp"):
-            ours = found["memory_long_answers"][name.replace("llama.cpp", "ours")]["peak"]
-            gaps.append((f"long answers, {name.removeprefix('llama.cpp, ')}: memory, GB", ours / 1e9, peaks[1] / 1e9, ours < peaks[1]))
-    print("\nEvery gap over 20%, as ours against llama.cpp:")
+        other, bits = name.split(", ", 1)
+        if long and other in GAPS:
+            ours = found["memory_long_answers"][f"ours, {bits}"]["peak"]
+            gaps.append((f"long answers, {bits}: memory, GB", ours / 1e9, peaks[1] / 1e9, ours < peaks[1]))
+    other = next(name.split(", ")[0] for name in runs if not name.startswith("ours"))
+    print(f"\nEvery gap over {100 * GAPS[other] - 100:.0f}%, as ours against {other}:")
     for text, ours, theirs, better in gaps:
-        if max(ours / theirs, theirs / ours) > 1.2:
+        if max(ours / theirs, theirs / ours) > GAPS[other]:
             print(f"  {'better' if better else 'WORSE '}  {text}  {ours:.3g} against {theirs:.3g}")
 
 
@@ -308,31 +367,54 @@ def same_weights(file, bits):
     return True
 
 
-def likelihoods(pieces, bits):
+def pieces_of(tokens):
+    return [tokens[start : start + PIECE] for start in range(0, PIECE * PIECES, PIECE)]
+
+
+def read_text():
+    """The text, and its tokens."""
+    from tokenizers import Tokenizer
+
+    with zipfile.ZipFile(TEXT) as archive:
+        text = archive.read("wikitext-2-raw/wiki.test.raw").decode()
+    return text, Tokenizer.from_file(str(ROOT / MODEL / "tokenizer.json")).encode(text, add_special_tokens=False).ids
+
+
+def likelihoods(pieces, bits, program="build/release/llm"):
     """How likely our program finds each token in the second half of the pieces. llama.cpp counts only those too."""
-    lines = subprocess.run(["build/release/llm", MODEL, "likelihood", "--bits", str(bits), "--threads", str(THREADS)], cwd=ROOT, check=True,
+    lines = subprocess.run([program, MODEL, "likelihood", "--bits", str(bits), "--threads", str(THREADS)], cwd=ROOT, check=True,
                            input="".join(" ".join(map(str, piece)) + "\n" for piece in pieces), capture_output=True, text=True).stdout  # fmt: skip
     values = np.array([[float(value) for value in line.split()] for line in lines.splitlines()])
     assert values.shape[0] == len(pieces) and values.shape[1] >= PIECE - 1
     return values[:, -(PIECE // 2 - 1) :]
 
 
+def perplexity_change():
+    """The perplexity of the old and the new version, and how sure the difference between them is."""
+    pieces, found = pieces_of(read_text()[1]), {}
+    for bits in (8, 4):
+        old, new = (likelihoods(pieces, bits, str(Path(SERVERS[f"{name}, {bits} bits"][0]).with_name("llm"))) for name in ("before", "ours"))
+        change = old - new
+        found[f"{bits} bits"] = {"tokens": change.size, "before": float(np.exp(-old.mean())), "ours": float(np.exp(-new.mean())),
+                                 "change": float(np.expm1(change.mean())), "standard_error": float(change.std() / math.sqrt(change.size))}  # fmt: skip
+        one = found[f"{bits} bits"]
+        print(f"perplexity with {bits} bits on {change.size:,} tokens: {one['before']:.3f} before, {one['ours']:.3f} now, "
+              f"{100 * one['change']:+.3f}% (+- {100 * one['standard_error']:.3f})", flush=True)  # fmt: skip
+    return found
+
+
 def quality():
-    with zipfile.ZipFile(TEXT) as archive:
-        text = archive.read("wikitext-2-raw/wiki.test.raw").decode()
+    text, tokens = read_text()
     raw = FOLDER / "wiki.test.raw"
     raw.write_text(text)
     # Both programs have to score the same tokens.
-    from tokenizers import Tokenizer
-
-    tokens = Tokenizer.from_file(str(ROOT / MODEL / "tokenizer.json")).encode(text, add_special_tokens=False).ids
     server = Running("llama.cpp, 4 bits")
     try:
         status, answer = request(server.port, "POST", "/tokenize", {"content": text})
         same = status == 200 and json.loads(answer)["tokens"] == tokens
     finally:
         server.stop()
-    pieces = [tokens[start : start + PIECE] for start in range(0, PIECE * PIECES, PIECE)]
+    pieces = pieces_of(tokens)
     found = {"tokens_scored": PIECES * (PIECE // 2 - 1), "perplexity": {}, "bytes": {}}
     for bits in (32, 8, 4):
         found["perplexity"][f"ours, {bits} bits"] = float(np.exp(-likelihoods(pieces, bits).mean()))
@@ -369,26 +451,31 @@ def main():
         found = json.loads(Path(sys.argv[sys.argv.index("--show") + 1]).read_text())
         show(found)
         sys.exit()
-    trial, kind = "--trial" in sys.argv, "quality" if "--quality" in sys.argv else "speed"
+    trial, kind = "--trial" in sys.argv, "quality" if "--quality" in sys.argv else "change" if "--before" in sys.argv else "speed"
     before = conditions()
     if not trial and output("git", "status", "--porcelain"):
         sys.exit("commit first, so the results belong to a known version")
     if not trial and (before["power"][:1] != ["2"] or before["boost_mode"] is None):
         sys.exit("the laptop is on battery, or Windows didn't say")
-    build()
+    old = kind == "change" and find_before(sys.argv[sys.argv.index("--before") + 1])
+    version = output("git", "rev-parse", "HEAD"), output("git", "status", "--porcelain")
+    build_before(old) if old else build()
     began = time.time()
+    text = {"perplexity": perplexity_change()} if old else {}
     found, checks = quality() if kind == "quality" else speed(trial)
+    found |= text
+    checks["our code stayed the same from the start to the end"] = version == (output("git", "rev-parse", "HEAD"), output("git", "status", "--porcelain"))
     checks["power supply, power plan and boost were the same before and after"] = conditions() == before
     print()
     for text, good in checks.items():
         print(f"{'pass' if good else 'FAIL'}  {text}")
     print(f"power: {' '.join(before['power'])}, boost mode {before['boost_mode']}  ({time.time() - began:.0f}s)")
     if not trial:
-        commit = output("git", "rev-parse", "HEAD")
+        commit = version[0]
         cpu = re.search(r"model name\s+: (.*)", Path("/proc/cpuinfo").read_text())[1]
         # Results that aren't a fair comparison only stay in the build folder, to find out why.
         path = (ROOT / "results" if all(checks.values()) else FOLDER) / f"{time.strftime('%Y-%m-%d-%H%M')}-compare-{kind}-{commit[:7]}.json"
-        path.write_text(json.dumps({"commit": commit, "llama.cpp": {"commit": COMMIT, "flags": FLAGS}, "commands": SERVERS, "cpu": cpu,
+        path.write_text(json.dumps({"commit": commit, **({"before": old} if old else {"llama.cpp": {"commit": COMMIT, "flags": FLAGS}}), "commands": SERVERS, "cpu": cpu,
                                     **before, **found}) + "\n")  # fmt: skip
         print(f"saved {path.relative_to(ROOT)}")
     sys.exit(not all(checks.values()))

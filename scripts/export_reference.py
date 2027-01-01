@@ -37,6 +37,7 @@ PART = 2048  # Longer prompts go through Hugging Face's model in parts of this s
 
 # Transformers computes these two parts in 32 bits even when the model is loaded in 64.
 NORM, ROTARY = modeling_qwen2.Qwen2RMSNorm.forward, modeling_qwen2.Qwen2RotaryEmbedding.forward
+ATTENTION = modeling_qwen2.ALL_ATTENTION_FUNCTIONS["sdpa"]
 
 
 def norm_64(self, x):
@@ -52,11 +53,18 @@ def rotary_64(self, x, position_ids):
     return angles.cos(), angles.sin()
 
 
+def attention_16(module, queries, keys, values, *rest, **options):
+    """What a cache of BF16 numbers does to the keys and values, even to those of the current tokens."""
+    keys, values = (x.to(torch.bfloat16).to(x.dtype) for x in (keys, values))
+    return ATTENTION(module, queries, keys, values, *rest, **options)
+
+
 def load(folder, bits):
     """Loads a model for 32-bit or 64-bit math. Only one kind can be in use at a time."""
     wide = bits == 64
     modeling_qwen2.Qwen2RMSNorm.forward = norm_64 if wide else NORM
     modeling_qwen2.Qwen2RotaryEmbedding.forward = rotary_64 if wide else ROTARY
+    modeling_qwen2.ALL_ATTENTION_FUNCTIONS.register("sdpa", ATTENTION)
     dtype = torch.float64 if wide else torch.float32
     model = Qwen2ForCausalLM.from_pretrained(folder, dtype=dtype, attn_implementation="sdpa")
     assert all(p.dtype == dtype for p in model.parameters())
@@ -157,7 +165,7 @@ def round_to_4_bits(x):
 @torch.no_grad()
 def use_rounded_weights(model, bits):
     """Rounds every matrix, and also what it's multiplied with, inside Hugging Face's own model. With 4 bits, the
-    table of words, which also scores them, keeps 8. The inputs always have 8."""
+    table of words, which also scores them, keeps 8. The inputs always have 8, and the cache has 16."""
     for name, weight in model.named_parameters():  # The table comes up once, although two parts of the model use it.
         if weight.ndim == 2:
             change = round_to_4_bits if bits == 4 and name != "model.embed_tokens.weight" else round_to_8_bits
@@ -167,6 +175,7 @@ def use_rounded_weights(model, bits):
     for module in model.modules():
         if isinstance(module, torch.nn.Linear):
             module.register_forward_pre_hook(lambda _, inputs: (round_to_8_bits(inputs[0]),))
+    modeling_qwen2.ALL_ATTENTION_FUNCTIONS.register("sdpa", attention_16)  # Until the next call of load().
     return model
 
 

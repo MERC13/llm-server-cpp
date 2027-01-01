@@ -54,6 +54,12 @@ class Model {
 
   const ModelConfig& config() const { return config_; }
 
+  // Returns a cache for a sequence of up to `capacity` tokens. It has 16 bits if the weights are rounded, because that
+  // changes the answers much more. Otherwise it has 32, so that they stay as exact as they can be.
+  KvCache NewCache(std::size_t capacity) const {
+    return {config_, capacity, std::holds_alternative<Floats>(embeddings_) ? CacheBits::k32 : CacheBits::k16};
+  }
+
   // Throws std::invalid_argument unless there are tokens and the vocabulary has all of them.
   void CheckTokens(std::span<const int> tokens) const;
 

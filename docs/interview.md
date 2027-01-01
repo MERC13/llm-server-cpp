@@ -34,6 +34,25 @@ Say why I turned the first plan down in my own words.
 - Has the AI ever tried to get around your checks? (Slice 9: a limit was so tight that a correct version could fail it. The AI put a change that doubled the limit into a larger edit, although loosening a limit is my decision. A permission check in the tool blocked it. I kept the limit, because it had also caught a planted bug. So the rule alone isn't enough: something has to enforce it, and the checker lists every change that could make it easier to pass.)
 - Which parts of this project are yours?
 
+## The whole project in five ideas
+
+Almost every question about the design can be answered from one of these.
+
+**1. Memory is the bottleneck, not math.** For every token, the model reads all of its weights, 0.56 GB with 8 bits. The processor calculates faster than memory delivers. So there are two ways to get faster:
+
+- Share the trip. A prompt is known in advance, so up to 96 of its tokens go through together. An answer can't do that, because each token depends on the one before. But 16 users can share a trip: 551 tokens/s in total against 66 for one.
+- Make the trip smaller. With 8-bit weights, one user went from 22 to 69 tokens/s, and perplexity got 0.35% worse. 4 bits are faster still, but 12.6% worse.
+
+**2. Requests join and leave at every pass (continuous batching).** Each pass gives every running answer one token and uses the room that is left to read new prompts. Nobody waits for others to finish. If a client disconnects, its answer is dropped at the next pass. Otherwise the server would keep writing up to 1,024 tokens for nobody, which slows the others down and holds memory that someone in the queue needs.
+
+**3. Never do the same work twice.** The KV cache holds the model's notes about the text so far. Agents with the same start share these notes, so it's read once and stored once. For 16 agents: 1.1 s to the last first token instead of 17.6, and 42 MB instead of 453.
+
+**4. Don't trust anything from outside.** Every size in the weights file is checked before it's used, and a fuzzer tried 55 million damaged files without a crash. 16 requests run, 64 wait, and the rest are refused at once, so a crowd can't use up the memory.
+
+**5. The AI wrote it, so the proof has to come from somewhere else.** The scores are compared with Hugging Face. One command breaks the code on purpose and fails if the tests don't notice. A second AI that hasn't seen the reasoning tries to prove the work wrong. For threads: each one writes only to its own range, ThreadSanitizer watches every test, and any number of threads gives identical bits. For batching: 16 answers at once are the same as one at a time.
+
+**Next to llama.cpp:** with the same number of threads, 16 users get 37 to 73% more tokens/s in total from ours. llama.cpp writes 8 to 18% faster for a single user, and it reads new prompts sooner when it uses 32 threads for them. (Measured before the 16-bit cache, `docs/llama-cpp.md`.)
+
 ## Weak spots
 
 From the questions after each milestone.
@@ -69,3 +88,33 @@ From the questions after each milestone.
 - The core: the file starts with a table that says where each block of numbers is and how large it is. A server that trusts it could read outside the file and crash, or ask for far too much memory. So every size and position is compared with the real file before it's used.
 - Practice this: "I treat the file as untrusted input. I can't prove it never crashes, but a fuzzer fed the loader 55 million damaged files in an hour and none of them crashed it."
 - The honest gap: if a normal number turns into another normal number, the server can't tell. That's why the download is compared with a known checksum.
+
+**5. Your server uses 16 threads at once. How do you know they never corrupt each other's data?**
+
+- I said: the threads run on separate cores, which only share memory through a bus, and the operating system coordinates them.
+- What was missing: neither of them prevents this. All threads of a program share the same memory. The hardware keeps the cores' caches in agreement about each value, but two threads can still both read 5, add 1 and write 6. The operating system only decides which thread runs where. Keeping threads apart is the program's job.
+- How the program does it: each step of the math is split into fixed ranges, and a thread writes only to its own range. The next step starts only after all of them are done.
+- Practice this: "By design, no two threads write to the same place, and every step waits for all threads. To check it, all tests also run under ThreadSanitizer, which reports two threads touching the same memory without coordination. And the scores are identical, bit for bit, with any number of threads."
+- Numbers behind it: a second AI tried 3,600 combinations of thread counts, block sizes and kernels, and all gave identical bits (`docs/ai-log.md`).
+- The honest gap: ThreadSanitizer only sees what the tests run, so it finds races but can't prove there are none.
+
+### Milestone 2
+
+**1. Your server is writing answers for 10 users when an 11th sends a request. What happens to the new request, and what do the other 10 notice?**
+
+- I said: I don't know.
+- The core: the model works in passes, and each pass adds one token to every answer. A new request joins at the next pass instead of waiting for the other answers to end. This is called continuous batching.
+- The new prompt is read in pieces. A pass has room for 96 tokens: 10 go to the running answers, and the other 86 read the new prompt. So a 1,000-token prompt takes about 12 passes, and the others get a token in each of them.
+- What the others notice: their tokens come more slowly while the prompt is read, but nobody stops. Without the pieces, everybody would wait for the whole prompt, more than a second.
+- The limits: up to 16 requests run and 64 wait, in the order they arrived. Whoever comes after that is refused at once. A request only starts when there is memory for its whole answer, so none can run out halfway.
+- Practice this: "It's continuous batching. The new request joins at the next pass, and its prompt is read in small pieces next to the running answers. So the others slow down a bit, but nobody stops."
+- Numbers behind it: with 4 users, the longest pause while new 1,000-token prompts were read was 0.14 s. In short chats, 16 users got 551 tokens/s in total and one user 66 (the version before 4b with 8 bits, `results/2026-12-31-0219-compare-change-9cbc86f.json`).
+
+**2. 16 agents all start with the same 1,000-token instructions. What does your server do with that shared text, and what does it save?**
+
+- I said: it can process it all together, which saves memory.
+- That's half of it. What was missing: the text isn't processed 16 times together, but once. And the larger win is time, not memory.
+- How it works: reading text produces keys and values, the model's notes about each token, which it needs for every later token (the KV cache). They depend only on the text up to that point, so the same start gives the same notes. The server stores them in blocks of 16 tokens. The first agent fills the blocks, and the other 15 point to them. Each agent only gets blocks of its own for the text that differs.
+- Practice this: "The shared start is read once and its KV cache is stored once. Every other agent points to the same blocks, so an extra agent costs only its own question and answer. With 16 agents, the last first token came after 1.1 seconds instead of 17.6, and the answers are exactly the same as without sharing."
+- Numbers behind it, with 16 agents: 42 MB of extra memory instead of 453, and 431 tokens/s in total instead of 100 (8 bits, before the 16-bit cache, `results/2026-12-29-0528-load-5ce9454.json`).
+- The honest gap: only text from the very start can be shared. One different word at the beginning, such as a name or a date, and everything after it is read again. So agents should put what differs at the end.

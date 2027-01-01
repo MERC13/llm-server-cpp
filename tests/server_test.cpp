@@ -705,7 +705,9 @@ TEST(ServerProgram, RunsUntilItIsToldToStop) {
     EXPECT_EQ(error.str(), "");
   }
   const std::lock_guard lock(options_mutex);
-  const std::set<std::pair<int, int>> fixed = {{M_MMAP_THRESHOLD, 262144}, {M_TRIM_THRESHOLD, 262144}, {M_ARENA_MAX, 1}};
+  // The first one is less than the 196,608 bytes of a block of the real model's cache with 16 bits, so that a block that
+  // is freed goes back to the system.
+  const std::set<std::pair<int, int>> fixed = {{M_MMAP_THRESHOLD, 131072}, {M_TRIM_THRESHOLD, 262144}, {M_ARENA_MAX, 1}};
   EXPECT_EQ(memory_options, fixed);
 }
 

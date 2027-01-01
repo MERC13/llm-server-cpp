@@ -50,9 +50,14 @@ To run one part: `cmake --preset debug` once, then `cmake --build --preset debug
 3. **Quantization.** 8-bit, then 4-bit, with SIMD.
    Done when the scalar and SIMD versions agree and we have measured speed, memory and perplexity on a fixed text sample.
 4. **Comparison with llama.cpp.** Same model, precision, thread count and machine. Report tokens/s, time to first token, p50 and p99 latency, and peak memory. Also report bits per weight and perplexity for both, because two "8-bit" or "4-bit" formats can differ, and record llama.cpp's commit and build flags. Its server caches prompts by default, so set caching the same way on both sides. Profile my server, explain the biggest gaps, and make one improvement with before and after numbers.
-5. **Speculative decoding.** Guess the next few tokens by finding earlier text that matches, then check all the guesses in one pass.
+   The profile comes after milestone 6.
+5. **Docker and AWS.** A Docker image that runs the server anywhere with the right processor, and Terraform files that create and remove everything it needs on AWS with one command.
+   Done when the image passes the same checks of the real server as the program itself, the server answers over the internet on an AWS machine, we have measured its speed there, nothing is left on AWS after removing it, and the cost is written down.
+6. **Kubernetes and a router.** Several copies of the server on my laptop, and a router that sends agents with the same prompt to the copy that already has it in memory.
+   Done when answers are the same as from one server, we have measured the first token against a router that chooses at random, and a load test shows what users notice when one copy is killed.
+7. **Speculative decoding.** Guess the next few tokens by finding earlier text that matches, then check all the guesses in one pass.
    Done when greedy output is identical with it on and off, and we have measured speed on prompts where it should help and prompts where it shouldn't, next to llama.cpp's `ngram-simple` mode.
-6. **Optional, only when I ask.** One of these: a CUDA version checked against the CPU version, or running part of SmolVLA in the LIBERO simulator to measure how latency affects task success.
+8. **Optional, only when I ask.** One of these: a CUDA version checked against the CPU version, or running part of SmolVLA in the LIBERO simulator to measure how latency affects task success.
 
 ## Limits
 
@@ -70,7 +75,7 @@ To run one part: `cmake --preset debug` once, then `cmake --build --preset debug
 ## Working together
 
 - Keep replies short.
-- When a slice passes every check, merge it into `main` and push it to the private GitHub repo without asking. Put the results in the merge message.
-- Ask before using sudo, spending money, making the repo public or publishing anything else.
+- When a slice passes every check, merge it into `main` and push it to the GitHub repo without asking. The repo is public, so never commit keys, passwords, email addresses or anything else that could be misused. Put the results in the merge message.
+- Ask before using sudo, spending money or publishing anything besides this repo.
 - Keep `docs/progress.md` up to date with what's done, what's next, and the decisions I made and why.
 - After each milestone, ask me 5 questions an interviewer would ask about its design and results, one at a time, and record my weak spots in `docs/interview.md`.

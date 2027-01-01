@@ -63,7 +63,11 @@ void Softmax(std::span<float> x);
 // Scales x to a root mean square of about 1, then multiplies by the learned weights.
 void RmsNorm(std::span<const float> weight, float epsilon, std::span<const float> x, std::span<float> out);
 
-// Converts little-endian BF16, which is the upper half of a 32-bit float.
+// BF16 is the upper half of a 32-bit float. It has the same range, but keeps 8 binary digits instead of 24.
+using Bf16s = std::vector<std::uint16_t, CacheAligned<std::uint16_t>>;
+// Converts little-endian BF16.
 void WidenBf16(std::span<const std::byte> bf16, std::span<float> out);
+// Rounds to the nearest BF16 number, or to the even one of two that are equally near. NaN stays NaN.
+void NarrowToBf16(std::span<const float> numbers, std::span<std::uint16_t> bf16);
 
 }  // namespace llm

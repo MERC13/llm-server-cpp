@@ -15,7 +15,30 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 7. Shared prompts | 2 | 28 broken versions | 11 | 4 |
 | 8. 8-bit weights | 1 | 16 broken versions | 5 | 1 |
 | 9. 4-bit weights | 0 | 2 broken versions | 5 | 0 |
-| 10. Comparison with llama.cpp | 2 | 0 | 8 | 0 |
+| 10. Comparison with llama.cpp | 0 | 0 | 8 | 0 |
+| 11. A 16-bit cache | 1, and 2 by measuring the real server | 0 | 7 | 0 |
+
+## 11. A 16-bit cache (2027-01-01)
+
+**Goal:** halve the memory for the text so far (the KV cache), so that each extra agent costs less.
+
+**I decided:** store the cache in 16-bit numbers. The alternative was 32 threads for long prompts. I agreed to the targets.
+**Claude decided:** the format is bfloat16, the upper half of a 32-bit number. With 32-bit weights the cache keeps 32 bits, so that the comparison with Hugging Face stays as strict.
+
+**Result:** 12 KB per token instead of 24. With 4 bits and 16 long answers the server needs 0.68 GB instead of 0.90, and tokens per second are between 0.2% lower and 15% higher than before: `results/2027-01-01-0425-compare-change-01c7394.json`. Perplexity changed by 0.02% on 38,250 tokens. On the shorter text that the target was set for, 8 bits missed it in the better direction: 0.12% instead of at most 0.1%. `scripts/check.py` passed with 245 of 245 tests with each sanitizer, 99 of 99 broken versions caught and 99 of 99 targets met with the real model.
+
+**What went wrong, and what caught it:**
+
+1. Claude first chose the other 16-bit format, half floats. Numbers over 65,504 become infinite there, and an existing test for damaged weights failed. Claude changed the format, not the test.
+2. Smaller blocks fell below the size from which the server gives memory straight back to the system, so a full cache kept growing, to 1.22 GB. The check that fills the real server with text caught it. All 244 tests and the reviewer had missed it.
+3. Short chats got 14 to 17% slower. Every thread asked for a bit of memory in every layer, and in the server all threads share one place to get it from. The speed test against the old version showed it. Now every thread keeps its memory, and a new test fails if one asks for more while it computes. The old version had a smaller form of the same problem, which is part of why the new one is faster.
+4. That speed test listed about 60 slower results and still ended with "pass". It now fails if tokens per second drop by more than 3%.
+
+**Found by a reviewer that hadn't seen the reasoning:** no wrong answers, but seven weak points. The important ones: no unit test shared memory between agents in the new format, and a version that copied it instead passed all 206 tests. Those tests now run in both formats. A mistyped version name made the speed test measure llama.cpp instead of the old version. No script checked the perplexity target. Three documents still gave the old memory numbers.
+
+**Lost time:** the speed test waited three hours for a quiet laptop. Another program of mine pauses only while others are busy, and the waiting script wasn't. It now keeps three threads busy until that program pauses.
+
+**Still weak:** one accuracy check with 8 bits passes with almost no room, 0.00144 with a limit of 0.0015. llama.cpp wasn't measured again.
 
 ## 10. Comparison with llama.cpp (2026-12-30)
 

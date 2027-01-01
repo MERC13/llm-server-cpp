@@ -258,8 +258,8 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
   for (std::size_t n = 0; n < tokens * config_.kv_heads; ++n) {
     const Place& place = places[n / config_.kv_heads];
     const std::size_t head = n % config_.kv_heads;
-    std::ranges::copy(std::span(scratch.keys).subspan(n * size, size), place.cache->Keys(layer, head, place.position).begin());
-    std::ranges::copy(std::span(scratch.values).subspan(n * size, size), place.cache->Values(layer, head, place.position).begin());
+    place.cache->SetKeys(layer, head, place.position, std::span(scratch.keys).subspan(n * size, size));
+    place.cache->SetValues(layer, head, place.position, std::span(scratch.values).subspan(n * size, size));
   }
 
   // Several query heads share each key and value head, so they use each block of them together.
@@ -268,7 +268,11 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
   Floats& mixed = scratch.mixed;
   mixed.assign(tokens * hidden, 0.0f);
   compute.workers.ForEach(tokens * config_.heads, [&](std::size_t first, std::size_t last) {
-    std::vector<float> scores;
+    // Every thread keeps these lists. The server's threads share one place to get memory from, so asking for some in
+    // every layer makes them wait for each other, which took up to 17% of the time of a short answer.
+    thread_local std::vector<float> scores;
+    thread_local Floats space;
+    space.resize(KvBlock::kTokens * size);
     for (std::size_t item = first; item < last;) {
       const std::size_t together = std::min(last - item, sharing - item % sharing);
       const Place& place = places[item / config_.heads];
@@ -278,22 +282,26 @@ void Model::Attention(std::size_t layer, std::span<const Place> places, const Co
       scores.resize(together * length);
       const std::span<const float> queries = std::span(scratch.queries).subspan(item * size, together * size);
       for (std::size_t start = 0; start < length; start += KvBlock::kTokens) {
+        const std::size_t count = std::min(KvBlock::kTokens, length - start);
         llm::Multiply(compute.kernel,
-                      {.matrix = place.cache->Keys(layer, head, start),
+                      {.matrix = place.cache->Keys(layer, head, start, count, space),
                        .inputs = queries,
                        .outputs = std::span(scores).subspan(start),
                        .columns = size,
                        .output_step = length},
-                      0, std::min(KvBlock::kTokens, length - start));
+                      0, count);
       }
       for (float& score : scores) score *= scale;
       for (std::size_t n = 0; n < together; ++n) Softmax(std::span(scores).subspan(n * length, length));
-      for (std::size_t p = 0; p < length; ++p) {
-        const float* value = place.cache->Values(layer, head, p).data();
-        for (std::size_t n = 0; n < together; ++n) {
-          float* out = &mixed[(item + n) * size];
-          const float score = scores[n * length + p];
-          for (std::size_t i = 0; i < size; ++i) out[i] += score * value[i];
+      for (std::size_t start = 0; start < length; start += KvBlock::kTokens) {
+        const std::size_t count = std::min(KvBlock::kTokens, length - start);
+        const float* value = place.cache->Values(layer, head, start, count, space).data();
+        for (std::size_t p = start; p < start + count; ++p, value += size) {
+          for (std::size_t n = 0; n < together; ++n) {
+            float* out = &mixed[(item + n) * size];
+            const float score = scores[n * length + p];
+            for (std::size_t i = 0; i < size; ++i) out[i] += score * value[i];
+          }
         }
       }
       item += together;
@@ -331,7 +339,7 @@ std::vector<std::vector<double>> LogLikelihoods(const Model& model, const std::v
   std::vector<KvCache> caches;
   for (const std::vector<int>& text : texts) {
     model.CheckTokens(text);
-    caches.emplace_back(model.config(), text.size());
+    caches.push_back(model.NewCache(text.size()));
   }
   std::vector<std::vector<double>> likelihoods(texts.size());
   std::vector<float> scores;
@@ -370,7 +378,7 @@ int Likeliest(std::span<const float> scores) {
 void Generate(const Model& model, std::span<const int> prompt, std::size_t count, const Compute& compute,
               const std::function<bool(int token, std::span<const float> scores)>& on_token) {
   CheckLength(model.config(), prompt.size(), count);
-  KvCache cache(model.config(), prompt.size() + count);
+  KvCache cache = model.NewCache(prompt.size() + count);
   int token{};
   std::span<const int> next = prompt;
   for (std::size_t n = 0; n < count; ++n) {

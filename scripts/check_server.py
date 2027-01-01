@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODEL = ROOT / "models/qwen2.5-0.5b-instruct"
 COUNT = 32  # Tokens for each answer.
 BITS = sys.argv[sys.argv.index("--bits") + 1] if "--bits" in sys.argv else "8"  # In each weight. The server's default is 8.
-MAX_MEMORY = {"4": 1.4e9, "8": 1.7e9, "32": 3e9}[BITS]
+MAX_MEMORY = {"4": 1.0e9, "8": 1.2e9, "32": 3e9}[BITS]  # With a cache of 32-bit numbers, the first two need 1.34 and 1.52.
 MIN_CHARACTERS = 5_000_000  # Less text than this means that some of it wasn't found.
 PIECE = 30_000  # Characters in one request, which is close to the most bytes if each one takes four.
 REPEATS = 3  # The fastest of these counts, because other programs can only slow one down.
@@ -38,10 +38,11 @@ PATIENCE = 15  # Seconds until a client in the crowd gives up, so that a blocked
 MAX_WAIT = 1.0  # Seconds until a short question gets its first token, right behind a prompt that takes over 10.
 MAX_PAUSE = 0.5  # Seconds that an answer may stop for a long new prompt. Reading that alone takes about 1.8.
 MAX_LAST, MAX_KNOWN = 5.0, 0.5  # Seconds until the last of many new agents has a token, and until a known one has.
-# For all of them when the last one has its first token. Without sharing it was 83 MB, although their prompts need
-# 400, because the first answers are done before the last prompt is read. load_test.py uses longer answers.
-MAX_AGENTS_MEMORY = 60e6
-FULL_STEP, FULL_STEPS = 10e6, 16  # Memory is full when 4 more long chats take less than this. It fits about 35 of them.
+# For all of them when the last one has its first token. With 32-bit numbers in the cache it was 52 MB, and 83 without
+# sharing. Their prompts would need 400 then, but the first answers are done before the last prompt is read.
+# load_test.py uses longer answers.
+MAX_AGENTS_MEMORY = {"4": 40e6, "8": 40e6, "32": 60e6}[BITS]
+FULL_STEP, FULL_STEPS = 5e6, 16  # Memory is full when 4 more long chats take less than this. It fits about 35 of them.
 MAX_SLOWDOWN = 1.3  # For reading a prompt. With the plain kernel instead of the AVX-512 one it would be over 50.
 STDLIB = Path(json.__file__).parent.parent
 LICENSE = Path("/usr/share/common-licenses/Apache-2.0")

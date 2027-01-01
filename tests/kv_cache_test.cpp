@@ -10,6 +10,7 @@
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <variant>
 #include <vector>
 
 #include "model/block_store.h"
@@ -43,18 +44,24 @@ float Mark(std::span<const int> text, std::size_t position) {
   return static_cast<float>(hash % 1'000'003);
 }
 
+// The first number in the keys of one token, where the text's mark goes.
+float FirstKey(const llm::KvCache& cache, std::size_t position) {
+  std::vector<float> space(Config().head_size);
+  return cache.Keys(1, 1, position, 1, space)[0];
+}
+
 // Stands in for the model: adds up to `count` tokens of the text that the cache doesn't have yet.
 void Read(std::span<const int> text, std::size_t count, llm::KvCache& cache) {
   for (std::size_t n = 0; n < count && cache.length() < text.size(); ++n) {
     const std::size_t position = cache.Append(1);
-    cache.Keys(1, 1, position)[0] = Mark(text, position);
+    cache.SetKeys(1, 1, position, std::vector<float>(Config().head_size, Mark(text, position)));
   }
 }
 
 // Whether every token in the cache has the number that belongs to its text.
 bool IsRight(std::span<const int> text, llm::KvCache& cache) {
   for (std::size_t position = 0; position < cache.length(); ++position) {
-    if (cache.Keys(1, 1, position)[0] != Mark(text, position)) return false;
+    if (FirstKey(cache, position) != Mark(text, position)) return false;
   }
   return true;
 }
@@ -77,10 +84,13 @@ std::size_t Known(llm::BlockStore& store, const std::vector<int>& text) {
 // Memory for each extra agent is what this server is about.
 TEST(KvCache, TakesMemoryBlockByBlock) {
   llm::KvCache cache(Config(), 64);
+  std::vector<float> space;  // With 32 bits, the cache needs none.
+  const auto key = [&] { return cache.Keys(1, 0, 0, 1, space).data(); };
+  const auto value = [&] { return cache.Values(1, 0, 0, 1, space).data(); };
   EXPECT_EQ(cache.blocks().size(), 0u);
   cache.Append(1);
   EXPECT_EQ(cache.blocks().size(), 1u);
-  const float *key = cache.Keys(1, 0, 0).data(), *value = cache.Values(1, 0, 0).data();
+  const float *first_key = key(), *first_value = value();
   cache.Append(kSize - 1);
   EXPECT_EQ(cache.blocks().size(), 1u);
   cache.Append(1);
@@ -89,12 +99,38 @@ TEST(KvCache, TakesMemoryBlockByBlock) {
   EXPECT_EQ(cache.blocks().size(), 64 / kSize);
   EXPECT_EQ(cache.length(), 64u);
   for (const auto& block : cache.blocks()) {
-    EXPECT_EQ(block->numbers.size(), kSize * Config().layers * 2 * Config().kv_size());
-    EXPECT_EQ(block->numbers.capacity(), block->numbers.size());
+    const auto& numbers = std::get<llm::Floats>(block->numbers);
+    EXPECT_EQ(numbers.size(), kSize * Config().layers * 2 * Config().kv_size());
+    EXPECT_EQ(numbers.capacity(), numbers.size());
   }
   // The numbers that are there never move.
-  EXPECT_EQ(cache.Keys(1, 0, 0).data(), key);
-  EXPECT_EQ(cache.Values(1, 0, 0).data(), value);
+  EXPECT_EQ(key(), first_key);
+  EXPECT_EQ(value(), first_value);
+}
+
+TEST(KvCache, NeedsHalfTheMemoryWith16Bits) {
+  llm::KvCache cache(Config(), 64, llm::CacheBits::k16);
+  cache.Append(kSize + 1);
+  EXPECT_EQ(cache.blocks().size(), 2u);
+  for (const auto& block : cache.blocks()) {
+    const auto& numbers = std::get<llm::Bf16s>(block->numbers);
+    EXPECT_EQ(numbers.size() * sizeof(numbers[0]), kSize * Config().layers * 2 * Config().kv_size() * sizeof(float) / 2);
+    EXPECT_EQ(numbers.capacity(), numbers.size());
+  }
+}
+
+TEST(KvCache, RoundsTo16BitsOnlyIfItShould) {
+  const std::vector<float> numbers(Config().head_size, 1.0f + 0x1p-20f), rounded(Config().head_size, 1.0f);
+  for (const llm::CacheBits bits : {llm::CacheBits::k32, llm::CacheBits::k16}) {
+    llm::KvCache cache(Config(), 64, bits);
+    cache.Append(1);
+    cache.SetKeys(0, 0, 0, numbers);
+    cache.SetValues(0, 0, 0, numbers);
+    std::vector<float> space(Config().head_size);
+    const std::vector<float>& expected = bits == llm::CacheBits::k32 ? numbers : rounded;
+    EXPECT_TRUE(std::ranges::equal(cache.Keys(0, 0, 0, 1, space), expected));
+    EXPECT_TRUE(std::ranges::equal(cache.Values(0, 0, 0, 1, space), expected));
+  }
 }
 
 TEST(KvCache, HasALimitForSharedBlocksToo) {
@@ -112,24 +148,39 @@ TEST(KvCache, HasALimitForSharedBlocksToo) {
 }
 
 TEST(KvCache, HasASeparatePlaceForEveryNumber) {
-  const std::size_t length = Config().max_tokens - 5;
-  llm::KvCache cache(Config(), length);
-  cache.Append(length);
-  const auto for_each = [&](const auto& use) {
-    float number = 0.0f;  // Up to about 260,000, which is exact in 32 bits.
-    for (std::size_t layer = 0; layer < Config().layers; ++layer) {
-      for (std::size_t n = 0; n < length * Config().kv_heads; ++n) {
-        const std::size_t head = n % Config().kv_heads, position = n / Config().kv_heads;
-        for (const std::span<float> all : {cache.Keys(layer, head, position), cache.Values(layer, head, position)}) {
-          // Up to the end of the block, so that one head's part of a block can be used as a matrix.
-          EXPECT_EQ(all.size(), (kSize - position % kSize) * Config().head_size);
-          for (float& place : all.first(Config().head_size)) use(place, ++number);
+  const std::size_t length = Config().max_tokens - 5, size = Config().head_size;
+  std::vector<float> token(size), space(kSize * size);
+  for (const llm::CacheBits bits : {llm::CacheBits::k32, llm::CacheBits::k16}) {
+    llm::KvCache cache(Config(), length, bits);
+    cache.Append(length);
+    // There are about 260,000 places, but 16 bits are only exact up to 256. So each place gets three numbers, one
+    // after the other, and no other place gets the same three.
+    for (const std::size_t divisor : {1, 256, 256 * 256}) {
+      const auto number = [&](std::size_t part, std::size_t position, std::size_t i) {
+        return static_cast<float>(((part * length + position) * size + i) / divisor % 256);
+      };
+      const auto for_each_part = [&](const auto& use) {
+        for (std::size_t n = 0; n < 2 * Config().layers * Config().kv_heads; ++n) use(n, n / 2 / Config().kv_heads, n / 2 % Config().kv_heads);
+      };
+      for_each_part([&](std::size_t part, std::size_t layer, std::size_t head) {
+        for (std::size_t position = 0; position < length; ++position) {
+          for (std::size_t i = 0; i < size; ++i) token[i] = number(part, position, i);
+          if (part % 2 == 0) cache.SetKeys(layer, head, position, token);
+          else cache.SetValues(layer, head, position, token);
         }
-      }
+      });
+      for_each_part([&](std::size_t part, std::size_t layer, std::size_t head) {
+        // One head's part of a block can be used as a matrix, from any token to any other.
+        for (std::size_t first = part % 3, count; first < length; first += count) {
+          count = std::min(kSize - first % kSize, length - first);
+          const std::span<const float> all = part % 2 == 0 ? cache.Keys(layer, head, first, count, space)
+                                                           : cache.Values(layer, head, first, count, space);
+          ASSERT_EQ(all.size(), count * size);
+          for (std::size_t i = 0; i < all.size(); ++i) ASSERT_EQ(all[i], number(part, first + i / size, i % size));
+        }
+      });
     }
-  };
-  for_each([](float& place, float number) { place = number; });
-  for_each([](const float& place, float number) { EXPECT_EQ(place, number); });
+  }
 }
 
 TEST(BlockStore, FindsAsMuchAsItKnows) {

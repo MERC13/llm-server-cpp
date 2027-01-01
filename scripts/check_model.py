@@ -97,12 +97,12 @@ def compare_text():
     return results
 
 
-def cache_ratio(folder):
-    """Runs prompts of growing length on a model with tiny weights and a large cache.
+def cache_ratios(folder):
+    """Runs prompts of growing length on a model with tiny weights and a large cache, in every format.
 
     On the real model, loading needs more memory than the cache of any prompt we test, which hides it.
     """
-    # The cache has the same shape as in the real model: 24 KiB for each token.
+    # The cache has the same shape as in the real model: 24 KiB for each token with 32 bits, and 12 with 16.
     layers, heads, size, vocabulary, mlp = 24, 2, 64, 8, 4
     hidden = heads * size
     shapes = {"model.embed_tokens.weight": [vocabulary, hidden], "model.norm.weight": [hidden]}
@@ -129,9 +129,12 @@ def cache_ratio(folder):
     (folder / "config.json").write_text(json.dumps(config))
 
     lengths = [3000, 4000, 5000]  # Two tokens for each, because the cache grows with the second.
-    base = generate([[1]], 2, model=folder)[2]
-    peak = generate([[1] * length for length in lengths], 2, model=folder)[2]
-    return (peak - base) / (lengths[-1] * layers * 2 * hidden * 4)
+    ratios = {}
+    for bits, size_of_number in {"32": 4, "8": 2, "4": 2}.items():
+        base = generate([[1]], 2, "--bits", bits, model=folder)[2]
+        peak = generate([[1] * length for length in lengths], 2, "--bits", bits, model=folder)[2]
+        ratios[bits] = (peak - base) / (lengths[-1] * layers * 2 * hidden * size_of_number)
+    return ratios
 
 
 def main():
@@ -159,10 +162,11 @@ def main():
     ok &= good
     print(f"{'pass' if good else 'FAIL'}  peak memory {memory / 1e9:.2f} GB")
     with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
-        ratio = cache_ratio(Path(folder))
-    good = MIN_CACHE_RATIO < ratio < MAX_CACHE_RATIO
-    ok &= good
-    print(f"{'pass' if good else 'FAIL'}  long prompts in a row use {ratio:.2f}x the memory that the longest one needs")
+        ratios = cache_ratios(Path(folder))
+    for bits, ratio in ratios.items():
+        good = MIN_CACHE_RATIO < ratio < MAX_CACHE_RATIO
+        ok &= good
+        print(f"{'pass' if good else 'FAIL'}  {bits} bits: long prompts in a row use {ratio:.2f}x the memory that the longest one needs")
     results = []
     for bits in MAX_WEIGHTS_MEMORY:
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:

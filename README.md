@@ -29,6 +29,8 @@ Requests that start with the same text share the memory for it, and only the fir
 
 While loading, the server rounds the weights to 8 bits, and every 32 neighbours share a scale. Each token then reads 3.5 times less memory, which is what limits the speed for a single user. `--bits 4` goes further: it's faster still, but noticeably less accurate. `--bits 32` keeps the original precision.
 
+With 8-bit and 4-bit weights, the memory for the text so far (the KV cache) holds 16-bit numbers (bfloat16), 12 KB per token instead of 24. On 38,250 tokens of Wikipedia, perplexity changed by 0.02%, which is less than the uncertainty of the measurement.
+
 It always picks the likeliest token. Options it doesn't support, such as `tools` or a `temperature` above 0, give an error instead of being ignored.
 
 ## What sharing does
@@ -42,7 +44,7 @@ It always picks the likeliest token. Options it doesn't support, such as `tools`
 | Extra memory once all 16 prompts are read | 42 MB | 453 MB |
 | First token for one agent whose instructions are already in memory | 0.04 s | 0.76 s |
 
-Medians of 5 runs, except for the memory, which was measured once. All answers were the same with sharing on and off. Raw results: [results/2026-12-29-0528-load-5ce9454.json](results/2026-12-29-0528-load-5ce9454.json).
+Medians of 5 runs, except for the memory, which was measured once. All answers were the same with sharing on and off. Both sides were measured with the older 32-bit cache, which took twice the memory per token. Raw results: [results/2026-12-29-0528-load-5ce9454.json](results/2026-12-29-0528-load-5ce9454.json).
 
 ## What smaller weights do
 
@@ -70,6 +72,8 @@ The same model, laptop, questions and cache size, with the processor's boost off
 | The last of 16 new agents, first token | 2.00 s | 1.82 s | **1.34 s** |
 | Most memory, 16 agents with long answers | 0.90 GB | 0.89 GB | |
 | Perplexity, compared with 32 bits | +14.4% | +14.5% | |
+
+These numbers are from before the cache went from 32 to 16 bits. Measured against our own older version, that cut the memory with 16 long answers from 0.90 to 0.68 GB. Together with a fix for threads that waited for each other, it also made writing up to 15% faster: [results/2027-01-01-0425-compare-change-01c7394.json](results/2027-01-01-0425-compare-change-01c7394.json). llama.cpp wasn't measured again.
 
 This server is faster with many agents at once. llama.cpp is faster for a single user and can start its answers sooner. The 8-bit numbers, all larger gaps and what is known about their reasons are in [docs/llama-cpp.md](docs/llama-cpp.md).
 
