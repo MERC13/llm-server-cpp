@@ -449,8 +449,9 @@ def every_program_waits():
     broken = check.DebugBuild()
     check.run, check.run_unless_stuck = noted("compiler or linker", run), noted("its tests", run_unless_stuck)
     path = ROOT / "src/kernels/workers.cpp"
-    everything &= broken.test(path, path.read_text(), 300, 100) == "survived" and len(waited) == len(large) + 3
-    return [f"{'pass' if everything and all(waited.values()) else 'FAIL'}  low memory: every large program waits {waited}"]
+    result = broken.test(path, path.read_text(), 300, 100)
+    good = everything and result == "survived" and len(waited) == len(large) + 3 and all(waited.values())
+    return [f"{'pass' if good else 'FAIL'}  low memory: every large program waits {waited}, and unbroken code {result} {broken.unbroken_failures or ''}"]
 
 
 def main():

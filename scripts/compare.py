@@ -21,7 +21,6 @@ import json
 import math
 import os
 import re
-import socket
 import statistics
 import struct
 import subprocess
@@ -32,7 +31,7 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
-from container import IMAGE, build_image, start_container
+from container import IMAGE, build_image, free_port, start_container
 from load_test import ANSWER, FACTS, LONGEST_ANSWER, MEASURES, ROOT, USERS, about, instructions, name_of, output, run
 
 REPOSITORY, COMMIT = "https://github.com/ggml-org/llama.cpp", "627e27c65c9c6aa9f737683cecba7d93dff4b99b"  # Release b13842.
@@ -150,13 +149,11 @@ class Running:
     """One of the servers, ready for requests."""
 
     def __init__(self, name):
-        with socket.socket() as free:
-            free.bind(("127.0.0.1", 0))
-            self.port = free.getsockname()[1]
         if SERVERS[name][0] == "docker":
-            self.process, _ = start_container(SERVERS[name][1], SERVERS[name][2:], self.port)
+            self.process, self.port = start_container(SERVERS[name][1], SERVERS[name][2:])
             self.server = self.process.name
             return
+        self.port = free_port()
         self.log = FOLDER / f"{name.replace(', ', '-').replace(' ', '-')}.log"
         with self.log.open("w") as log:
             self.process = subprocess.Popen([*SERVERS[name], "--port", str(self.port)], cwd=ROOT, stdout=log, stderr=log)

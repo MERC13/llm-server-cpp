@@ -1,0 +1,61 @@
+Where the time in Docker goes, measured 2027-01-01 at commit f313c39 with scripts/container.py as in the next commit, 4-bit weights, 16 threads,
+6 rounds in alternating order, boost off, plugged in. Command: .venv/bin/python -B where.py (both scripts are below)
+
+1 user, tokens/s
+    our build                      90.64  (88.15 to 92.03)  +0.0%
+    image's files, no Docker       91.57  (90.62 to 92.43)  +1.0%
+    container                      90.04  (85.91 to 90.86)  -0.7%
+    container, client inside       90.82  (87.97 to 91.66)  +0.2%
+1 user, first token ms
+    our build                      16.50  (15.94 to 16.93)  +0.0%
+    image's files, no Docker       15.92  (15.72 to 16.34)  -3.6%
+    container                      17.42  (17.02 to 17.76)  +5.5%
+    container, client inside       16.54  (15.84 to 16.72)  +0.2%
+16 users, tokens/s each
+    our build                      41.51  (40.71 to 41.74)  +0.0%
+    image's files, no Docker       41.47  (39.96 to 41.69)  -0.1%
+    container                      41.27  (39.14 to 41.53)  -0.6%
+    container, client inside       41.32  (39.48 to 41.72)  -0.5%
+16 users, first token ms
+    our build                     103.42  (101.00 to 109.63)  +0.0%
+    image's files, no Docker      103.40  (99.77 to 107.81)  -0.0%
+    container                     110.26  (103.85 to 113.10)  +6.6%
+    container, client inside      106.96  (100.93 to 114.04)  +3.4%
+GUARD done, hottest 78 C
+
+--- where.py
+"""Where the time goes: our build, the image's files without Docker, the container through its port, and the container with the client inside."""
+import json, os, statistics, subprocess, sys
+S = "/tmp/claude-1000/s/017366000949/scratchpad"; sys.path.insert(0, "scripts"); from container import start_container
+M = "models/qwen2.5-0.5b-instruct"; O = ["--bits", "4", "--threads", "16"]; found = {}
+def outside(command, **env):
+    p = subprocess.Popen([*command, M, "--port", "0", *O], stdout=subprocess.PIPE, text=True, env=os.environ | env)
+    return p, int(p.stdout.readline().rsplit(":", 1)[1])
+def measure(port, *prefix, script=f"{S}/client.py"): return json.loads(subprocess.run([*prefix, script, str(port)], check=True, capture_output=True, text=True).stdout)
+ways = ["our build", "image's files, no Docker", "container", "container, client inside"]
+for r in range(6):
+    for way in ways[:: -1 if r % 2 else 1]:
+        if way.startswith("container"): p, port = start_container("llm-server:checked", O)
+        elif way == "our build": p, port = outside(["build/release/llm-server"])
+        else: p, port = outside([f"{S}/image-files/local/bin/llm-server"], LD_LIBRARY_PATH=f"{S}/image-files/local/lib")
+        try:
+            if way.endswith("inside"): m = measure(8080, "docker", "run", "--rm", "--network", f"container:{p.name}", "-v", f"{S}/client.py:/client.py:ro", "python:3.12-slim", "python", script="/client.py")
+            else: m = measure(port, sys.executable)
+        finally: p.terminate(); p.wait(30)
+        for k, v in m.items(): found.setdefault(k, {}).setdefault(way, []).append(v)
+for k, ways_ in found.items():
+    base = statistics.median(ways_["our build"]); print(k)
+    for w in ways: x = ways_[w]; print(f"    {w:28} {statistics.median(x):7.2f}  ({min(x):.2f} to {max(x):.2f})  {100 * (statistics.median(x) / base - 1):+.1f}%")
+
+--- client.py
+import http.client, json, statistics, sys, threading, time
+def ask(port, out, tokens=128):
+    k = http.client.HTTPConnection("127.0.0.1", port, timeout=100); t0 = time.perf_counter()
+    k.request("POST", "/v1/chat/completions", json.dumps({"stream": True, "max_tokens": tokens, "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Count from 1 to 2000 for a game. Write only the numbers, separated by spaces."}]}))
+    out.append([time.perf_counter() - t0 for line in k.getresponse() if b'"content"' in line and b'"role"' not in line])
+def round_(port, users):
+    out = []; t = [threading.Thread(target=ask, args=(port, out)) for _ in range(users)]
+    [x.start() for x in t]; [x.join() for x in t]; return out
+port = int(sys.argv[1]); ask(port, [], 8); ones = [round_(port, 1)[0] for _ in range(4)]; many = [round_(port, 16) for _ in range(3)]
+print(json.dumps({"1 user, tokens/s": statistics.median((len(t) - 1) / (t[-1] - t[0]) for t in ones), "1 user, first token ms": 1000 * statistics.median(t[0] for t in ones),
+    "16 users, tokens/s each": statistics.median((len(t) - 1) / (t[-1] - t[0]) for r in many for t in r), "16 users, first token ms": 1000 * statistics.median(t[0] for r in many for t in r)}))
