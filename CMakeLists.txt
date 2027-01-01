@@ -6,8 +6,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Without this, the compiler turns a multiplication and an addition into one step with one rounding, but only on
+# processors that can do that. With 8-bit weights, such a tiny difference can change an answer, so the same question
+# would get different answers on different computers. Where one step matters, the code asks for it with std::fma.
+add_compile_options(-ffp-contract=off)
+
 set(LLM_SANITIZE "" CACHE STRING "Sanitizers to build with, such as address,undefined")
 option(LLM_FUZZ "Build the fuzz target instead of the tests. Needs clang." OFF)
+option(LLM_IMAGE "Build only the server, with all but its main file in a shared library. See the Dockerfile." OFF)
+if(LLM_IMAGE)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  set(SERVER_LIBRARY SHARED)
+else()
+  set(SERVER_LIBRARY STATIC)
+endif()
 if(LLM_SANITIZE)
   add_compile_options(-fsanitize=${LLM_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
   add_link_options(-fsanitize=${LLM_SANITIZE})
@@ -72,7 +84,7 @@ add_custom_command(
 )
 add_custom_target(tokenizer_library DEPENDS "${TOKENIZER_LIBRARY}")
 
-add_library(llm_server STATIC ${SERVER_SOURCES})
+add_library(llm_server ${SERVER_LIBRARY} ${SERVER_SOURCES})
 add_dependencies(llm_server tokenizer_library)
 target_compile_options(llm_server PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
 target_link_libraries(llm_server PUBLIC llm httplib "${TOKENIZER_LIBRARY}" ${CMAKE_DL_LIBS} PRIVATE nlohmann_json::nlohmann_json)
@@ -87,12 +99,15 @@ if(LLM_FUZZ)
   return()
 endif()
 
-add_executable(llm_program src/main.cpp)
-set_target_properties(llm_program PROPERTIES OUTPUT_NAME llm)
-target_link_libraries(llm_program PRIVATE llm)
 add_executable(server_program src/server/main.cpp)
 set_target_properties(server_program PROPERTIES OUTPUT_NAME llm-server)
 target_link_libraries(server_program PRIVATE llm_server)
+if(LLM_IMAGE)
+  return()
+endif()
+add_executable(llm_program src/main.cpp)
+set_target_properties(llm_program PROPERTIES OUTPUT_NAME llm)
+target_link_libraries(llm_program PRIVATE llm)
 
 enable_testing()
 add_subdirectory(tests)

@@ -108,12 +108,14 @@ def bad_results():
 
 
 def slower_versions():
-    """Results of our server next to its old version. Each server takes a bit longer or shorter for some answers."""
-    for what, bits, workload, factor in ((None, 8, "chat, 1 user", 1.0), (None, 4, "known agents, 16 users", 1.02), (None, 4, "new agents, 4 users", 0.8),
-                                         ("slower chats", 8, "chat, 1 user", 1.05), ("slower agents", 4, "known agents, 16 users", 1.05)):  # fmt: skip
+    """Results of our server next to its old version or outside of Docker. It takes a bit longer or shorter for some answers."""
+    for other, what, bits, workload, factor in (
+            ("before", None, 8, "chat, 1 user", 1.0), ("before", None, 4, "known agents, 16 users", 1.02), ("before", None, 4, "new agents, 4 users", 0.8),
+            ("before", "slower chats", 8, "chat, 1 user", 1.05), ("before", "slower agents", 4, "known agents, 16 users", 1.05),
+            ("without Docker", None, 8, "chat, 1 user", 1.04), ("without Docker", "slower chats in Docker", 8, "chat, 1 user", 1.07)):  # fmt: skip
         found = fair()
         for part in ("memory_long_answers", "memory", "runs"):
-            found[part] = {name.replace("llama.cpp", "before"): value for name, value in found[part].items() if compare.MORE not in name}
+            found[part] = {name.replace("llama.cpp", other): value for name, value in found[part].items() if compare.MORE not in name}
         for one in found["runs"][f"ours, {bits} bits"][workload]:
             for user in one:
                 user["times"] = [factor * time for time in user["times"]]
@@ -148,7 +150,7 @@ def main():
     wrong = count = 0
     cases = [(what, compare.same_weights(file, bits), f"{bits} bits") for what, file, bits in bad_files()]
     cases += [(what, all(compare.check_speed(found).values()), "results") for what, found in bad_results()]
-    cases += [(what, all(compare.check_speed(found).values()), "old against new") for what, found in slower_versions()]
+    cases += [(what, all(compare.check_speed(found).values()), "our own versions") for what, found in slower_versions()]
     cases += [(what, accepted, "versions") for what, accepted in versions()]
     for what, accepted, where in cases:
         good = accepted == (what is None)

@@ -3,6 +3,7 @@
 
   scripts/get_model.py            downloads what is missing
   scripts/get_model.py --verify   also checks the files that are already there
+  scripts/get_model.py --only-model   leaves out the text
 
 A file only gets its real name after its checksum matched, so the server can trust the name and
 start without reading 1 GB again. Damage that happens later is only found by --verify.
@@ -62,8 +63,9 @@ def get(name, source, folder, expected, verify=False):
 
 
 def main():
+    wanted = [(FOLDER, SOURCE, CHECKSUMS), (TEXT_FOLDER, TEXT_SOURCE, TEXT_CHECKSUMS)][: 1 if "--only-model" in sys.argv else 2]
     errors = [get(name, source, folder, expected, "--verify" in sys.argv)
-              for folder, source, checksums in ((FOLDER, SOURCE, CHECKSUMS), (TEXT_FOLDER, TEXT_SOURCE, TEXT_CHECKSUMS))
+              for folder, source, checksums in wanted
               for name, expected in checksums.items()]  # fmt: skip
     print("\n".join(filter(None, errors)) or f"all {len(errors)} files are in {FOLDER.parent}")
     sys.exit(any(errors))

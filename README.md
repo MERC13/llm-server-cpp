@@ -8,7 +8,18 @@ The model's math is written from scratch in C++20: no ggml, LibTorch, Eigen or B
 
 Claude wrote the code. I make the high-level design decisions, set the targets and decide which checks the code has to pass. [docs/progress.md](docs/progress.md) lists my decisions and why, and [docs/ai-log.md](docs/ai-log.md) records which mistakes were made and what caught them.
 
-## Run it
+## Run it with Docker
+
+Needs only Docker, on any 64-bit Intel or AMD processor. Building takes a few minutes and downloads the model.
+
+```sh
+docker build -t llm-server .
+docker run --rm -p 127.0.0.1:8080:8080 llm-server      # options such as --bits 4 go at the end
+```
+
+The image holds the model, so it starts without internet, and the server doesn't run as an administrator. It's fast on processors with AVX-512 VNNI. All others give the same answers, but much more slowly. The server has no passwords or encryption, so keep the `127.0.0.1` unless something in front of it takes care of that.
+
+## Run it without Docker
 
 Needs Linux, an x86-64 processor (it's only fast on one with AVX-512 VNNI), g++ 13, CMake 3.28, Ninja and [Rust](https://rustup.rs) (for the tokenizer library), and about 2 GB of free memory.
 
