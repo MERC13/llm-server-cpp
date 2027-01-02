@@ -3,3 +3,10 @@ models/
 .venv/
 __pycache__/
 .claude/settings.local.json
+
+# Terraform's list of what it created holds my internet address and account number.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
