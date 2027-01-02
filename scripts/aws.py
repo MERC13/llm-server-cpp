@@ -21,7 +21,7 @@ from pathlib import Path
 from container import build_image
 
 FOLDER = Path(__file__).resolve().parent.parent / "infra/aws"
-REGION, NAME = "us-west-2", "llm-server"
+REGION, NAME = "us-east-2", "llm-server"
 PATIENCE = 20 * 60  # Seconds until the server has to answer. The machine first installs Docker and fetches 1 GB.
 
 
@@ -44,6 +44,19 @@ def settings():
     with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=20) as answer:
         address = ipaddress.IPv4Address(answer.read().decode().strip())
     return ["-input=false", f"-var=region={REGION}", f"-var=my_address={address}"]
+
+
+def on_machine(machine, script, seconds=600):
+    """Runs a script as the machine's administrator, through AWS's management service, and returns what it printed."""
+    parameters = json.dumps({"commands": ["set -e", script], "executionTimeout": [str(seconds)]})
+    command = aws("ssm", "send-command", "--instance-ids", machine, "--document-name", "AWS-RunShellScript", "--parameters", parameters)["Command"]
+    while True:
+        time.sleep(2)
+        result = aws("ssm", "get-command-invocation", "--command-id", command["CommandId"], "--instance-id", machine, missing="InvocationDoesNotExist")
+        if result and result["Status"] not in ("Pending", "InProgress", "Delayed"):
+            if result["Status"] != "Success":
+                sys.exit(f"on the machine: {result['Status']}\n{result['StandardOutputContent'][-1500:]}\n{result['StandardErrorContent'][-1500:]}")
+            return result["StandardOutputContent"]
 
 
 def output(name):

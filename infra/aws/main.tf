@@ -13,7 +13,7 @@ terraform {
 
 variable "region" {
   type    = string
-  default = "us-west-2"
+  default = "us-east-2" # The only one that my AWS account may use.
 }
 
 variable "my_address" {
@@ -114,8 +114,10 @@ resource "aws_instance" "server" {
   user_data = <<-EOT
     #!/bin/bash
     shutdown -h +${var.hours * 60}
+    # Ubuntu updates itself after the first start. That would block the installation, and disturb the measurements later.
+    systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades
     apt-get update
-    apt-get install -y docker.io amazon-ecr-credential-helper
+    apt-get -o DPkg::Lock::Timeout=300 install -y docker.io amazon-ecr-credential-helper python3-numpy
     mkdir -p /root/.docker
     echo '{"credHelpers": {"${split("/", aws_ecr_repository.server.repository_url)[0]}": "ecr-login"}}' > /root/.docker/config.json
     export HOME=/root

@@ -59,11 +59,11 @@ def output(*command):
         return ""
 
 
-def ask(port, system, question, most_tokens, start, result, pid):
+def ask(port, system, question, most_tokens, start, result, pid, host):
     """Notes how many seconds after the start each piece of text arrived."""
     body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": question}],
             "max_tokens": most_tokens, "stream": True, "stream_options": {"include_usage": True}}  # fmt: skip
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+    connection = http.client.HTTPConnection(host, port, timeout=300)
     start.wait()
     began = time.perf_counter()
     connection.request("POST", "/v1/chat/completions", json.dumps(body))
@@ -86,9 +86,9 @@ def ask(port, system, question, most_tokens, start, result, pid):
     result["text"] = "".join(text)
 
 
-def run(port, system, users, most_tokens=ANSWER, question=STORY, pid=None):
+def run(port, system, users, most_tokens=ANSWER, question=STORY, pid=None, host="127.0.0.1"):
     start, results = threading.Barrier(users), [{} for _ in range(users)]
-    threads = [threading.Thread(target=ask, args=(port, system, question.format(TOPICS[n]), most_tokens, start, results[n], pid))
+    threads = [threading.Thread(target=ask, args=(port, system, question.format(TOPICS[n]), most_tokens, start, results[n], pid, host))
                for n in range(users)]  # fmt: skip
     for thread in threads:
         thread.start()

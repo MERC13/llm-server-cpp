@@ -45,10 +45,10 @@ def docker(*arguments, **options):
     return result.stdout.strip()
 
 
-def ask(port, chats=CHATS):
+def ask(port, chats=CHATS, host="127.0.0.1"):
     answers = []
     for chat in chats:
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=900)
+        connection = http.client.HTTPConnection(host, port, timeout=900)
         connection.request("POST", "/v1/chat/completions", chat)
         answers.append(json.loads(connection.getresponse().read())["choices"][0]["message"]["content"])
     return answers
