@@ -14,11 +14,12 @@ import ipaddress
 import json
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
 
-from container import build_image
+from container import IMAGE, build_image
 
 FOLDER = Path(__file__).resolve().parent.parent / "infra/aws"
 REGION, NAME = "us-east-2", "llm-server"
@@ -64,14 +65,15 @@ def output(name):
 
 
 def send_image(repository):
-    registry = repository.split("/")[0]
     password = subprocess.run(["aws", "ecr", "get-login-password", "--region", REGION], check=True, capture_output=True, text=True).stdout
-    subprocess.run(["docker", "login", "--username", "AWS", "--password-stdin", registry], input=password, check=True, text=True, stdout=subprocess.DEVNULL)
-    try:
-        subprocess.run(["docker", "tag", build_image(), f"{repository}:latest"], check=True)
-        subprocess.run(["docker", "push", "-q", f"{repository}:latest"], check=True)
-    finally:
-        subprocess.run(["docker", "logout", registry], stdout=subprocess.DEVNULL)
+    # Docker Desktop keeps passwords in Windows, which refuses one as long as this. So it goes into a folder that is deleted
+    # right after. It's only valid for 12 hours anyway.
+    with tempfile.TemporaryDirectory() as folder:
+        docker = ["docker", "--config", folder]
+        subprocess.run([*docker, "login", "--username", "AWS", "--password-stdin", repository.split("/")[0]], input=password, check=True, text=True, capture_output=True)
+        build_image()
+        subprocess.run(["docker", "tag", IMAGE, f"{repository}:latest"], check=True)
+        subprocess.run([*docker, "push", "-q", f"{repository}:latest"], check=True)
 
 
 def up():
