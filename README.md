@@ -17,7 +17,7 @@ docker build -t llm-server .
 docker run --rm -p 127.0.0.1:8080:8080 llm-server      # options such as --bits 4 go at the end
 ```
 
-The image holds the model, so it starts without internet, and the server doesn't run as an administrator. It's fast on processors with AVX-512 VNNI. All others give the same answers, but much more slowly. The server has no passwords or encryption, so keep the `127.0.0.1` unless something in front of it takes care of that.
+The image holds the model, so it starts without internet, and the server doesn't run as an administrator. It's fast on processors with AVX-512 VNNI. All others give the same answers, but much more slowly. With Docker Desktop on Windows, most speeds are 0 to 3% lower than without Docker, and at worst 5%: [results/2027-01-01-1303-compare-docker-f313c39.json](results/2027-01-01-1303-compare-docker-f313c39.json). The server has no passwords or encryption, so keep the `127.0.0.1` unless something in front of it takes care of that.
 
 ## Run it without Docker
 
