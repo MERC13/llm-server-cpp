@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMEOUT = 900  # Seconds for one case. The slowest took 289 before the Docker image was part of the real-model check.
+TIMEOUT = 900  # Seconds for one case. The slowest took 577 with the processor's boost off.
 
 FILE, TEST = "src/model/mapped_file.cpp", "tests/mapped_file_test.cpp"
 PIPE_TEST = "TEST(MappedFile, PipeThrows) {"
@@ -449,7 +449,11 @@ def every_program_waits():
     broken = check.DebugBuild()
     check.run, check.run_unless_stuck = noted("compiler or linker", run), noted("its tests", run_unless_stuck)
     path = ROOT / "src/kernels/workers.cpp"
-    result = broken.test(path, path.read_text(), 300, 100)
+    # As in check.py: 10 times what the tests need, because that depends on the computer and grows with them.
+    before = sum(os.times()[2:4])  # The processor time of finished programs that this one started.
+    subprocess.run([check.DEBUG / "tests/llm_tests"], cwd=check.DEBUG / "tests", check=True, capture_output=True)
+    cpu = 5 + int(10 * (sum(os.times()[2:4]) - before))
+    result = broken.test(path, path.read_text(), 10 * cpu, cpu)
     good = everything and result == "survived" and len(waited) == len(large) + 3 and all(waited.values())
     return [f"{'pass' if good else 'FAIL'}  low memory: every large program waits {waited}, and unbroken code {result} {broken.unbroken_failures or ''}"]
 

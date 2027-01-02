@@ -110,6 +110,10 @@
 | 2026-12-31 | The repo is public, with its full history and my interview notes. The alternative was a new repo without the notes. | For my portfolio. A scan of every version found no keys, email addresses or phone numbers. |
 | 2027-01-01 | The Docker image holds the model. | It starts without internet, and several copies on one machine share the file. The other option was to download it at the first start. |
 | 2027-01-01 | The image runs on every 64-bit Intel and AMD processor, and uses the fast code where it can. | It should start anywhere. The other option was a version only for processors like mine, which crashes on others. |
+| 2027-01-01 | Merge the Docker image although it misses its speed target on this laptop. The same limit, at most 5% slower, is measured again on AWS. | Part of the delay comes from Docker Desktop sending every token through Windows, which a Linux machine doesn't do. |
+| 2027-01-01 | Two time limits in the checker's own tests go up: from 100 s of processor time to 10 times what the tests need, and from 450 to 900 s for one case. | The tests have grown, and take longer with boost off. The limits only stop tests that hang. |
+| 2027-01-01 | On AWS, only my own internet address can reach the server, and only while we test. The alternative was a public demo. | A demo needs a password, encryption and limits against abuse, and costs about $65 a month. |
+| 2027-01-01 | The AWS machine is a small one from the free plan, with 2 virtual processors. The alternative was a larger one. | It's paid from the free credit. Costs speed: it will be much slower than my laptop. |
 | 2026-12-29 | The average token may be at most 0.0015 from the Python reference, with 4 bits too. The alternative was 0.003. | The lower limit caught a planted bug at 0.00164. Costs a possible false alarm: after a tiny change, the 4-bit reference is 0.00154 from itself. Ours is at 0.00087. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
@@ -120,7 +124,6 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 - Speed after the first token is limited by memory for a single user: each token reads all the weights, 0.56 GB with 8 bits and 0.38 with 4. Several users share each read.
 - With 4 bits, accuracy depends on the text: perplexity is 12.6% worse on the 12,240 tokens of the target and 14.4% worse on 38,250 tokens. llama.cpp's 4 bits lose 14.5% there.
 - The laptop loses power without warning. Windows recorded it on 2026-12-29 at about 11:48, 11:50 and 12:24, and on 4 days between 2026-11-29 and 2026-12-23, before this project started. There is no crash code and no sign of the power button. Heat is a likely reason, but not proven: with boost on, a few busy cores are enough for 93 to 97 C. With boost off in Windows, three hours on all cores stayed under 70 C, but everything takes about twice as long. Claude asks before long runs.
-- Two time limits in `scripts/test_check.py` are too low for the tests of today with boost off. One case may take 450 s, and the slowest now takes about 580 next to the others. The unit tests may use 100 s of processor time in one case, and need 119. Whether to raise them is my decision.
 - Two runs of `scripts/check.py` at the same time don't know about each other's memory.
 - A weights file with very narrow rows (2 numbers) needs about 10 times its size in memory with 8 bits. The real model has none.
 - The plain 8-bit version is over 50 times slower than the SIMD one for reading prompts, so a 1,030-token prompt would take about 35 s on a processor without AVX-512 VNNI.
