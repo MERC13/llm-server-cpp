@@ -17,6 +17,27 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 9. 4-bit weights | 0 | 2 broken versions | 5 | 0 |
 | 10. Comparison with llama.cpp | 0 | 0 | 8 | 0 |
 | 11. A 16-bit cache | 1, and 2 by measuring the real server | 0 | 7 | 0 |
+| 12. Docker | 1 by the simulated processor | 1 broken version | 5 | 1 |
+
+## 12. Docker (2027-01-01)
+
+**Goal:** one command that starts the server on any machine with Docker.
+
+**I decided:** the model is inside the image, and the image runs on every 64-bit Intel and AMD processor. I agreed to the targets.
+**Claude decided:** the image holds the server's library twice, for processors with AVX-512 and for all others, and Linux picks one at the start. No processor may round differently, even where that would be slightly more exact.
+
+**Result:** 1.10 GB with the model, no admin rights, no internet needed, and the same 36 checks pass inside and outside. The speed target is missed on this laptop: 5.2% slower in one case instead of at most 5%, `results/2027-01-01-1303-compare-docker-f313c39.json`.
+
+**What went wrong, and what caught it:**
+
+1. On processors without AVX-512, the server gave other answers: "Three colors are red, blue, and yellow." instead of "Sure, here are three colors". The compiler joined a multiplication and an addition into one step with one rounding, but only where the processor can. With 8-bit weights, such a tiny difference can grow until another word wins. The check on a simulated processor from 2008 caught it. The tests couldn't, because their builds never joined the two, so they checked slightly other arithmetic than the real server used. Now no build does, and both versions give the same bits.
+2. Claude's first speed measurement of that fix was wrong: it timed the empty first message instead of the first word, while another program of mine was running. Claude noticed that 0.003 s for a prompt of 1,000 tokens is impossible, and measured again.
+3. The program that stops everything when the laptop gets too hot stopped the script, but not the container. Claude noticed it in the list of containers.
+4. No unit test noticed when the server didn't read the container's processor limit. Breaking the code on purpose showed it.
+5. Windows reserves some network ports that look free from Linux, so the check of the image failed now and then. The tests of the checker showed it. Now it tries the next port.
+6. One test of the checker failed because it allows the unit tests 100 s of processor time. With boost off they need 119, since they grew in the last slice. Claude first blamed the other tests that ran at the same time. Running it alone showed that this was wrong.
+
+**Found by a reviewer that hadn't seen the reasoning:** it couldn't break the same answers on any simulated processor, but it found five real problems. An edit by Claude made the check of the real server crash every time. One check waited forever instead of failing. The plain math was hardly tested in the image. With a limit of 2 processors, the server was 10 times slower than necessary, because it started 16 threads. The speed test ignored the first token.
 
 ## 11. A 16-bit cache (2027-01-01)
 

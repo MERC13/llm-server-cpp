@@ -40,9 +40,16 @@ def instructions(number):
     return f"Team {number:03}. {INSTRUCTIONS}"
 
 
-def memory(pid):
+def about(server, file):
+    """What Linux says about a server, given by its process id or by the name of the container it runs in."""
+    if isinstance(server, int):
+        return Path(f"/proc/{server}/{file}").read_text()
+    return subprocess.run(["docker", "exec", server, "cat", f"/proc/1/{file}"], check=True, capture_output=True, text=True).stdout
+
+
+def memory(server):
     """What the server uses right now. The number in /proc/<pid>/status can be off by some megabytes."""
-    return int(re.search(r"Rss:\s+(\d+)", Path(f"/proc/{pid}/smaps_rollup").read_text())[1]) * 1024
+    return int(re.search(r"Rss:\s+(\d+)", about(server, "smaps_rollup"))[1]) * 1024
 
 
 def output(*command):

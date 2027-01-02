@@ -5,10 +5,17 @@
 - Milestone 2 (server) is done. The interview questions about milestone 1 are done, and two of the five about milestone 2.
 - Milestone 3 (quantization) is done: 8-bit and 4-bit weights. It has five interview questions of its own, after milestone 2's.
 - Milestone 4: the comparison with llama.cpp (4a) and the improvement, a cache of 16-bit numbers (4b), are done. The profile is still missing and comes after milestone 6.
-- Next: Docker and AWS (milestone 5), Kubernetes and a router (6), the profile that milestone 4 still needs, then speculative decoding (7).
+- Milestone 5: the Docker image (5a) works and passes every check, but misses its speed target on this laptop. AWS (5b) is next, then Kubernetes and a router (6), the profile that milestone 4 still needs, and speculative decoding (7).
 
 ## Done
 
+- 2027-01-01: a Docker image (5a). One command starts the server on any 64-bit Intel or AMD processor. Targets and results:
+  - The same checks as the server without Docker. Met, 36 of 36 with 8 bits and 36 of 36 with 4 bits.
+  - At most 5% slower than without Docker. **Missed on this laptop:** one short chat with 4 bits is 5.2% slower, and the first tokens of two kinds of short chats come 7 and 16 ms later. All other speeds are 0 to 3% lower: `results/2027-01-01-1303-compare-docker-f313c39.json`. Docker Desktop sends every token through Windows. Asked from inside the container instead, one chat starts as early as without Docker, and with 16 users, half of the delay is gone. The 5.2% didn't come back in that second measurement, where it was 0.7%: `results/2027-01-01-1420-docker-overhead-f313c39.txt`
+  - At most 1.2 GB. Met, 1.10 GB unpacked, with the model.
+  - The same answers on a simulated processor without AVX-512. Met, after a fix: 1 of 1 on a simulated processor from 2008, and 8 of 8 with the same code on this one.
+  - No admin rights. Met.
+  - The fix for the same answers changed the rounding in the normal build too. Perplexity is now 15.528 with 8 bits and 17.454 with 4, instead of 15.512 and 17.449, and the speed is the same within 2%.
 - 2027-01-01: a cache of 16-bit numbers (4b). Targets and results, in `results/2027-01-01-0425-compare-change-01c7394.json` unless noted:
   - 12 KB for each token. Met, it was 24.
   - Memory with 16 long answers and 4 bits: at most 0.70 GB. Met, 0.68 instead of 0.90.
@@ -101,6 +108,12 @@
 | 2026-12-31 | New milestones: Docker and AWS with Terraform (5), then Kubernetes with several servers and a router (6). Speculative decoding moves from 5 to 7. | Experience with tools that companies use. The router extends the main idea: agents go to the server that already knows their prompt. |
 | 2026-12-31 | No GitHub Actions, Prometheus or Grafana, and no tools for data warehouses. | I chose the first three. The server produces too little data for the rest. |
 | 2026-12-31 | The repo is public, with its full history and my interview notes. The alternative was a new repo without the notes. | For my portfolio. A scan of every version found no keys, email addresses or phone numbers. |
+| 2027-01-01 | The Docker image holds the model. | It starts without internet, and several copies on one machine share the file. The other option was to download it at the first start. |
+| 2027-01-01 | The image runs on every 64-bit Intel and AMD processor, and uses the fast code where it can. | It should start anywhere. The other option was a version only for processors like mine, which crashes on others. |
+| 2027-01-01 | Merge the Docker image although it misses its speed target on this laptop. The same limit, at most 5% slower, is measured again on AWS. | Part of the delay comes from Docker Desktop sending every token through Windows, which a Linux machine doesn't do. |
+| 2027-01-01 | Two time limits in the checker's own tests go up: from 100 s of processor time to 10 times what the tests need, and from 450 to 900 s for one case. | The tests have grown, and take longer with boost off. The limits only stop tests that hang. |
+| 2027-01-01 | On AWS, only my own internet address can reach the server, and only while we test. The alternative was a public demo. | A demo needs a password, encryption and limits against abuse, and costs about $65 a month. |
+| 2027-01-01 | The AWS machine is a small one from the free plan, with 2 virtual processors. The alternative was a larger one. | It's paid from the free credit. Costs speed: it will be much slower than my laptop. |
 | 2026-12-29 | The average token may be at most 0.0015 from the Python reference, with 4 bits too. The alternative was 0.003. | The lower limit caught a planted bug at 0.00164. Costs a possible false alarm: after a tiny change, the 4-bit reference is 0.00154 from itself. Ours is at 0.00087. |
 | 2026-12-27 | Verify the weight file's checksum once, after download. The alternative was at every start. | Startup stays fast; damage that happens later goes unnoticed |
 
@@ -111,7 +124,6 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 - Speed after the first token is limited by memory for a single user: each token reads all the weights, 0.56 GB with 8 bits and 0.38 with 4. Several users share each read.
 - With 4 bits, accuracy depends on the text: perplexity is 12.6% worse on the 12,240 tokens of the target and 14.4% worse on 38,250 tokens. llama.cpp's 4 bits lose 14.5% there.
 - The laptop loses power without warning. Windows recorded it on 2026-12-29 at about 11:48, 11:50 and 12:24, and on 4 days between 2026-11-29 and 2026-12-23, before this project started. There is no crash code and no sign of the power button. Heat is a likely reason, but not proven: with boost on, a few busy cores are enough for 93 to 97 C. With boost off in Windows, three hours on all cores stayed under 70 C, but everything takes about twice as long. Claude asks before long runs.
-- With boost off, the slowest case of `scripts/test_check.py` needs 428 of its 450 s when it runs alone, and more on half the cores. There the cases had to run one at a time.
 - Two runs of `scripts/check.py` at the same time don't know about each other's memory.
 - A weights file with very narrow rows (2 numbers) needs about 10 times its size in memory with 8 bits. The real model has none.
 - The plain 8-bit version is over 50 times slower than the SIMD one for reading prompts, so a 1,030-token prompt would take about 35 s on a processor without AVX-512 VNNI.
@@ -119,7 +131,6 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 - A client that sends extra bytes and then leaves without streaming isn't noticed, and its answer is finished for nobody. A client that closes only its sending side gets an error.
 - A client can find out whether a text is in memory, and so whether someone else sent it, from how fast the first token comes. That's fine for one person's agents, not for a server that strangers share.
 - The server keeps old text until it needs the space, so it uses up to 1.2 GB with 8 bits even when nobody asks for anything.
-- The check of the average token with 8 bits passes with almost no room, 0.00144 with a limit of 0.0015. A longer text shows no real shift, but a later change could go over it by chance.
 - Requests are read one at a time, so a small one can wait up to about 15 s behind many of the largest.
 - When other programs keep all cores busy, the threads that compute together wait for each other, and everything gets many times slower. One test took 310 s instead of 1 s.
 - One kind of planted mistake isn't caught by any test: block numbers of 32 bits, which would repeat after about a day. The real ones have 64.
