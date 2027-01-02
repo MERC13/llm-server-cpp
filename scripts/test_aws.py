@@ -13,9 +13,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 import check_aws
+from container import free_port
 
 SCRIPTS = Path(__file__).resolve().parent
 ACCOUNT, ADDRESS = "123456789012", "203.0.113.7"
@@ -67,6 +69,27 @@ def run(action, interrupt=False, **environment):
             os.killpg(process.pid, signal.SIGINT)
         out, _ = process.communicate(timeout=60)
         return process.returncode, out, log.read_text()
+
+
+def hand_over():
+    """Runs both scripts for fetching a file the way the machine does. Returns whether the file came, and whether our server
+    was started again after that and not before."""
+    with tempfile.TemporaryDirectory() as folder:
+        log, port = Path(folder) / "log", free_port()
+        (Path(folder) / "docker").write_text('#!/bin/sh\necho "$1" >> "$LOG"\n[ "$1" != inspect ] || echo true\n')
+        (Path(folder) / "docker").chmod(0o755)
+        environment = os.environ | {"PATH": f"{folder}:{os.environ['PATH']}", "LOG": str(log)}
+
+        def machine(script):
+            (Path(folder) / "script.sh").write_text("set -e\n" + script.format(name="llm-server", folder=folder, port=port))
+            return subprocess.run(["sh", Path(folder) / "script.sh"], env=environment, stdout=subprocess.DEVNULL, timeout=30).returncode
+
+        machine(check_aws.HAND_OVER)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/docker", timeout=10) as answer:
+            came = answer.read().startswith(b"#!/bin/sh")
+        before = log.read_text()
+        good = machine(check_aws.TAKE_BACK) == 0
+        return came, good and "start" not in before.split() and log.read_text().split() == ["stop", "start", "inspect"]
 
 
 def changed(**settings):
@@ -124,6 +147,10 @@ def cases():
     yield "results: nothing private", not refuses({"cpu": "Intel", "runs": [0.1234]})
     yield "results: the account number", refuses({"commands": [f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/llm-server"]})
     yield "results: an internet address", refuses({"server": f"http://{ADDRESS}:8080"})
+
+    came, back = hand_over()
+    yield "results: the file comes over the server's port", came
+    yield "results: the server gets its port back after that", back
 
     quiet = {"seconds": 100, "taken_away": 0.5}
     yield "processor time: nearly all of it", check_aws.undisturbed([quiet, quiet])

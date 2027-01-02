@@ -18,6 +18,25 @@ What happened in each slice: what I decided, which mistakes in the AI's work wer
 | 10. Comparison with llama.cpp | 0 | 0 | 8 | 0 |
 | 11. A 16-bit cache | 1, and 2 by measuring the real server | 0 | 7 | 0 |
 | 12. Docker | 1 by the simulated processor | 1 broken version | 5 | 1 |
+| 13. AWS | 3 by real runs | 0 | 7 | 2 |
+
+## 13. AWS (2027-01-02)
+
+**Goal:** one command that puts the server on a machine on AWS, and one that removes everything.
+
+**I decided:** only my own internet address can reach it, and it's a small machine from the free plan. I agreed to the targets.
+**Claude decided:** the machine has no remote login. Commands go through AWS's management service. It deletes itself after 4 hours. Ohio, because my kind of account may use no other region.
+
+**Result:** the same 8 of 8 answers over the internet as on my laptop. Docker costs nothing measurable there: between 0.3% slower and 1.2% faster, and first tokens at most 1.8% later, `results/2027-01-02-0009-aws-docker-8ddd9ec.json`. This target was missed on my laptop. Nothing was left on AWS, and the machines cost about $0.12 of the free credit.
+
+**What went wrong, and what caught it:**
+
+1. Claude planned the machine in Oregon without checking which regions my account may use. AWS's documentation showed it, and so did its program when I signed in.
+2. Sending the image failed twice on the first real run. Windows refuses to store a password as long as AWS's, and Docker doesn't know the image by the id that its own build prints. The tests with a stand-in for AWS couldn't notice either.
+3. Two of Claude's new tests passed with the old, wrong version. Running them against it first showed that they proved nothing.
+4. After the comparison with and without Docker, the server on the machine didn't come back, because the script there stopped at an error that wasn't one. Claude only noticed when a last run from nothing also tried this step. It's a test now.
+
+**Found by a reviewer that hadn't seen the reasoning:** the next results file would have put my AWS account number into the public repository. Ctrl-C at the wrong moment could leave a machine that the removal command didn't know. The machine could have run an older image than the results named. A restart would have cancelled its self-removal. Two speed tests could have run at the same time. Processor time that AWS takes away was printed but not judged. Three checks could pass without proving anything: "the container got no credentials" was also true when it couldn't be asked. `scripts/test_aws.py` now tries such cases, and the restart was also tried on the real machine.
 
 ## 12. Docker (2027-01-01)
 

@@ -17,7 +17,20 @@ docker build -t llm-server .
 docker run --rm -p 127.0.0.1:8080:8080 llm-server      # options such as --bits 4 go at the end
 ```
 
-The image holds the model, so it starts without internet, and the server doesn't run as an administrator. It's fast on processors with AVX-512 VNNI. All others give the same answers, but much more slowly. With Docker Desktop on Windows, most speeds are 0 to 3% lower than without Docker, and at worst 5%: [results/2027-01-01-1303-compare-docker-f313c39.json](results/2027-01-01-1303-compare-docker-f313c39.json). The server has no passwords or encryption, so keep the `127.0.0.1` unless something in front of it takes care of that.
+The image holds the model, so it starts without internet, and the server doesn't run as an administrator. It's fast on processors with AVX-512 VNNI. All others give the same answers, but much more slowly. On Linux, Docker costs no measurable speed: [results/2027-01-02-0009-aws-docker-8ddd9ec.json](results/2027-01-02-0009-aws-docker-8ddd9ec.json). With Docker Desktop on Windows, most speeds are 0 to 3% lower, and at worst 5%: [results/2027-01-01-1303-compare-docker-f313c39.json](results/2027-01-01-1303-compare-docker-f313c39.json). The server has no passwords or encryption, so keep the `127.0.0.1` unless something in front of it takes care of that.
+
+## Run it on AWS
+
+[Terraform](https://developer.hashicorp.com/terraform) creates one small machine with the image on it. Needs Docker, Terraform, AWS's own program, and an account that `aws login` has signed in to.
+
+```sh
+scripts/aws.py plan     # shows what would be created
+scripts/aws.py up       # creates it and prints the address; about 6 minutes, most of it for sending the image
+.venv/bin/python scripts/check_aws.py    # the same answers as here, and who can do what
+scripts/aws.py down     # removes everything, and asks AWS whether something is left
+```
+
+Only the internet address that ran `up` can reach the server. The machine costs $0.092 per hour in Ohio (2 virtual processors $0.085, its address $0.005, its disk $0.002) and deletes itself after 4 hours if nobody does. With 8-bit weights, one user gets 20 tokens/s over the internet and 16 users 173 in total, on a single processor core: [results/2027-01-01-2325-aws-internet-312081a.json](results/2027-01-01-2325-aws-internet-312081a.json).
 
 ## Run it without Docker
 

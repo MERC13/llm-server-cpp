@@ -14,6 +14,10 @@ Another bullet to choose from, for 4b:
 
 - Halved KV-cache memory per token with bfloat16 storage, cutting total server memory by a quarter (0.90 to 0.68 GB with 16 long answers) at a 0.02% change in perplexity
 
+For milestone 5, Docker and AWS:
+
+- Packaged the server as a 1.1 GB Docker image and deployed it to AWS EC2 with Terraform, with one command each to create and remove everything; measured 173 tokens/s for 16 concurrent users on 2 vCPUs, with no measurable speed cost from Docker
+
 ## Where the numbers come from
 
 | Claim | Source |
@@ -23,6 +27,8 @@ Another bullet to choose from, for 4b:
 | 0.35% (15.477 to 15.531 on 12,240 tokens) | `results/2026-12-29-0556-real-model-a012aac.txt` |
 | 37–73% over llama.cpp, 16 threads each, both formats, four workloads | `results/2026-12-30-1633-compare-speed-1689870.json` |
 | 0.90 to 0.68 GB with 4-bit weights, 0.02% on 38,250 tokens (uncertainty 0.04%) | `results/2027-01-01-0425-compare-change-01c7394.json` |
+| 173 tokens/s for 16 users over the internet, 8-bit weights, short chats | `results/2027-01-01-2325-aws-internet-312081a.json` |
+| No speed cost from Docker: tokens/s between 0.3% lower and 1.2% higher, on AWS. On my laptop with Windows it was up to 5.2% slower | `results/2027-01-02-0009-aws-docker-8ddd9ec.json` |
 | 55,209,035 files in one hour | `results/2026-12-27-2058-fuzz-0607dba.json` |
 
 ## Be ready to say

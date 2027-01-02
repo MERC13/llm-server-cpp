@@ -34,6 +34,10 @@ exec 3<>/dev/tcp/169.254.169.254/80
 printf '%s HTTP/1.1\r\nHost: 169.254.169.254\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\nConnection: close\r\n\r\n' "$request" >&3
 IFS= read -r -t 4 line <&3 && echo "$line"
 done; true"""
+# Results are too large for the management service. So the machine offers the file on the one port that only we can reach,
+# instead of our server, and then our server gets the port back. These scripts stop at the first error.
+HAND_OVER = "docker stop {name} >/dev/null; cd {folder}; (timeout 120 python3 -m http.server {port} || true; docker start {name}) >/dev/null 2>&1 & sleep 2"
+TAKE_BACK = "pkill -f '[h]ttp.server {port}' || true; sleep 3; docker inspect -f '{{{{.State.Running}}}}' {name} | grep true"
 MAX_TAKEN_AWAY = 0.02  # Of the time of a round. AWS may slow this kind of machine down, and we look for differences of 5%.
 
 
@@ -167,6 +171,14 @@ def speed(address, commit, image):
     save("internet", commit, image, {"trips": trips, "runs": runs})
 
 
+def fetch(machine, address, folder, file):
+    on_machine(machine, HAND_OVER.format(name=NAME, folder=folder, port=8080))
+    with urllib.request.urlopen(f"http://{address}:8080/{file}", timeout=100) as answer:
+        data = answer.read()
+    on_machine(machine, TAKE_BACK.format(name=NAME, port=8080))
+    return data
+
+
 def docker(machine, address, commit, image):
     """On the machine itself, where nothing but Docker is different. Our server there stops in the meantime."""
     summary = on_machine(machine, f"""
@@ -178,10 +190,7 @@ trap 'docker start {NAME} >/dev/null' EXIT
 rm -rf /root/repo && git clone -q {REPOSITORY} /root/repo && cd /root/repo && git checkout -q {commit}
 mkdir -p /root/out && python3 -B scripts/aws_speed.py $name {ROUNDS} /root/out/speed.json
 sha256sum /root/out/speed.json | cut -d' ' -f1""", 3 * 3600)  # fmt: skip
-    # Too large for the management service, so the machine offers the file on the one port that only we can reach.
-    on_machine(machine, f"docker stop {NAME} >/dev/null; cd /root/out; (timeout 120 python3 -m http.server 8080 >/dev/null 2>&1; docker start {NAME}) >/dev/null 2>&1 & sleep 2")
-    with urllib.request.urlopen(f"http://{address}:8080/speed.json", timeout=100) as answer:
-        data = answer.read()
+    data = fetch(machine, address, "/root/out", "speed.json")
     if hashlib.sha256(data).hexdigest() != summary.split()[-1]:
         sys.exit("the results changed on their way here")
     found = json.loads(data)

@@ -5,10 +5,17 @@
 - Milestone 2 (server) is done. The interview questions about milestone 1 are done, and two of the five about milestone 2.
 - Milestone 3 (quantization) is done: 8-bit and 4-bit weights. It has five interview questions of its own, after milestone 2's.
 - Milestone 4: the comparison with llama.cpp (4a) and the improvement, a cache of 16-bit numbers (4b), are done. The profile is still missing and comes after milestone 6.
-- Milestone 5: the Docker image (5a) works and passes every check, but misses its speed target on this laptop. AWS (5b) is next, then Kubernetes and a router (6), the profile that milestone 4 still needs, and speculative decoding (7).
+- Milestone 5 is done: a Docker image (5a), and a machine on AWS that one command creates and another removes (5b). Its five interview questions are open.
+- Next: Kubernetes and a router (6), then the profile that milestone 4 still needs, and speculative decoding (7).
 
 ## Done
 
+- 2027-01-02: AWS (5b), and milestone 5 finished. `scripts/aws.py` creates and removes it, `scripts/check_aws.py` checks it. Targets and results:
+  - Answers over the internet, the same as on my laptop. Met, 8 of 8.
+  - In Docker at most 5% slower than without, on that machine. Met: between 0.3% slower and 1.2% faster, first tokens between 1.8% earlier and 1.8% later: `results/2027-01-02-0009-aws-docker-8ddd9ec.json`
+  - Speed measured with 1, 4 and 16 users. Met. Over the internet, with 8 bits and short chats: 19, 64 and 173 tokens/s in total, first token after 0.21, 0.28 and 0.36 s, of which 0.08 s is the way there and back: `results/2027-01-01-2325-aws-internet-312081a.json`. On the machine, a new 1,040-token prompt takes 4.4 s until the first token, and 0.24 s if its start is known.
+  - Nothing left on AWS. Met, asked from AWS itself. The machine also removed itself when its timer's action ran.
+  - At most $5. Met, about $0.12 for about 1.2 hours: $0.085 per hour for the machine, $0.005 for its address and $0.002 for its disk, from AWS's price list. The free plan can't charge me.
 - 2027-01-01: a Docker image (5a). One command starts the server on any 64-bit Intel or AMD processor. Targets and results:
   - The same checks as the server without Docker. Met, 36 of 36 with 8 bits and 36 of 36 with 4 bits.
   - At most 5% slower than without Docker. **Missed on this laptop:** one short chat with 4 bits is 5.2% slower, and the first tokens of two kinds of short chats come 7 and 16 ms later. All other speeds are 0 to 3% lower: `results/2027-01-01-1303-compare-docker-f313c39.json`. Docker Desktop sends every token through Windows. Asked from inside the container instead, one chat starts as early as without Docker, and with 16 users, half of the delay is gone. The 5.2% didn't come back in that second measurement, where it was 0.7%: `results/2027-01-01-1420-docker-overhead-f313c39.txt`
@@ -121,6 +128,8 @@ The model and A–C were Claude's recommendations, offered as defaults, and I di
 
 ## Open
 
+- On AWS, "only my address" means everyone behind the same one, such as all of a campus network. And the way there isn't encrypted, so nothing secret should be sent.
+- The checks of the AWS scripts (`scripts/test_aws.py`) aren't part of `scripts/check.py`. `scripts/aws.py up` runs the tests of the description itself.
 - Speed after the first token is limited by memory for a single user: each token reads all the weights, 0.56 GB with 8 bits and 0.38 with 4. Several users share each read.
 - With 4 bits, accuracy depends on the text: perplexity is 12.6% worse on the 12,240 tokens of the target and 14.4% worse on 38,250 tokens. llama.cpp's 4 bits lose 14.5% there.
 - The laptop loses power without warning. Windows recorded it on 2026-12-29 at about 11:48, 11:50 and 12:24, and on 4 days between 2026-11-29 and 2026-12-23, before this project started. There is no crash code and no sign of the power button. Heat is a likely reason, but not proven: with boost on, a few busy cores are enough for 93 to 97 C. With boost off in Windows, three hours on all cores stayed under 70 C, but everything takes about twice as long. Claude asks before long runs.
