@@ -25,6 +25,15 @@ variable "my_address" {
   }
 }
 
+variable "image" {
+  description = "The start of the id of the Docker image, which is also its tag. So the machine never runs another one"
+  type        = string
+  validation {
+    condition     = can(regex("^[0-9a-f]{12}$", var.image))
+    error_message = "This has to be 12 digits or letters from a to f."
+  }
+}
+
 variable "hours" {
   description = "The machine removes itself after this time, in case nobody else does"
   type        = number
@@ -113,7 +122,10 @@ resource "aws_instance" "server" {
 
   user_data = <<-EOT
     #!/bin/bash
-    shutdown -h +${var.hours * 60}
+    # First of all, before anything can fail. Unlike `shutdown` with a time, this also works after a restart.
+    printf '[Service]\nExecStart=systemctl poweroff\n' > /etc/systemd/system/remove-itself.service
+    printf '[Timer]\nOnCalendar=%s\nPersistent=true\n[Install]\nWantedBy=timers.target\n' "$(date -u -d '+${var.hours} hours' '+%F %T UTC')" > /etc/systemd/system/remove-itself.timer
+    systemctl enable --now remove-itself.timer
     # Ubuntu updates itself after the first start. That would block the installation, and disturb the measurements later.
     systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades
     apt-get update
@@ -122,9 +134,9 @@ resource "aws_instance" "server" {
     echo '{"credHelpers": {"${split("/", aws_ecr_repository.server.repository_url)[0]}": "ecr-login"}}' > /root/.docker/config.json
     export HOME=/root
     # The image arrives some minutes after the machine was created.
-    until docker pull ${aws_ecr_repository.server.repository_url}:latest; do sleep 10; done
+    until docker pull ${aws_ecr_repository.server.repository_url}:${var.image}; do sleep 10; done
     docker run -d --name llm-server --restart unless-stopped -p 8080:8080 --read-only --cap-drop ALL --security-opt no-new-privileges \
-      ${aws_ecr_repository.server.repository_url}:latest
+      ${aws_ecr_repository.server.repository_url}:${var.image}
   EOT
 
   tags = { Name = "llm-server" }

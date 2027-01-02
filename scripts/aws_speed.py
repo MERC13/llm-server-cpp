@@ -40,16 +40,20 @@ def main():
     compare.SERVERS.clear()
     compare.SERVERS.update(servers(image, options))
     results, memory = {name: {} for name in compare.SERVERS}, {name: [] for name in compare.SERVERS}
-    began, before = time.time(), taken_away()
+    began, processor = time.time(), []
     for number in range(int(rounds)):
         for name in list(compare.SERVERS)[:: -1 if number % 2 else 1]:
+            start, before = time.time(), taken_away()
             found, used = compare.one_round(name, number)
+            processor.append({"server": name, "round": number, "seconds": round(time.time() - start, 2), "taken_away": round(taken_away() - before, 2)})
             memory[name].append(used)
             for workload, users in found.items():
                 results[name].setdefault(workload, []).append(users)
             print(f"{time.time() - began:.0f} s, round {number + 1}: {name}", file=sys.stderr, flush=True)
     cpu = re.search(r"model name\s+: (.*)", Path("/proc/cpuinfo").read_text())[1]
-    Path(file).write_text(json.dumps({"cpu": cpu, "commands": compare.SERVERS, "seconds": round(time.time() - began), "processor_seconds_taken_away": taken_away() - before,
+    # The image's whole name holds the AWS account's number, which is nobody else's business.
+    commands = {name: ["IMAGE" if part == image else part for part in command] for name, command in compare.SERVERS.items()}
+    Path(file).write_text(json.dumps({"cpu": cpu, "commands": commands, "processor": processor,
                                       "files_have_the_original_weights": {}, "memory": memory, "memory_long_answers": {}, "runs": results}) + "\n")  # fmt: skip
 
 

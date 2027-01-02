@@ -4,6 +4,7 @@ mock_provider "aws" {} # Stands in for AWS, so "creating" something here creates
 
 variables {
   my_address = "203.0.113.7"
+  image      = "0123456789ab"
 }
 
 run "only_my_address_reaches_one_port" {
@@ -24,8 +25,12 @@ run "stays_cheap_and_removes_itself" {
     error_message = "this machine isn't in the free plan"
   }
   assert {
-    condition     = aws_instance.server.instance_initiated_shutdown_behavior == "terminate" && strcontains(aws_instance.server.user_data, "shutdown -h +240")
+    condition     = aws_instance.server.instance_initiated_shutdown_behavior == "terminate" && strcontains(aws_instance.server.user_data, "date -u -d '+4 hours'")
     error_message = "the machine would keep running if nobody removed it"
+  }
+  assert {
+    condition     = strcontains(aws_instance.server.user_data, "Persistent=true") && strcontains(aws_instance.server.user_data, "systemctl enable --now remove-itself.timer")
+    error_message = "the machine would keep running after a restart"
   }
   assert {
     condition     = aws_instance.server.root_block_device[0].volume_size <= 20 && aws_instance.server.root_block_device[0].delete_on_termination
@@ -49,6 +54,17 @@ run "programs_on_the_machine_get_few_rights" {
   assert {
     condition     = alltrue([for option in ["--read-only", "--cap-drop ALL", "--security-opt no-new-privileges"] : strcontains(aws_instance.server.user_data, option)])
     error_message = "the container runs with more rights than in the checks"
+  }
+}
+
+run "runs_exactly_this_image" {
+  assert {
+    condition     = strcontains(aws_instance.server.user_data, ":0123456789ab") && !strcontains(aws_instance.server.user_data, ":latest")
+    error_message = "the machine could run an older image"
+  }
+  assert {
+    condition     = aws_instance.server.user_data_replace_on_change
+    error_message = "the machine would keep the old image when there's a new one"
   }
 }
 

@@ -12,6 +12,7 @@ the rest stays until `down`. infra/aws/main.tf describes all of it.
 
 import ipaddress
 import json
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,33 +28,42 @@ PATIENCE = 20 * 60  # Seconds until the server has to answer. The machine first 
 
 
 def aws(*arguments, missing=None):
-    """The answer of AWS's own program. With `missing`, an error of that name means that there is nothing."""
+    """The answer of AWS's own program. With `missing`, an error with this text in it means that there is nothing."""
     result = subprocess.run(["aws", *arguments, "--region", REGION, "--output", "json"], capture_output=True, text=True)
     if result.returncode != 0:
         if missing and missing in result.stderr:
             return None
         sys.exit(f"aws {' '.join(arguments[:2])} failed: {result.stderr.strip()}")
-    return json.loads(result.stdout)
+    return json.loads(result.stdout or "null")
 
 
-def terraform(*arguments, **options):
-    return subprocess.run(["terraform", f"-chdir={FOLDER}", *arguments], check=True, text=True, **options)
+def terraform(*arguments):
+    """Returns whether it worked. In a terminal, Ctrl-C reaches Terraform too. Then it stops in order and writes down what
+    it created, which takes some seconds. So this waits for it, where Python would end it at once."""
+    before = signal.signal(signal.SIGINT, lambda *_: print("waiting until Terraform has written down what exists", flush=True))
+    try:
+        return subprocess.run(["terraform", f"-chdir={FOLDER}", *arguments]).returncode == 0
+    finally:
+        signal.signal(signal.SIGINT, before)
 
 
-def settings():
+def settings(image):
     """Opens the server only to the address from which this computer reaches the internet right now."""
     with urllib.request.urlopen("https://checkip.amazonaws.com", timeout=20) as answer:
         address = ipaddress.IPv4Address(answer.read().decode().strip())
-    return ["-input=false", f"-var=region={REGION}", f"-var=my_address={address}"]
+    return ["-input=false", f"-var=region={REGION}", f"-var=my_address={address}", f"-var=image={image}"]
 
 
 def on_machine(machine, script, seconds=600):
     """Runs a script as the machine's administrator, through AWS's management service, and returns what it printed."""
     parameters = json.dumps({"commands": ["set -e", script], "executionTimeout": [str(seconds)]})
     command = aws("ssm", "send-command", "--instance-ids", machine, "--document-name", "AWS-RunShellScript", "--parameters", parameters)["Command"]
+    problems = 0
     while True:
         time.sleep(2)
-        result = aws("ssm", "get-command-invocation", "--command-id", command["CommandId"], "--instance-id", machine, missing="InvocationDoesNotExist")
+        # One question without an answer doesn't end a measurement that takes an hour.
+        result = aws("ssm", "get-command-invocation", "--command-id", command["CommandId"], "--instance-id", machine, missing="ERROR" if problems < 20 else None)
+        problems = 0 if result else problems + 1
         if result and result["Status"] not in ("Pending", "InProgress", "Delayed"):
             if result["Status"] != "Success":
                 sys.exit(f"on the machine: {result['Status']}\n{result['StandardOutputContent'][-1500:]}\n{result['StandardErrorContent'][-1500:]}")
@@ -61,24 +71,33 @@ def on_machine(machine, script, seconds=600):
 
 
 def output(name):
-    return terraform("output", "-raw", name, capture_output=True).stdout
+    return subprocess.run(["terraform", f"-chdir={FOLDER}", "output", "-raw", name], check=True, capture_output=True, text=True).stdout
 
 
-def send_image(repository):
+def image_tag():
+    """Builds the image. The same files always give the same id."""
+    return build_image().removeprefix("sha256:")[:12]
+
+
+def send_image(image):
     password = subprocess.run(["aws", "ecr", "get-login-password", "--region", REGION], check=True, capture_output=True, text=True).stdout
     # Docker Desktop keeps passwords in Windows, which refuses one as long as this. So it goes into a folder that is deleted
     # right after. It's only valid for 12 hours anyway.
     with tempfile.TemporaryDirectory() as folder:
         docker = ["docker", "--config", folder]
-        subprocess.run([*docker, "login", "--username", "AWS", "--password-stdin", repository.split("/")[0]], input=password, check=True, text=True, capture_output=True)
-        build_image()
-        subprocess.run(["docker", "tag", IMAGE, f"{repository}:latest"], check=True)
-        subprocess.run([*docker, "push", "-q", f"{repository}:latest"], check=True)
+        subprocess.run([*docker, "login", "--username", "AWS", "--password-stdin", image.split("/")[0]], input=password, check=True, text=True, capture_output=True)
+        subprocess.run(["docker", "tag", IMAGE, image], check=True)
+        subprocess.run([*docker, "push", "-q", image], check=True)
 
 
 def up():
-    terraform("apply", "-auto-approve", *settings())
-    send_image(output("repository"))
+    image = image_tag()
+    if not terraform("test"):
+        sys.exit("the description in infra/aws is wrong, so nothing was created")
+    # With another image than before, this also replaces the machine.
+    if not terraform("apply", "-auto-approve", *settings(image)):
+        sys.exit("not everything was created, and what was may cost money. Run `up` again, or `down`")
+    send_image(f"{output('repository')}:{image}")
     url, start = f"http://{output('address')}:8080", time.time()
     while time.time() - start < PATIENCE:
         try:
@@ -90,11 +109,14 @@ def up():
     sys.exit(f"the server doesn't answer after {PATIENCE} s. Everything is still there and costs money: run `down`")
 
 
+def machines():
+    groups = aws("ec2", "describe-instances", "--filters", f"Name=tag:project,Values={NAME}")["Reservations"]
+    return {machine["InstanceId"]: machine["State"]["Name"] for group in groups for machine in group["Instances"] if machine["State"]["Name"] != "terminated"}
+
+
 def left():
     """Everything of this project that exists on AWS, asked from AWS itself and not from Terraform's own list."""
-    machines = [machine for group in aws("ec2", "describe-instances", "--filters", f"Name=tag:project,Values={NAME}")["Reservations"]
-                for machine in group["Instances"] if machine["State"]["Name"] != "terminated"]  # fmt: skip
-    found = [f"machine {machine['InstanceId']} ({machine['State']['Name']})" for machine in machines]
+    found = [f"machine {machine} ({state})" for machine, state in machines().items()]
     # All disks and addresses, because one without our mark would cost money unnoticed.
     found += [f"disk {disk['VolumeId']}" for disk in aws("ec2", "describe-volumes")["Volumes"]]
     found += [f"reserved address {address['PublicIp']}" for address in aws("ec2", "describe-addresses")["Addresses"]]
@@ -110,19 +132,26 @@ def left():
 
 
 def down():
-    terraform("destroy", "-auto-approve", *settings())
+    # First every machine with our mark, also one that Terraform doesn't know because `up` was interrupted.
+    if found := machines():
+        aws("ec2", "terminate-instances", "--instance-ids", *found)
+        aws("ec2", "wait", "instance-terminated", "--instance-ids", *found)
+    # Terraform wants these two settings, but removes everything whatever they are. This address belongs to nobody.
+    worked = terraform("destroy", "-auto-approve", "-input=false", f"-var=region={REGION}", "-var=my_address=192.0.2.1", "-var=image=000000000000")
     if found := left():
         sys.exit("STILL ON AWS:\n  " + "\n  ".join(found))
+    if not worked:
+        sys.exit("Terraform failed, although nothing was found on AWS. Run `down` again")
     print("nothing is left on AWS")
 
 
 def main():
-    actions = {"plan": lambda: terraform("plan", *settings()), "up": up, "left": lambda: print("\n".join(left()) or "nothing"), "down": down}
+    actions = {"plan": lambda: terraform("plan", *settings(image_tag())), "up": up, "left": lambda: print("\n".join(left()) or "nothing"), "down": down}
     if len(sys.argv) != 2 or sys.argv[1] not in actions:
         sys.exit(__doc__)
     who = aws("sts", "get-caller-identity")  # Stops here if nobody is signed in.
     print(f"signed in to the AWS account that ends in {who['Account'][-4:]}")
-    terraform("init", "-input=false", stdout=subprocess.DEVNULL)
+    subprocess.run(["terraform", f"-chdir={FOLDER}", "init", "-input=false"], check=True, stdout=subprocess.DEVNULL)
     actions[sys.argv[1]]()
 
 
